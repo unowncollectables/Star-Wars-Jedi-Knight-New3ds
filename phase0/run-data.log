@@ -1,0 +1,56 @@
+tty console mode disabled
+OpenJK: latest linux-x86_64 Dec  3 2026
+Initialising zone memory .....
+----- FS_Startup -----
+WARNING: refusing to create relative path "/home/hatch/workspace/jedi-knight-3ds-port/phase0/run-data/../run-home/.local/share/openjk"
+Current search path:
+/home/hatch/workspace/jedi-knight-3ds-port/phase0/run-data/../run-home/.local/share/openjk/base
+./base/assets3.pk3 (16 files)
+./base/assets2.pk3 (62 files)
+./base/assets1.pk3 (8320 files)
+./base/assets0.pk3 (15346 files)
+./base
+
+----------------------
+23744 files in pk3 files
+execing default.cfg
+couldn't exec openjk_sp.cfg
+couldn't exec autoexec_sp.cfg
+2026-12-03 20:50:45 Running Jedi Academy Mode
+2026-12-03 20:50:45 ----- Client Initialization -----
+2026-12-03 20:50:45 ----- Initializing Renderer ----
+2026-12-03 20:50:45 Trying to load "rdsp-vanilla_x86_64.so" from "."...
+2026-12-03 20:50:45 Sys_LoadDll(./rdsp-vanilla_x86_64.so) failed: "Failed loading ./rdsp-vanilla_x86_64.so: ./rdsp-vanilla_x86_64.so: cannot open shared object file: No such file or directory"
+2026-12-03 20:50:45 Trying to load "rdsp-vanilla_x86_64.so" from "."...
+2026-12-03 20:50:45 Sys_LoadDll(./rdsp-vanilla_x86_64.so) failed: "Failed loading ./rdsp-vanilla_x86_64.so: ./rdsp-vanilla_x86_64.so: cannot open shared object file: No such file or directory"
+Failed to load renderer
+tty console mode disabled
+OpenJK: latest linux-x86_64 Dec  3 2026
+Initialising zone memory .....
+----- FS_Startup -----
+WARNING: refusing to create relative path "/home/hatch/workspace/jedi-knight-3ds-port/phase0/run-data/../run-home/.local/share/openjk"
+Current search path:
+/home/hatch/workspace/jedi-knight-3ds-port/phase0/run-data/../run-home/.local/share/openjk/base
+./base/assets3.pk3 (16 files)
+./base/assets2.pk3 (62 files)
+./base/assets1.pk3 (8320 files)
+./base/assets0.pk3 (15346 files)
+./base
+
+----------------------
+23744 files in pk3 files
+execing default.cfg
+couldn't exec openjk_sp.cfg
+couldn't exec autoexec_sp.cfg
+2026-12-03 20:50:45 Running Jedi Academy Mode
+2026-12-03 20:50:45 ----- Client Initialization -----
+2026-12-03 20:50:45 ----- Initializing Renderer ----
+2026-12-03 20:50:45 Trying to load "rdsp-vanilla_x86_64.so" from "."...
+2026-12-03 20:50:45 Sys_LoadDll(./rdsp-vanilla_x86_64.so) failed: "Failed loading ./rdsp-vanilla_x86_64.so: ./rdsp-vanilla_x86_64.so: cannot open shared object file: No such file or directory"
+2026-12-03 20:50:45 Trying to load "rdsp-vanilla_x86_64.so" from "."...
+2026-12-03 20:50:45 Sys_LoadDll(./rdsp-vanilla_x86_64.so) failed: "Failed loading ./rdsp-vanilla_x86_64.so: ./rdsp-vanilla_x86_64.so: cannot open shared object file: No such file or directory"
+Failed to load renderer
+Failed to load renderer
+
+Could not write the crash log file, but we printed it to stderr.
+Try running the game using a command line interface.2026-12-03 20:50:45 Automatically freeing 529 blocks making up 1979476 bytes

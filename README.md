@@ -1,0 +1,74 @@
+# Star Wars Jedi Knight for New 3DS
+
+A native New Nintendo 3DS port of **Star Wars Jedi Knight: Jedi Academy**,
+with **Jedi Knight II: Jedi Outcast** to follow on the proven engine.
+One engine, one 3DS platform layer, two games shipped in that order.
+Single-player is the product; multiplayer is not in the current phases.
+
+## BYO data — no game data in this repo, ever
+
+This repository contains **code and documents only**. No game data is
+committed, shipped, or distributed here — no `.pk3` archives, no maps, no
+models, no assets, nothing from the games themselves.
+
+To play, you supply the `base/` folder (the `assets*.pk3` files) from
+**your own legally obtained copy** of Jedi Academy (Steam or GOG). Jedi
+Outcast support will likewise use the `base/` folder from your own copy of
+that game.
+
+## Status: Phase 0 groundwork (Dec 3, 2026)
+
+- **Desktop build proven.** OpenJK (Jedi Academy SP line) builds clean from
+  a fresh checkout with zero source changes, and with real retail data
+  staged it boots to the game's main menu (23,744 files read across the
+  four `.pk3`s). Record: `phase0/desktop-build.md`.
+- **Shader census measured on real data.** All 3,391 shaders in the retail
+  data were classified against the 3DS's fixed-function GPU: 1,608 map
+  cleanly (47.4%), 1,782 degrade to approximations (52.6%), and **0 die
+  outright**. The one watch item is dynamic glow (659 shaders). Tool and
+  outputs: `research/round2/shader_census.py`, `phase0/census.md`.
+- **Content inventory done.** All 57 maps sized (largest: taspir2 at
+  17.17 MiB, t2_rancor at 16.19 MiB — the ceiling pair for the hardware
+  spikes), and all 127 `.glm` character models parsed (typical humanoid:
+  53 bones, ~3,000 verts at LOD0 for planning).
+- **Save format rung 1 proven.** The desktop build loaded a retail level,
+  wrote a genuine OpenJK-format save, and a separate run loaded it back
+  clean. Fixture documentation: `phase0/fixtures/MANIFEST.md` (the save
+  file itself is generated from retail data and is deliberately not in
+  this repo).
+- **Next:** the hardware spikes (renderer flythrough, crowd-cost, and
+  memory-profile tests on a real New 3DS), specified against the fixtures
+  and ceilings above.
+
+One known gap: the picaGL GL implementation used by the closest 3DS engine
+precedent is unlicensed (all rights reserved), so it cannot be used in this
+public project. A licence request to its author is a pending decision; the
+fallback is a clean-room GL layer under the stock renderer. See
+`research/round2/task2-picagl.md`.
+
+## What's here
+
+- `docs/full-plan.md` — the full implementation plan (Academy first,
+  Outcast in Phase 3 at roughly half the cost).
+- `docs/audit.md` — the foundation audit.
+- `research/` — two rounds of deep-research dossiers (source deep-dive,
+  engine precedents on ARM, the ioQuake3DS teardown, the Ghoul2 crowd-cost
+  model, save/tick analysis, and the shader census tool).
+- `phase0/` — the desktop build record, the census write-up and its
+  machine-readable outputs, and the save-fixture documentation.
+
+## Upstream
+
+The engine is not vendored in this repo. The port builds on OpenJK, the
+community continuation of Raven Software's GPL-2.0 source release:
+
+- [JACoders/OpenJK](https://github.com/JACoders/OpenJK)
+- Closest 3DS engine-family precedent (different renderer route — see the
+  research): [masterfeizz/ioQuake3DS](https://github.com/masterfeizz/ioQuake3DS)
+
+## Licence
+
+GPL-2.0, inherited from the upstream OpenJK / Raven source release this
+port derives from. See `LICENSE`. The GPL covers code — it grants no
+rights to Star Wars game data, which remains its owners' and is never
+distributed here.

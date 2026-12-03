@@ -1,0 +1,1716 @@
+[
+ {
+  "bones": 1,
+  "lods": 1,
+  "surfaces_per_lod": 3,
+  "lod0_verts": 145,
+  "lod0_tris": 128,
+  "lod_verts": [
+   145
+  ],
+  "warn": "",
+  "file": "models/items/datapad.glm"
+ },
+ {
+  "bones": 9,
+  "lods": 1,
+  "surfaces_per_lod": 10,
+  "lod0_verts": 556,
+  "lod0_tris": 529,
+  "lod_verts": [
+   556
+  ],
+  "warn": "",
+  "file": "models/items/psgun.glm"
+ },
+ {
+  "bones": 1,
+  "lods": 1,
+  "surfaces_per_lod": 1,
+  "lod0_verts": 112,
+  "lod0_tris": 92,
+  "lod_verts": [
+   112
+  ],
+  "warn": "",
+  "file": "models/map_objects/cinematics/comlink.glm"
+ },
+ {
+  "bones": 7,
+  "lods": 1,
+  "surfaces_per_lod": 4,
+  "lod0_verts": 801,
+  "lod0_tris": 581,
+  "lod_verts": [
+   801
+  ],
+  "warn": "",
+  "file": "models/map_objects/hoth/eweb_model.glm"
+ },
+ {
+  "bones": 4,
+  "lods": 1,
+  "surfaces_per_lod": 5,
+  "lod0_verts": 426,
+  "lod0_tris": 433,
+  "lod_verts": [
+   426
+  ],
+  "warn": "",
+  "file": "models/map_objects/imp_mine/ion_cannon.glm"
+ },
+ {
+  "bones": 4,
+  "lods": 1,
+  "surfaces_per_lod": 6,
+  "lod0_verts": 922,
+  "lod0_tris": 838,
+  "lod_verts": [
+   922
+  ],
+  "warn": "",
+  "file": "models/map_objects/imp_mine/turret_canon.glm"
+ },
+ {
+  "bones": 5,
+  "lods": 1,
+  "surfaces_per_lod": 7,
+  "lod0_verts": 899,
+  "lod0_tris": 761,
+  "lod_verts": [
+   899
+  ],
+  "warn": "",
+  "file": "models/map_objects/imp_mine/turret_chair.glm"
+ },
+ {
+  "bones": 5,
+  "lods": 1,
+  "surfaces_per_lod": 6,
+  "lod0_verts": 690,
+  "lod0_tris": 524,
+  "lod_verts": [
+   690
+  ],
+  "warn": "",
+  "file": "models/map_objects/mp/turret_chair.glm"
+ },
+ {
+  "bones": 5,
+  "lods": 1,
+  "surfaces_per_lod": 7,
+  "lod0_verts": 398,
+  "lod0_tris": 324,
+  "lod_verts": [
+   398
+  ],
+  "warn": "",
+  "file": "models/map_objects/wedge/laser_cannon_model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 3,
+  "surfaces_per_lod": 76,
+  "lod0_verts": 2842,
+  "lod0_tris": 3030,
+  "lod_verts": [
+   2842,
+   1702,
+   1169
+  ],
+  "warn": "",
+  "file": "models/players/alora/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 3,
+  "surfaces_per_lod": 79,
+  "lod0_verts": 2797,
+  "lod0_tris": 3000,
+  "lod_verts": [
+   2797,
+   1621,
+   1149
+  ],
+  "warn": "",
+  "file": "models/players/alora2/model.glm"
+ },
+ {
+  "bones": 36,
+  "lods": 2,
+  "surfaces_per_lod": 56,
+  "lod0_verts": 3728,
+  "lod0_tris": 3011,
+  "lod_verts": [
+   3728,
+   2278
+  ],
+  "warn": "",
+  "file": "models/players/assassin_droid/model.glm"
+ },
+ {
+  "bones": 23,
+  "lods": 1,
+  "surfaces_per_lod": 33,
+  "lod0_verts": 1673,
+  "lod0_tris": 1041,
+  "lod_verts": [
+   1673
+  ],
+  "warn": "",
+  "file": "models/players/atst/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 4,
+  "surfaces_per_lod": 80,
+  "lod0_verts": 2599,
+  "lod0_tris": 2743,
+  "lod_verts": [
+   2599,
+   2085,
+   1297,
+   914
+  ],
+  "warn": "",
+  "file": "models/players/bespin_cop/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 3,
+  "surfaces_per_lod": 90,
+  "lod0_verts": 3052,
+  "lod0_tris": 2896,
+  "lod_verts": [
+   3052,
+   2010,
+   1447
+  ],
+  "warn": "",
+  "file": "models/players/boba_fett/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 3,
+  "surfaces_per_lod": 87,
+  "lod0_verts": 2876,
+  "lod0_tris": 3006,
+  "lod_verts": [
+   2876,
+   1791,
+   1344
+  ],
+  "warn": "",
+  "file": "models/players/chewbacca/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 4,
+  "surfaces_per_lod": 80,
+  "lod0_verts": 2546,
+  "lod0_tris": 2714,
+  "lod_verts": [
+   2546,
+   1942,
+   1294,
+   872
+  ],
+  "warn": "",
+  "file": "models/players/chiss/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 3,
+  "surfaces_per_lod": 72,
+  "lod0_verts": 2313,
+  "lod0_tris": 3124,
+  "lod_verts": [
+   2313,
+   1278,
+   924
+  ],
+  "warn": "",
+  "file": "models/players/cultist/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 4,
+  "surfaces_per_lod": 76,
+  "lod0_verts": 2894,
+  "lod0_tris": 3300,
+  "lod_verts": [
+   2894,
+   1990,
+   1201,
+   896
+  ],
+  "warn": "",
+  "file": "models/players/desann/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 4,
+  "surfaces_per_lod": 80,
+  "lod0_verts": 2599,
+  "lod0_tris": 2746,
+  "lod_verts": [
+   2599,
+   1954,
+   1187,
+   883
+  ],
+  "warn": "",
+  "file": "models/players/galak/model.glm"
+ },
+ {
+  "bones": 6,
+  "lods": 3,
+  "surfaces_per_lod": 2,
+  "lod0_verts": 636,
+  "lod0_tris": 524,
+  "lod_verts": [
+   636,
+   543,
+   332
+  ],
+  "warn": "",
+  "file": "models/players/gonk/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 4,
+  "surfaces_per_lod": 83,
+  "lod0_verts": 2695,
+  "lod0_tris": 2999,
+  "lod_verts": [
+   2695,
+   1973,
+   1151,
+   857
+  ],
+  "warn": "",
+  "file": "models/players/gran/model.glm"
+ },
+ {
+  "bones": 34,
+  "lods": 3,
+  "surfaces_per_lod": 40,
+  "lod0_verts": 3312,
+  "lod0_tris": 2915,
+  "lod_verts": [
+   3312,
+   1932,
+   1390
+  ],
+  "warn": "",
+  "file": "models/players/hazardtrooper/model.glm"
+ },
+ {
+  "bones": 61,
+  "lods": 1,
+  "surfaces_per_lod": 9,
+  "lod0_verts": 2290,
+  "lod0_tris": 2993,
+  "lod_verts": [
+   2290
+  ],
+  "warn": "",
+  "file": "models/players/howler/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 3,
+  "surfaces_per_lod": 83,
+  "lod0_verts": 3219,
+  "lod0_tris": 3860,
+  "lod_verts": [
+   3219,
+   1984,
+   1508
+  ],
+  "warn": "",
+  "file": "models/players/human_merc/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 4,
+  "surfaces_per_lod": 82,
+  "lod0_verts": 2290,
+  "lod0_tris": 2769,
+  "lod_verts": [
+   2290,
+   1786,
+   1046,
+   741
+  ],
+  "warn": "",
+  "file": "models/players/imperial/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 4,
+  "surfaces_per_lod": 81,
+  "lod0_verts": 2088,
+  "lod0_tris": 2555,
+  "lod_verts": [
+   2088,
+   1503,
+   934,
+   705
+  ],
+  "warn": "",
+  "file": "models/players/imperial_worker/model.glm"
+ },
+ {
+  "bones": 8,
+  "lods": 4,
+  "surfaces_per_lod": 20,
+  "lod0_verts": 777,
+  "lod0_tris": 790,
+  "lod_verts": [
+   777,
+   613,
+   440,
+   286
+  ],
+  "warn": "",
+  "file": "models/players/interrogator/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 4,
+  "surfaces_per_lod": 100,
+  "lod0_verts": 4139,
+  "lod0_tris": 4956,
+  "lod_verts": [
+   4139,
+   2673,
+   1411,
+   891
+  ],
+  "warn": "",
+  "file": "models/players/jan/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 3,
+  "surfaces_per_lod": 74,
+  "lod0_verts": 1839,
+  "lod0_tris": 2065,
+  "lod_verts": [
+   1839,
+   1229,
+   875
+  ],
+  "warn": "",
+  "file": "models/players/jawa/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 4,
+  "surfaces_per_lod": 84,
+  "lod0_verts": 2680,
+  "lod0_tris": 3361,
+  "lod_verts": [
+   2680,
+   2071,
+   1521,
+   910
+  ],
+  "warn": "",
+  "file": "models/players/jedi/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 3,
+  "surfaces_per_lod": 214,
+  "lod0_verts": 12533,
+  "lod0_tris": 16189,
+  "lod_verts": [
+   12533,
+   7981,
+   4722
+  ],
+  "warn": "",
+  "file": "models/players/jedi_hf/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 3,
+  "surfaces_per_lod": 198,
+  "lod0_verts": 11688,
+  "lod0_tris": 15370,
+  "lod_verts": [
+   11688,
+   7190,
+   4658
+  ],
+  "warn": "",
+  "file": "models/players/jedi_hm/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 3,
+  "surfaces_per_lod": 198,
+  "lod0_verts": 11569,
+  "lod0_tris": 15777,
+  "lod_verts": [
+   11569,
+   6184,
+   4177
+  ],
+  "warn": "",
+  "file": "models/players/jedi_kdm/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 3,
+  "surfaces_per_lod": 202,
+  "lod0_verts": 11886,
+  "lod0_tris": 15087,
+  "lod_verts": [
+   11886,
+   7124,
+   4910
+  ],
+  "warn": "",
+  "file": "models/players/jedi_rm/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 3,
+  "surfaces_per_lod": 207,
+  "lod0_verts": 11963,
+  "lod0_tris": 15362,
+  "lod_verts": [
+   11963,
+   6607,
+   4397
+  ],
+  "warn": "",
+  "file": "models/players/jedi_tf/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 3,
+  "surfaces_per_lod": 209,
+  "lod0_verts": 11976,
+  "lod0_tris": 15965,
+  "lod_verts": [
+   11976,
+   6735,
+   4685
+  ],
+  "warn": "",
+  "file": "models/players/jedi_zf/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 4,
+  "surfaces_per_lod": 82,
+  "lod0_verts": 2414,
+  "lod0_tris": 2940,
+  "lod_verts": [
+   2414,
+   1849,
+   1225,
+   715
+  ],
+  "warn": "",
+  "file": "models/players/jeditrainer/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 4,
+  "surfaces_per_lod": 82,
+  "lod0_verts": 2920,
+  "lod0_tris": 2948,
+  "lod_verts": [
+   2920,
+   2146,
+   1264,
+   895
+  ],
+  "warn": "",
+  "file": "models/players/kyle/model.glm"
+ },
+ {
+  "bones": 7,
+  "lods": 3,
+  "surfaces_per_lod": 32,
+  "lod0_verts": 949,
+  "lod0_tris": 730,
+  "lod_verts": [
+   949,
+   666,
+   549
+  ],
+  "warn": "",
+  "file": "models/players/lambdashuttle/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 4,
+  "surfaces_per_lod": 84,
+  "lod0_verts": 2437,
+  "lod0_tris": 2953,
+  "lod_verts": [
+   2437,
+   1923,
+   1296,
+   808
+  ],
+  "warn": "",
+  "file": "models/players/lando/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 4,
+  "surfaces_per_lod": 80,
+  "lod0_verts": 2208,
+  "lod0_tris": 2712,
+  "lod_verts": [
+   2208,
+   1556,
+   943,
+   943
+  ],
+  "warn": "",
+  "file": "models/players/luke/model.glm"
+ },
+ {
+  "bones": 43,
+  "lods": 1,
+  "surfaces_per_lod": 23,
+  "lod0_verts": 2366,
+  "lod0_tris": 3026,
+  "lod_verts": [
+   2366
+  ],
+  "warn": "",
+  "file": "models/players/marka_ragnos/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 4,
+  "surfaces_per_lod": 74,
+  "lod0_verts": 2300,
+  "lod0_tris": 2407,
+  "lod_verts": [
+   2300,
+   1941,
+   1270,
+   909
+  ],
+  "warn": "",
+  "file": "models/players/monmothma/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 4,
+  "surfaces_per_lod": 79,
+  "lod0_verts": 2564,
+  "lod0_tris": 2671,
+  "lod_verts": [
+   2564,
+   1999,
+   1259,
+   831
+  ],
+  "warn": "",
+  "file": "models/players/morgan/model.glm"
+ },
+ {
+  "bones": 56,
+  "lods": 1,
+  "surfaces_per_lod": 24,
+  "lod0_verts": 3837,
+  "lod0_tris": 4843,
+  "lod_verts": [
+   3837
+  ],
+  "warn": "",
+  "file": "models/players/mutant_rancor/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 3,
+  "surfaces_per_lod": 74,
+  "lod0_verts": 2017,
+  "lod0_tris": 2618,
+  "lod_verts": [
+   2017,
+   1273,
+   995
+  ],
+  "warn": "",
+  "file": "models/players/noghri/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 4,
+  "surfaces_per_lod": 83,
+  "lod0_verts": 2677,
+  "lod0_tris": 3360,
+  "lod_verts": [
+   2677,
+   2068,
+   1518,
+   912
+  ],
+  "warn": "",
+  "file": "models/players/prisoner/model.glm"
+ },
+ {
+  "bones": 37,
+  "lods": 4,
+  "surfaces_per_lod": 38,
+  "lod0_verts": 2759,
+  "lod0_tris": 2721,
+  "lod_verts": [
+   2759,
+   2204,
+   1494,
+   1117
+  ],
+  "warn": "",
+  "file": "models/players/probe/model.glm"
+ },
+ {
+  "bones": 54,
+  "lods": 4,
+  "surfaces_per_lod": 83,
+  "lod0_verts": 3427,
+  "lod0_tris": 3658,
+  "lod_verts": [
+   3427,
+   2381,
+   1371,
+   1062
+  ],
+  "warn": "",
+  "file": "models/players/protocol/model.glm"
+ },
+ {
+  "bones": 8,
+  "lods": 2,
+  "surfaces_per_lod": 17,
+  "lod0_verts": 1064,
+  "lod0_tris": 806,
+  "lod_verts": [
+   1064,
+   693
+  ],
+  "warn": "",
+  "file": "models/players/r2d2/model.glm"
+ },
+ {
+  "bones": 8,
+  "lods": 2,
+  "surfaces_per_lod": 16,
+  "lod0_verts": 859,
+  "lod0_tris": 747,
+  "lod_verts": [
+   859,
+   561
+  ],
+  "warn": "",
+  "file": "models/players/r5d2/model.glm"
+ },
+ {
+  "bones": 56,
+  "lods": 3,
+  "surfaces_per_lod": 16,
+  "lod0_verts": 2924,
+  "lod0_tris": 4183,
+  "lod_verts": [
+   2924,
+   1782,
+   1145
+  ],
+  "warn": "",
+  "file": "models/players/rancor/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 3,
+  "surfaces_per_lod": 79,
+  "lod0_verts": 2302,
+  "lod0_tris": 2927,
+  "lod_verts": [
+   2302,
+   1332,
+   980
+  ],
+  "warn": "",
+  "file": "models/players/rax_joris/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 4,
+  "surfaces_per_lod": 85,
+  "lod0_verts": 2765,
+  "lod0_tris": 3219,
+  "lod_verts": [
+   2765,
+   2046,
+   1331,
+   852
+  ],
+  "warn": "",
+  "file": "models/players/rebel/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 3,
+  "surfaces_per_lod": 80,
+  "lod0_verts": 2632,
+  "lod0_tris": 3071,
+  "lod_verts": [
+   2632,
+   1913,
+   1290
+  ],
+  "warn": "",
+  "file": "models/players/rebel_pilot/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 4,
+  "surfaces_per_lod": 81,
+  "lod0_verts": 2318,
+  "lod0_tris": 2878,
+  "lod_verts": [
+   2318,
+   1831,
+   1064,
+   740
+  ],
+  "warn": "",
+  "file": "models/players/reborn/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 3,
+  "surfaces_per_lod": 73,
+  "lod0_verts": 2240,
+  "lod0_tris": 2986,
+  "lod_verts": [
+   2240,
+   1226,
+   884
+  ],
+  "warn": "",
+  "file": "models/players/reborn_new/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 3,
+  "surfaces_per_lod": 76,
+  "lod0_verts": 2472,
+  "lod0_tris": 3226,
+  "lod_verts": [
+   2472,
+   1346,
+   932
+  ],
+  "warn": "",
+  "file": "models/players/reborn_twin/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 4,
+  "surfaces_per_lod": 76,
+  "lod0_verts": 2650,
+  "lod0_tris": 3239,
+  "lod_verts": [
+   2650,
+   2324,
+   1407,
+   910
+  ],
+  "warn": "",
+  "file": "models/players/reelo/model.glm"
+ },
+ {
+  "bones": 40,
+  "lods": 3,
+  "surfaces_per_lod": 83,
+  "lod0_verts": 3217,
+  "lod0_tris": 3124,
+  "lod_verts": [
+   3217,
+   1931,
+   1218
+  ],
+  "warn": "",
+  "file": "models/players/rockettrooper/model.glm"
+ },
+ {
+  "bones": 30,
+  "lods": 1,
+  "surfaces_per_lod": 29,
+  "lod0_verts": 1309,
+  "lod0_tris": 2436,
+  "lod_verts": [
+   1309
+  ],
+  "warn": "",
+  "file": "models/players/rocks/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 4,
+  "surfaces_per_lod": 83,
+  "lod0_verts": 2864,
+  "lod0_tris": 3423,
+  "lod_verts": [
+   2864,
+   1908,
+   1066,
+   707
+  ],
+  "warn": "",
+  "file": "models/players/rodian/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 3,
+  "surfaces_per_lod": 76,
+  "lod0_verts": 2410,
+  "lod0_tris": 3150,
+  "lod_verts": [
+   2410,
+   1460,
+   1004
+  ],
+  "warn": "",
+  "file": "models/players/rosh_penin/model.glm"
+ },
+ {
+  "bones": 27,
+  "lods": 2,
+  "surfaces_per_lod": 58,
+  "lod0_verts": 3177,
+  "lod0_tris": 2648,
+  "lod_verts": [
+   3177,
+   2147
+  ],
+  "warn": "",
+  "file": "models/players/saber_droid/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 3,
+  "surfaces_per_lod": 76,
+  "lod0_verts": 2536,
+  "lod0_tris": 3134,
+  "lod_verts": [
+   2536,
+   1549,
+   1036
+  ],
+  "warn": "",
+  "file": "models/players/saboteur/model.glm"
+ },
+ {
+  "bones": 33,
+  "lods": 1,
+  "surfaces_per_lod": 8,
+  "lod0_verts": 1432,
+  "lod0_tris": 1973,
+  "lod_verts": [
+   1432
+  ],
+  "warn": "",
+  "file": "models/players/sand_creature/model.glm"
+ },
+ {
+  "bones": 11,
+  "lods": 1,
+  "surfaces_per_lod": 16,
+  "lod0_verts": 1042,
+  "lod0_tris": 1263,
+  "lod_verts": [
+   1042
+  ],
+  "warn": "",
+  "file": "models/players/sentry/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 4,
+  "surfaces_per_lod": 78,
+  "lod0_verts": 2542,
+  "lod0_tris": 3012,
+  "lod_verts": [
+   2542,
+   1902,
+   1138,
+   712
+  ],
+  "warn": "",
+  "file": "models/players/shadowtrooper/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 3,
+  "surfaces_per_lod": 80,
+  "lod0_verts": 2652,
+  "lod0_tris": 2934,
+  "lod_verts": [
+   2652,
+   1500,
+   1131
+  ],
+  "warn": "",
+  "file": "models/players/snowtrooper/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 4,
+  "surfaces_per_lod": 79,
+  "lod0_verts": 2125,
+  "lod0_tris": 2630,
+  "lod_verts": [
+   2125,
+   1635,
+   1024,
+   743
+  ],
+  "warn": "",
+  "file": "models/players/stormpilot/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 4,
+  "surfaces_per_lod": 81,
+  "lod0_verts": 2841,
+  "lod0_tris": 2921,
+  "lod_verts": [
+   2841,
+   2098,
+   1026,
+   746
+  ],
+  "warn": "",
+  "file": "models/players/stormtrooper/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 4,
+  "surfaces_per_lod": 85,
+  "lod0_verts": 2763,
+  "lod0_tris": 3137,
+  "lod_verts": [
+   2763,
+   2048,
+   1172,
+   755
+  ],
+  "warn": "",
+  "file": "models/players/swamptrooper/model.glm"
+ },
+ {
+  "bones": 5,
+  "lods": 3,
+  "surfaces_per_lod": 12,
+  "lod0_verts": 1294,
+  "lod0_tris": 1490,
+  "lod_verts": [
+   1294,
+   780,
+   466
+  ],
+  "warn": "",
+  "file": "models/players/swoop/model.glm"
+ },
+ {
+  "bones": 28,
+  "lods": 2,
+  "surfaces_per_lod": 12,
+  "lod0_verts": 1394,
+  "lod0_tris": 1621,
+  "lod_verts": [
+   1394,
+   861
+  ],
+  "warn": "",
+  "file": "models/players/tauntaun/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 4,
+  "surfaces_per_lod": 75,
+  "lod0_verts": 2355,
+  "lod0_tris": 2984,
+  "lod_verts": [
+   2355,
+   1768,
+   960,
+   627
+  ],
+  "warn": "",
+  "file": "models/players/tavion/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 3,
+  "surfaces_per_lod": 83,
+  "lod0_verts": 2453,
+  "lod0_tris": 3117,
+  "lod_verts": [
+   2453,
+   1434,
+   1074
+  ],
+  "warn": "",
+  "file": "models/players/tavion_new/model.glm"
+ },
+ {
+  "bones": 2,
+  "lods": 3,
+  "surfaces_per_lod": 21,
+  "lod0_verts": 887,
+  "lod0_tris": 860,
+  "lod_verts": [
+   887,
+   620,
+   434
+  ],
+  "warn": "",
+  "file": "models/players/tie_bomber/model.glm"
+ },
+ {
+  "bones": 2,
+  "lods": 3,
+  "surfaces_per_lod": 16,
+  "lod0_verts": 1082,
+  "lod0_tris": 971,
+  "lod_verts": [
+   1082,
+   827,
+   640
+  ],
+  "warn": "",
+  "file": "models/players/tie_fighter/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 4,
+  "surfaces_per_lod": 94,
+  "lod0_verts": 2529,
+  "lod0_tris": 3085,
+  "lod_verts": [
+   2529,
+   2105,
+   1399,
+   1103
+  ],
+  "warn": "",
+  "file": "models/players/trandoshan/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 3,
+  "surfaces_per_lod": 76,
+  "lod0_verts": 2552,
+  "lod0_tris": 2924,
+  "lod_verts": [
+   2552,
+   1736,
+   1127
+  ],
+  "warn": "",
+  "file": "models/players/tusken/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 4,
+  "surfaces_per_lod": 78,
+  "lod0_verts": 2292,
+  "lod0_tris": 2680,
+  "lod_verts": [
+   2292,
+   1976,
+   1421,
+   844
+  ],
+  "warn": "",
+  "file": "models/players/ugnaught/model.glm"
+ },
+ {
+  "bones": 34,
+  "lods": 3,
+  "surfaces_per_lod": 53,
+  "lod0_verts": 2283,
+  "lod0_tris": 3085,
+  "lod_verts": [
+   2283,
+   1412,
+   1037
+  ],
+  "warn": "",
+  "file": "models/players/wampa/model.glm"
+ },
+ {
+  "bones": 53,
+  "lods": 4,
+  "surfaces_per_lod": 95,
+  "lod0_verts": 3328,
+  "lod0_tris": 4106,
+  "lod_verts": [
+   3328,
+   2276,
+   1519,
+   897
+  ],
+  "warn": "",
+  "file": "models/players/weequay/model.glm"
+ },
+ {
+  "bones": 9,
+  "lods": 3,
+  "surfaces_per_lod": 33,
+  "lod0_verts": 1625,
+  "lod0_tris": 1281,
+  "lod_verts": [
+   1625,
+   980,
+   712
+  ],
+  "warn": "",
+  "file": "models/players/x-wing/model.glm"
+ },
+ {
+  "bones": 4,
+  "lods": 3,
+  "surfaces_per_lod": 27,
+  "lod0_verts": 1815,
+  "lod0_tris": 1465,
+  "lod_verts": [
+   1815,
+   1071,
+   583
+  ],
+  "warn": "",
+  "file": "models/players/z-95/model.glm"
+ },
+ {
+  "bones": 1,
+  "lods": 3,
+  "surfaces_per_lod": 3,
+  "lod0_verts": 541,
+  "lod0_tris": 474,
+  "lod_verts": [
+   541,
+   410,
+   410
+  ],
+  "warn": "",
+  "file": "models/weapons2/blaster_pistol/blaster_pistol_w.glm"
+ },
+ {
+  "bones": 1,
+  "lods": 3,
+  "surfaces_per_lod": 4,
+  "lod0_verts": 719,
+  "lod0_tris": 538,
+  "lod_verts": [
+   719,
+   309,
+   165
+  ],
+  "warn": "",
+  "file": "models/weapons2/blaster_r/blaster_w.glm"
+ },
+ {
+  "bones": 1,
+  "lods": 3,
+  "surfaces_per_lod": 4,
+  "lod0_verts": 688,
+  "lod0_tris": 587,
+  "lod_verts": [
+   688,
+   341,
+   138
+  ],
+  "warn": "",
+  "file": "models/weapons2/bowcaster/bowcaster_w.glm"
+ },
+ {
+  "bones": 1,
+  "lods": 3,
+  "surfaces_per_lod": 5,
+  "lod0_verts": 522,
+  "lod0_tris": 493,
+  "lod_verts": [
+   522,
+   263,
+   163
+  ],
+  "warn": "",
+  "file": "models/weapons2/briar_pistol/briar_pistol_w.glm"
+ },
+ {
+  "bones": 1,
+  "lods": 1,
+  "surfaces_per_lod": 3,
+  "lod0_verts": 490,
+  "lod0_tris": 386,
+  "lod_verts": [
+   490
+  ],
+  "warn": "",
+  "file": "models/weapons2/concussion/c_rifle_w.glm"
+ },
+ {
+  "bones": 1,
+  "lods": 3,
+  "surfaces_per_lod": 6,
+  "lod0_verts": 503,
+  "lod0_tris": 493,
+  "lod_verts": [
+   503,
+   249,
+   155
+  ],
+  "warn": "",
+  "file": "models/weapons2/demp2/demp2_w.glm"
+ },
+ {
+  "bones": 1,
+  "lods": 1,
+  "surfaces_per_lod": 4,
+  "lod0_verts": 220,
+  "lod0_tris": 234,
+  "lod_verts": [
+   220
+  ],
+  "warn": "",
+  "file": "models/weapons2/detpack/det_pack_proj.glm"
+ },
+ {
+  "bones": 1,
+  "lods": 2,
+  "surfaces_per_lod": 4,
+  "lod0_verts": 220,
+  "lod0_tris": 234,
+  "lod_verts": [
+   220,
+   122
+  ],
+  "warn": "",
+  "file": "models/weapons2/detpack/det_pack_w.glm"
+ },
+ {
+  "bones": 1,
+  "lods": 3,
+  "surfaces_per_lod": 4,
+  "lod0_verts": 541,
+  "lod0_tris": 493,
+  "lod_verts": [
+   541,
+   377,
+   245
+  ],
+  "warn": "",
+  "file": "models/weapons2/disruptor/disruptor_w.glm"
+ },
+ {
+  "bones": 1,
+  "lods": 3,
+  "surfaces_per_lod": 7,
+  "lod0_verts": 457,
+  "lod0_tris": 339,
+  "lod_verts": [
+   457,
+   260,
+   179
+  ],
+  "warn": "",
+  "file": "models/weapons2/golan_arms/golan_arms_w.glm"
+ },
+ {
+  "bones": 1,
+  "lods": 3,
+  "surfaces_per_lod": 4,
+  "lod0_verts": 536,
+  "lod0_tris": 473,
+  "lod_verts": [
+   536,
+   333,
+   182
+  ],
+  "warn": "",
+  "file": "models/weapons2/heavy_repeater/heavy_repeater_w.glm"
+ },
+ {
+  "bones": 2,
+  "lods": 1,
+  "surfaces_per_lod": 4,
+  "lod0_verts": 549,
+  "lod0_tris": 517,
+  "lod_verts": [
+   549
+  ],
+  "warn": "",
+  "file": "models/weapons2/jetpack/model.glm"
+ },
+ {
+  "bones": 1,
+  "lods": 2,
+  "surfaces_per_lod": 6,
+  "lod0_verts": 351,
+  "lod0_tris": 397,
+  "lod_verts": [
+   351,
+   125
+  ],
+  "warn": "",
+  "file": "models/weapons2/laser_trap/laser_trap_w.glm"
+ },
+ {
+  "bones": 1,
+  "lods": 3,
+  "surfaces_per_lod": 4,
+  "lod0_verts": 551,
+  "lod0_tris": 464,
+  "lod_verts": [
+   551,
+   311,
+   174
+  ],
+  "warn": "",
+  "file": "models/weapons2/merr_sonn/merr_sonn_w.glm"
+ },
+ {
+  "bones": 1,
+  "lods": 1,
+  "surfaces_per_lod": 3,
+  "lod0_verts": 152,
+  "lod0_tris": 134,
+  "lod_verts": [
+   152
+  ],
+  "warn": "",
+  "file": "models/weapons2/noghri_stick/noghri_stick_w.glm"
+ },
+ {
+  "bones": 1,
+  "lods": 1,
+  "surfaces_per_lod": 2,
+  "lod0_verts": 6,
+  "lod0_tris": 2,
+  "lod_verts": [
+   6
+  ],
+  "warn": "",
+  "file": "models/weapons2/noweap/noweap.glm"
+ },
+ {
+  "bones": 1,
+  "lods": 2,
+  "surfaces_per_lod": 4,
+  "lod0_verts": 589,
+  "lod0_tris": 536,
+  "lod_verts": [
+   589,
+   149
+  ],
+  "warn": "",
+  "file": "models/weapons2/saber/saber_w.glm"
+ },
+ {
+  "bones": 1,
+  "lods": 1,
+  "surfaces_per_lod": 3,
+  "lod0_verts": 252,
+  "lod0_tris": 235,
+  "lod_verts": [
+   252
+  ],
+  "warn": "",
+  "file": "models/weapons2/saber_1/saber_1.glm"
+ },
+ {
+  "bones": 1,
+  "lods": 1,
+  "surfaces_per_lod": 5,
+  "lod0_verts": 245,
+  "lod0_tris": 237,
+  "lod_verts": [
+   245
+  ],
+  "warn": "",
+  "file": "models/weapons2/saber_2/saber_2.glm"
+ },
+ {
+  "bones": 1,
+  "lods": 1,
+  "surfaces_per_lod": 5,
+  "lod0_verts": 181,
+  "lod0_tris": 173,
+  "lod_verts": [
+   181
+  ],
+  "warn": "",
+  "file": "models/weapons2/saber_3/saber_3.glm"
+ },
+ {
+  "bones": 1,
+  "lods": 1,
+  "surfaces_per_lod": 5,
+  "lod0_verts": 313,
+  "lod0_tris": 301,
+  "lod_verts": [
+   313
+  ],
+  "warn": "",
+  "file": "models/weapons2/saber_4/saber_4.glm"
+ },
+ {
+  "bones": 1,
+  "lods": 1,
+  "surfaces_per_lod": 10,
+  "lod0_verts": 324,
+  "lod0_tris": 305,
+  "lod_verts": [
+   324
+  ],
+  "warn": "",
+  "file": "models/weapons2/saber_5/saber_5.glm"
+ },
+ {
+  "bones": 1,
+  "lods": 1,
+  "surfaces_per_lod": 7,
+  "lod0_verts": 317,
+  "lod0_tris": 257,
+  "lod_verts": [
+   317
+  ],
+  "warn": "",
+  "file": "models/weapons2/saber_6/saber_6.glm"
+ },
+ {
+  "bones": 1,
+  "lods": 1,
+  "surfaces_per_lod": 5,
+  "lod0_verts": 320,
+  "lod0_tris": 303,
+  "lod_verts": [
+   320
+  ],
+  "warn": "",
+  "file": "models/weapons2/saber_7/saber_7.glm"
+ },
+ {
+  "bones": 1,
+  "lods": 1,
+  "surfaces_per_lod": 4,
+  "lod0_verts": 319,
+  "lod0_tris": 331,
+  "lod_verts": [
+   319
+  ],
+  "warn": "",
+  "file": "models/weapons2/saber_8/saber_8.glm"
+ },
+ {
+  "bones": 1,
+  "lods": 1,
+  "surfaces_per_lod": 6,
+  "lod0_verts": 260,
+  "lod0_tris": 235,
+  "lod_verts": [
+   260
+  ],
+  "warn": "",
+  "file": "models/weapons2/saber_9/saber_9.glm"
+ },
+ {
+  "bones": 1,
+  "lods": 2,
+  "surfaces_per_lod": 2,
+  "lod0_verts": 261,
+  "lod0_tris": 239,
+  "lod_verts": [
+   261,
+   101
+  ],
+  "warn": "",
+  "file": "models/weapons2/saber_desann/saber_w.glm"
+ },
+ {
+  "bones": 1,
+  "lods": 1,
+  "surfaces_per_lod": 3,
+  "lod0_verts": 366,
+  "lod0_tris": 326,
+  "lod_verts": [
+   366
+  ],
+  "warn": "",
+  "file": "models/weapons2/saber_dual_1/saber_dual_1.glm"
+ },
+ {
+  "bones": 1,
+  "lods": 1,
+  "surfaces_per_lod": 3,
+  "lod0_verts": 282,
+  "lod0_tris": 304,
+  "lod_verts": [
+   282
+  ],
+  "warn": "",
+  "file": "models/weapons2/saber_dual_2/saber_dual_2.glm"
+ },
+ {
+  "bones": 1,
+  "lods": 1,
+  "surfaces_per_lod": 6,
+  "lod0_verts": 270,
+  "lod0_tris": 330,
+  "lod_verts": [
+   270
+  ],
+  "warn": "",
+  "file": "models/weapons2/saber_dual_3/saber_dual_3.glm"
+ },
+ {
+  "bones": 1,
+  "lods": 1,
+  "surfaces_per_lod": 3,
+  "lod0_verts": 414,
+  "lod0_tris": 350,
+  "lod_verts": [
+   414
+  ],
+  "warn": "",
+  "file": "models/weapons2/saber_dual_4/saber_dual_4.glm"
+ },
+ {
+  "bones": 1,
+  "lods": 1,
+  "surfaces_per_lod": 3,
+  "lod0_verts": 276,
+  "lod0_tris": 226,
+  "lod_verts": [
+   276
+  ],
+  "warn": "",
+  "file": "models/weapons2/saber_dual_5/saber_dual_5.glm"
+ },
+ {
+  "bones": 1,
+  "lods": 2,
+  "surfaces_per_lod": 2,
+  "lod0_verts": 418,
+  "lod0_tris": 341,
+  "lod_verts": [
+   418,
+   145
+  ],
+  "warn": "",
+  "file": "models/weapons2/saber_luke/saber_w.glm"
+ },
+ {
+  "bones": 1,
+  "lods": 1,
+  "surfaces_per_lod": 2,
+  "lod0_verts": 69,
+  "lod0_tris": 77,
+  "lod_verts": [
+   69
+  ],
+  "warn": "",
+  "file": "models/weapons2/saber_reborn/saber_w.glm"
+ },
+ {
+  "bones": 2,
+  "lods": 1,
+  "surfaces_per_lod": 2,
+  "lod0_verts": 135,
+  "lod0_tris": 115,
+  "lod_verts": [
+   135
+  ],
+  "warn": "",
+  "file": "models/weapons2/sith_scepter/sith_scepter_only.glm"
+ },
+ {
+  "bones": 1,
+  "lods": 1,
+  "surfaces_per_lod": 4,
+  "lod0_verts": 177,
+  "lod0_tris": 148,
+  "lod_verts": [
+   177
+  ],
+  "warn": "",
+  "file": "models/weapons2/sith_scepter/sith_scepter_w.glm"
+ },
+ {
+  "bones": 1,
+  "lods": 1,
+  "surfaces_per_lod": 3,
+  "lod0_verts": 73,
+  "lod0_tris": 56,
+  "lod_verts": [
+   73
+  ],
+  "warn": "",
+  "file": "models/weapons2/sith_scepter/sith_sword_w.glm"
+ },
+ {
+  "bones": 1,
+  "lods": 1,
+  "surfaces_per_lod": 3,
+  "lod0_verts": 338,
+  "lod0_tris": 280,
+  "lod_verts": [
+   338
+  ],
+  "warn": "",
+  "file": "models/weapons2/stun_baton/baton_w.glm"
+ },
+ {
+  "bones": 1,
+  "lods": 2,
+  "surfaces_per_lod": 3,
+  "lod0_verts": 166,
+  "lod0_tris": 250,
+  "lod_verts": [
+   166,
+   85
+  ],
+  "warn": "",
+  "file": "models/weapons2/thermal/thermal_w.glm"
+ },
+ {
+  "bones": 1,
+  "lods": 1,
+  "surfaces_per_lod": 3,
+  "lod0_verts": 153,
+  "lod0_tris": 130,
+  "lod_verts": [
+   153
+  ],
+  "warn": "",
+  "file": "models/weapons2/tusken_rifle/tusken_rifle_w.glm"
+ },
+ {
+  "bones": 1,
+  "lods": 1,
+  "surfaces_per_lod": 3,
+  "lod0_verts": 142,
+  "lod0_tris": 110,
+  "lod_verts": [
+   142
+  ],
+  "warn": "",
+  "file": "models/weapons2/tusken_staff/tusken_staff_w.glm"
+ }
+]

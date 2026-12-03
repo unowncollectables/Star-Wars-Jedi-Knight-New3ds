@@ -1,0 +1,148 @@
+[
+ {
+  "name": "textures/test/simple_wall",
+  "source": "test_shaders/sample.shader",
+  "stages": 2,
+  "bucket": "MAPS",
+  "keywords": {
+   "qer_editorimage": 1,
+   "surfaceparm": 1,
+   "map": 2,
+   "rgbgen": 2,
+   "blendfunc": 1
+  }
+ },
+ {
+  "name": "textures/test/glowing_sign",
+  "source": "test_shaders/sample.shader",
+  "stages": 2,
+  "bucket": "DEGRADES",
+  "keywords": {
+   "surfaceparm": 1,
+   "cull": 1,
+   "map": 1,
+   "blendfunc": 1,
+   "rgbgen": 1,
+   "glow": 1,
+   "animmap": 1,
+   "alphafunc": 1,
+   "depthwrite": 1
+  }
+ },
+ {
+  "name": "textures/test/chrome_orb",
+  "source": "test_shaders/sample.shader",
+  "stages": 1,
+  "bucket": "DEGRADES",
+  "keywords": {
+   "map": 1,
+   "tcgen": 1,
+   "rgbgen": 1,
+   "alphagen": 1,
+   "tcmod": 1
+  }
+ },
+ {
+  "name": "textures/test/sky_haze",
+  "source": "test_shaders/sample.shader",
+  "stages": 1,
+  "bucket": "DEGRADES",
+  "keywords": {
+   "surfaceparm": 2,
+   "skyparms": 1,
+   "fogparms": 1,
+   "deformvertexes": 1,
+   "map": 1,
+   "tcmod": 2,
+   "blendfunc": 1,
+   "depthfunc": 1
+  }
+ },
+ {
+  "name": "textures/test/holo_text",
+  "source": "test_shaders/sample.shader",
+  "stages": 2,
+  "bucket": "DIES",
+  "keywords": {
+   "deformvertexes": 1,
+   "map": 1,
+   "rgbgen": 1,
+   "alphagen": 1,
+   "videomap": 1,
+   "surfacesprites": 1
+  }
+ },
+ {
+  "name": "textures/test/simple_wall",
+  "source": "test_shaders/test.pk3!scripts/sample.shader",
+  "stages": 2,
+  "bucket": "MAPS",
+  "keywords": {
+   "qer_editorimage": 1,
+   "surfaceparm": 1,
+   "map": 2,
+   "rgbgen": 2,
+   "blendfunc": 1
+  }
+ },
+ {
+  "name": "textures/test/glowing_sign",
+  "source": "test_shaders/test.pk3!scripts/sample.shader",
+  "stages": 2,
+  "bucket": "DEGRADES",
+  "keywords": {
+   "surfaceparm": 1,
+   "cull": 1,
+   "map": 1,
+   "blendfunc": 1,
+   "rgbgen": 1,
+   "glow": 1,
+   "animmap": 1,
+   "alphafunc": 1,
+   "depthwrite": 1
+  }
+ },
+ {
+  "name": "textures/test/chrome_orb",
+  "source": "test_shaders/test.pk3!scripts/sample.shader",
+  "stages": 1,
+  "bucket": "DEGRADES",
+  "keywords": {
+   "map": 1,
+   "tcgen": 1,
+   "rgbgen": 1,
+   "alphagen": 1,
+   "tcmod": 1
+  }
+ },
+ {
+  "name": "textures/test/sky_haze",
+  "source": "test_shaders/test.pk3!scripts/sample.shader",
+  "stages": 1,
+  "bucket": "DEGRADES",
+  "keywords": {
+   "surfaceparm": 2,
+   "skyparms": 1,
+   "fogparms": 1,
+   "deformvertexes": 1,
+   "map": 1,
+   "tcmod": 2,
+   "blendfunc": 1,
+   "depthfunc": 1
+  }
+ },
+ {
+  "name": "textures/test/holo_text",
+  "source": "test_shaders/test.pk3!scripts/sample.shader",
+  "stages": 2,
+  "bucket": "DIES",
+  "keywords": {
+   "deformvertexes": 1,
+   "map": 1,
+   "rgbgen": 1,
+   "alphagen": 1,
+   "videomap": 1,
+   "surfacesprites": 1
+  }
+ }
+]
