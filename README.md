@@ -44,8 +44,9 @@ that game.
 
 - **Build 1 — platform probe.** The 178 MB memory profile, SD data mount
   (`sdmc:/jka/base/`), and HOME/suspend protocol, in the established
-  probe pattern. Awaiting its hardware run; test card in
-  `phase1/test-card-build1.md`.
+  probe pattern. **Hardware verdict: PERFECT** — profile matched, all
+  four retail `.pk3`s found, clean suspend/exit
+  (`phase1/hardware-verdict-builds1-2.md`).
 - **Build 2 — Ghoul2 skinning benchmark.** CPU-only, no renderer: times
   skeleton compose + render skinning + the collision re-transform (the
   hidden second skinning pass) for crowds of 1/4/6/8 NPCs, using real
@@ -53,6 +54,32 @@ that game.
   `phase1/tools/extract_benchdata.py` (the extractor ships; the
   extracted data does not — it is generated from your own game files).
   This prices the port's #1 risk, the crowd cliff, on hardware.
+  **Hardware result: ~6.5 ms/NPC** — followed by a full audit (below).
+- **Analysis pass — the 6.5 ms, reconciled.** Three audit lanes
+  (bench forensics, engine path, GPU feasibility) established that the
+  bench's per-weight cost is honest (~540 cycles of scalar VFP — the
+  earlier ~50-cycle model was the error) but its work definition was
+  ~2.4× heavier than the game's: only 19 of Kyle's 82 surfaces are
+  ever transformed, the engine's render math is lighter, and the
+  collision pass is event-gated at the lowest LOD, not a per-frame
+  tax. **Realistic steady-state: ≈2.7 ms/NPC**; the crowd cliff is
+  real (≈21.6 ms at 8 NPCs, unmitigated) and now sized. Full record:
+  `phase1/skinbench-reconciliation.md`.
+- **Skinning architecture: hybrid.** Optimised CPU loop first, then
+  GPU render-skinning behind the Ghoul2 seam — feasible on PICA200 in
+  per-surface-subset form (attribute-driven palette fetch exists;
+  ~30 bones/draw fits the 96-uniform budget, and JK surfaces
+  reference only 1–10 bones each), gated on a small hardware
+  micro-test; collision stays on CPU. Decision + arithmetic:
+  `phase1/skinning-architecture.md`, feasibility audit:
+  `phase1/audit-lane-c-gpu-skinning.md`.
+- **Build 3 — skinbench v2.** Re-measures the realistic case
+  (ON-surface data at all LODs, engine math shape, event-priced
+  collision), calibrates the VFP cost model, and prices the optimised
+  asm skinning loop, self-checked on-device. Source in
+  `phase1/skinbench3/`, data extractor
+  `phase1/tools/extract_benchdata2.py`, card
+  `phase1/test-card-build3.md`. Awaiting its hardware run.
 - **Renderer route settled.** The picaGL GL implementation used by the
   closest 3DS engine precedent is unlicensed (all rights reserved).
   Asking its author for a licence was considered and declined — the
