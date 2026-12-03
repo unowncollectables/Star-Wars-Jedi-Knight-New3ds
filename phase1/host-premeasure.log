@@ -1,0 +1,20 @@
+HOST-PREMEASURE (x86-64 desktop CPU - NOT 3DS hardware evidence)
+MODEL models/players/kyle/model.glm verts=2920 surfaces=82 headerBones=53 paletteBones=52 meanWeights=1.626
+NPCS=1 reps=821 SKEL=0.119 RENDER=0.487 COLLIDE=0.472 TOTAL=1.078 ms/frame
+NPCS=1 SCALED-TO-3000V TOTAL=1.108 ms/frame (per-NPC 1.078)
+NPCS=4 reps=205 SKEL=0.070 RENDER=2.463 COLLIDE=1.054 TOTAL=3.587 ms/frame
+NPCS=4 SCALED-TO-3000V TOTAL=3.685 ms/frame (per-NPC 0.897)
+NPCS=6 reps=136 SKEL=0.539 RENDER=3.756 COLLIDE=5.314 TOTAL=9.610 ms/frame
+NPCS=6 SCALED-TO-3000V TOTAL=9.873 ms/frame (per-NPC 1.602)
+NPCS=8 reps=102 SKEL=0.084 RENDER=4.403 COLLIDE=4.207 TOTAL=8.693 ms/frame
+NPCS=8 SCALED-TO-3000V TOTAL=8.931 ms/frame (per-NPC 1.087)
+MODEL models/players/reborn/model.glm verts=2318 surfaces=81 headerBones=53 paletteBones=52 meanWeights=1.807
+NPCS=1 reps=1035 SKEL=0.076 RENDER=0.414 COLLIDE=0.547 TOTAL=1.037 ms/frame
+NPCS=1 SCALED-TO-3000V TOTAL=1.342 ms/frame (per-NPC 1.037)
+NPCS=4 reps=258 SKEL=0.059 RENDER=1.555 COLLIDE=0.811 TOTAL=2.425 ms/frame
+NPCS=4 SCALED-TO-3000V TOTAL=3.139 ms/frame (per-NPC 0.606)
+NPCS=6 reps=172 SKEL=0.058 RENDER=2.370 COLLIDE=1.068 TOTAL=3.496 ms/frame
+NPCS=6 SCALED-TO-3000V TOTAL=4.525 ms/frame (per-NPC 0.583)
+NPCS=8 reps=129 SKEL=0.079 RENDER=3.117 COLLIDE=8.955 TOTAL=12.151 ms/frame
+NPCS=8 SCALED-TO-3000V TOTAL=15.726 ms/frame (per-NPC 1.519)
+CHECKSUM sink=-342476344.0000 (anti-optimisation sink, cross-run comparable)

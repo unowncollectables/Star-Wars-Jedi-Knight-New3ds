@@ -40,11 +40,27 @@ that game.
   memory-profile tests on a real New 3DS), specified against the fixtures
   and ceilings above.
 
-One known gap: the picaGL GL implementation used by the closest 3DS engine
-precedent is unlicensed (all rights reserved), so it cannot be used in this
-public project. A licence request to its author is a pending decision; the
-fallback is a clean-room GL layer under the stock renderer. See
-`research/round2/task2-picagl.md`.
+## Status: Phase 1 first hardware builds (Dec 3, 2026)
+
+- **Build 1 — platform probe.** The 178 MB memory profile, SD data mount
+  (`sdmc:/jka/base/`), and HOME/suspend protocol, in the established
+  probe pattern. Awaiting its hardware run; test card in
+  `phase1/test-card-build1.md`.
+- **Build 2 — Ghoul2 skinning benchmark.** CPU-only, no renderer: times
+  skeleton compose + render skinning + the collision re-transform (the
+  hidden second skinning pass) for crowds of 1/4/6/8 NPCs, using real
+  character-model data extracted from retail `.glm` files by
+  `phase1/tools/extract_benchdata.py` (the extractor ships; the
+  extracted data does not — it is generated from your own game files).
+  This prices the port's #1 risk, the crowd cliff, on hardware.
+- **Renderer route settled.** The picaGL GL implementation used by the
+  closest 3DS engine precedent is unlicensed (all rights reserved).
+  Asking its author for a licence was considered and declined — the
+  renderer will be a **clean-room GL-subset layer under rd-vanilla**,
+  written for this project at the `qgl.h` seam (91 entry points,
+  measured). Its design may study precedents at the idea level; no
+  third-party GL code is used. The full plan: `phase1/spike-a-gl-scope.md`.
+  Decision record: `phase0/picaGL-decision.md`.
 
 ## What's here
 
@@ -56,6 +72,9 @@ fallback is a clean-room GL layer under the stock renderer. See
   model, save/tick analysis, and the shader census tool).
 - `phase0/` — the desktop build record, the census write-up and its
   machine-readable outputs, and the save-fixture documentation.
+- `phase1/` — the first two hardware builds' source (platform probe,
+  Ghoul2 skinning benchmark), their test cards, the `.glm` bench-data
+  extractor, the work log, and the Spike A clean-room renderer plan.
 
 ## Upstream
 
