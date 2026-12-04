@@ -225,3 +225,102 @@ flip and clear-depth word were already correct (buffer depth =
 Nate's Build 6 run confirms the first frame through the layer
 (expected CLIPLOG: P2 triangle v0 clip (-0.733, 0.800, -0.500),
 inrange=1). Then M1 state-scene verification as planned.
+
+---
+
+## M2 — BSP world rendering (Build 7)
+
+**Path chosen: focused harness, real renderer.** Booting the full
+engine (client+server+game VM) to reach a map is months of extra
+surface; instead the harness (phase2/m2/) implements refimport_t —
+the exact seam the retail engine fills — and drives the *unmodified*
+rd-vanilla through GetRefAPI → BeginRegistration → LoadWorld →
+RenderScene. Every loader that touches the map (BSP, shaders, images)
+is the engine's own code; the harness only replaces host services
+(filesystem over the retail pk3s, cvars, memory, window/GL seam).
+Inventory: phase2/m2-renderer-inventory.md (Lane A) — its verdict
+("no honest BSP-only subset; the export table + model/surface
+dispatch tables drag in the whole renderer") is why the build links
+all 40 renderer TUs rather than a carved subset. Map selection:
+phase2/m2-map-selection.md (Lane B).
+
+**Target map: academy5** (SP Yavin academy hub) — smallest real SP
+map (1.53 MiB), 10 texture/shader names, 22 lightmap pages of
+128×128 (no atlas risk against the layer), spawn (-1408 272 728)
+angle 270. Camera: harness parses the BSP entity lump for the spawn
+(camera scripting only) and pans 6°/s from eye height +40.
+
+**Harness (phase2/m2/source/):**
+- `pk3fs` — read-only FS over sdmc:/jka/base/assets0..3.pk3:
+  central-directory index, later paks override (assets3 highest),
+  stored+deflate entries (all retail BSPs are deflated; portlibs
+  zlib), Q3 FS semantics (case-insensitive, +1 NUL buffer).
+- `ri.cpp` — all 65 refimport members. Real: Printf/Error (Error
+  longjmps to a recovery point in main — renderer is built
+  -fno-exceptions; a renderer error ends the run with a logged FATAL
+  line, not a crash), tag-accounted Malloc/Z_Free over memalign, a
+  working cvar store + command table, pk3fs-backed FS_*, CM_ClusterPVS
+  fed with the map's own vis lump (same post-header layout the
+  renderer's R_LoadVisibility produces), WIN_Init reporting the
+  layer's 400×240/RGBA8/depth24/stencil8 config, WIN_Present bridging
+  to jkaGL_PlatformBeginFrame/Present (splash presents get their own
+  frame pair), GL_GetProcAddress returning the layer's real functions
+  for the 6 names stock tr_init can ask for under our story,
+  GL_ExtensionSupported answering exactly the layer's advertised
+  string (GL_ARB_multitexture + GL_EXT_texture_env_add; everything
+  else honestly absent). Honest stubs (log when touched): sound,
+  cinematics, PD store, SV_Trace (fraction=1), CM_PointContents=0,
+  CM_CullWorldBox=never-cull (conservative-correct).
+- Cvars preseeded: r_picmip=1 (halve texture dims at load — 256-unit
+  layer + VRAM budget), r_speeds=1 for the first ~240 frames only
+  (the renderer's own surface/shader/triangle counters land in the
+  log; then set to 0 so per-frame logging can't distort timings).
+
+**Renderer tree (phase2/m2/rd-vanilla)** = upstream rd-vanilla with
+the Spike A qgl.h retarget, plus two documented patches:
+- **M2 PATCH 01 (tr_init.cpp):** stock tr_init declares the 38 GL
+  extension entry points as PFNGL*PROC variables and assigns them
+  from ri.GL_GetProcAddress — colliding with the retarget's macros.
+  The patch #includes the in-tree glext.h (PFNGL typedefs) and
+  #undefs exactly those 38 names inside tr_init.cpp only. Stock
+  GLimp_InitExtensions logic then runs UNCHANGED against the
+  harness's proc/extension answers and lands exactly on the
+  capability story (multitexture real at 2 units, StencilOpSeparate
+  real → one-drawcall stencil shadows on, NV/ARB/CVA absent).
+- **M2 PATCH 02 (G2_API.cpp):** G2API_GetBoneAnim(Index) definitions
+  used `int *` for the last parameter where ghoul2/G2.h declares
+  `qhandle_t *`. Identical on x86 (int32_t==int), different symbols
+  on ARM EABI (int32_t==long) — the definitions never satisfied the
+  declarations. Aligned to the header; the parameter is unnamed and
+  unused. (Upstream bug, invisible on desktop.)
+- Shims (phase2/m2/server/): exe_headers.h (upstream is a Windows
+  PCH umbrella pulling client.h/server.h; the shim provides q_shared
+  + the server.h shim) and server.h (only the sv_mapname /
+  sv_mapChecksum externs, both defined in tr_init.cpp itself).
+- Platform: q_platform.h has no arm-none-eabi branch; a force-
+  included prefix header (source/m2_prefix.h) defines the macros its
+  catch-alls require (OS_STRING "3ds", ARCH_STRING "armv6k",
+  Q3_LITTLE_ENDIAN, …) plus DEFAULT_MINS_2 and three core GL
+  constants jka_gl.h doesn't name yet.
+- -fpermissive for the renderer TUs: two pre-existing MSVC-isms
+  (tr_init's Ghoul2 table qhandle_t int/long, tr_font GetLetter).
+- Support code (qdeps/, refreshed from upstream by the build
+  script): q_shared.cpp, matcomp.cpp, q_math.c, q_string.c,
+  q_color.c. Image libs from portlibs (-lpng -ljpeg -lz).
+
+**Compile/link:** all 40 renderer TUs + rd-common + harness compile
+for ARM11; full link clean. ELF 14 MB (symbols), .3dsx 1.31 MB,
+CIA 853,440 B, title CTR-P-JK07 / 0004000004A4B600 verified in-file
+at the same offsets as Build 6's proven CIA.
+
+**Build 7 test:** install, launch, wait through load (bottom screen
+ narrates), watch the academy from spawn with a slow pan, HOME/
+resume, START. Log: sdmc:/jka/build7.log with pk3 census, R_Init
+output, load timing + memory, r_speeds counters for the first
+seconds, then 10 s frame summaries. Card: builds/test-card-build7.md.
+
+**Known open items:** orientation of the world view (the layer's
+tilt conventions were proven on primitives; a rotated/mirrored world
+is a one-line MVP-fold fix), texture fidelity at picmip 1, and
+whether 22 lightmap pages + map textures stay inside VRAM at the
+layer's VRAM-first allocation (log will show any TexInit failure).

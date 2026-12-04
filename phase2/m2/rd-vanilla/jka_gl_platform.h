@@ -1,0 +1,39 @@
+/*
+ * jka_gl_platform.h — platform seam between the GL layer and the host.
+ *
+ * The layer never initialises hardware by itself. The host (the future
+ * GLimp-equivalent in the engine, or a test app like the Spike A smoke
+ * build) calls these. Present takes an eye parameter from day one so
+ * Phase 2's stereo decision is not designed out (scope §8, R6).
+ */
+#ifndef JKA_GL_PLATFORM_H
+#define JKA_GL_PLATFORM_H
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Create the citro3d context + top-screen render target (400x240,
+ * RGBA8 colour, 24-bit depth + 8-bit stencil) and reset all layer
+ * state to GL defaults. Returns 1 on success, 0 on failure (logged). */
+int  jkaGL_PlatformInit(void);
+
+/* Submit the frame: flush state, end the citro3d frame, present.
+ * eye: 0 = left/mono. Spike A renders eye 0 only. */
+void jkaGL_PlatformPresent(int eye);
+
+/* Start a new frame (bind target, apply pending viewport). Called by
+ * the host once per frame before any GL drawing. */
+void jkaGL_PlatformBeginFrame(void);
+
+/* Tear down citro3d + free layer allocations. */
+void jkaGL_PlatformShutdown(void);
+
+/* Frame counter / timing for test harnesses. */
+unsigned jkaGL_PlatformFrameCount(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* JKA_GL_PLATFORM_H */
