@@ -1,12 +1,12 @@
 BasicInfo:
-  Title                   : Jedi Knight 3DS Build 7 178MB
-  ProductCode             : CTR-P-JK07
+  Title                   : Jedi Knight 3DS Build 8 178MB
+  ProductCode             : CTR-P-JK08
   Logo                    : Homebrew
 
 
 TitleInfo:
   Category                : Application
-  UniqueId                : 0x4A4B6
+  UniqueId                : 0x4A4B7
 
 Option:
   UseOnSD                 : true # true if App is to be installed to SD

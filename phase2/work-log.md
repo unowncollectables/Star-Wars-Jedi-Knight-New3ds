@@ -324,3 +324,62 @@ tilt conventions were proven on primitives; a rotated/mirrored world
 is a one-line MVP-fold fix), texture fidelity at picmip 1, and
 whether 22 lightmap pages + map textures stay inside VRAM at the
 layer's VRAM-first allocation (log will show any TexInit failure).
+
+## Build 7 verdict + Build 8 — the glow-gate assert (Dec 3, 2026)
+
+**Build 7 hardware verdict** (full write-up:
+hardware-verdict-build7.md): Nate saw one garbled frame ("mess like
+static"), then nothing. The frame was R_Splash's single WIN_Present
+during InitOpenGL. The process then died inside R_InitShaders —
+silently: no FATAL (not an ri.Error), no frame lines, log stops right
+after three CAPABILITY LEAK lines (GenProgramsARB / BindProgramARB /
+ProgramStringARB) and "GetIntegerv unsupported pname 0x864b".
+
+**Root cause, two layers.** (1) The leak: CreateInternalShaders calls
+ARB_InitGlowShaders() unconditionally; its gate `if (qglGenProgramsARB)`
+is upstream's loaded-pointer test, but under the qgl.h macro retarget
+that name is the layer function's ADDRESS in every TU except
+tr_init.cpp — always non-NULL, so the gate can never fail. The honest
+verdict (GLimp_InitExtensions via the harness's GL_ExtensionSupported /
+GL_GetProcAddress: not supported / NULL) lives in tr_init-local pointer
+variables and in g_bDynamicGlowSupported, which tr_arb never consults.
+The smoke builds never ran R_InitShaders, so Spike A never saw this.
+(2) The silence: tr_arb's upload-check idiom queries
+GL_PROGRAM_ERROR_POSITION_ARB (0x864B) into an int initialised to 0,
+then assert(iErrPos == -1). The layer wrote 0 for the unknown pname;
+asserts are live (no -DNDEBUG); assert output goes to stderr, which a
+CIA discards; abort() is not ri.Error, so the harness longjmp/FATAL
+path never fires. Execution provably stopped at the assert: the
+combiner branch and second program upload were never reached.
+
+**M2 PATCH 03 (rd-vanilla/tr_arb.cpp):** ARB_InitGlowShaders returns
+early on `!g_bDynamicGlowSupported`, printing "...skipping ARB glow
+shader init (dynamic glow not supported on this GL)", leaving
+tr.glowVShader/tr.glowPShader zero. The global is the renderer's own
+combined verdict (texrect + ARB vp/fp + >=4 units + combiners-or-fp),
+set in InitOpenGL before R_InitShaders; it cannot be true under the
+layer's advertised capabilities, and the render-time glow path
+(RB_RenderScene / RB_BlurGlowTexture / BeginPixelShader) is gated on
+it anyway — audited: no other programmable-pipeline path is reachable
+without it. R_Shutdown's DeleteProgramsARB branch needs
+tr.glowVShader != 0, now never set.
+
+**Layer hardening (same pass):** jkaGLGetIntegerv answers
+GL_PROGRAM_ERROR_POSITION_ARB with -1 ("no error" — the honest answer
+for an accept-and-ignore ProgramStringARB stub), so the
+upload-then-assert idiom can never abort the process again. The ARB
+program leak family is completed: ProgramEnvParameter4d/4dv/4fv,
+ProgramLocalParameter4d/4dv/4f/4fv, GetProgramEnv/LocalParameter dv/fv,
+GetProgramivARB, GetProgramStringARB, IsProgramARB are now qgl.h-mapped
+to leak-logging stubs in gl_stubs.c (Get* write defined zeroes / empty
+string; IsProgramARB returns GL_FALSE). tr_init.cpp already #undefs
+all of them (patch 01), so its NULL pointer verdict is untouched.
+implementation-status.md updated (§3.2 table + GetIntegerv note).
+
+**Build 8:** same academy5 target as Build 7 (spawn + slow pan,
+r_speeds for the first ~240 frames, 10 s frame summaries, log
+sdmc:/jka/build8.log). Compile/link clean (only pre-existing
+warnings), layer host NO_BACKEND check passes, ELF carries the skip
+line + new stub strings, CIA title CTR-P-JK08 / 0004000004A4B700
+verified in-file. Card: builds/test-card-build8.md. Hardware verdict
+is Nate's run.

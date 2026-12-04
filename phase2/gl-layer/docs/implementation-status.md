@@ -140,6 +140,8 @@ compares are value-based and unflipped.
 |---|---|---|
 | `jkaGLCombinerInputNV`, `FinalCombinerInputNV`, `CombinerOutputNV`, `CombinerParameteriNV`, `CombinerParameterfvNV` | DEAD | Log-once "capability leak" stubs; link-satisfying only. |
 | `jkaGLBindProgramARB`, `ProgramStringARB`, `GenProgramsARB`, `DeleteProgramsARB`, `ProgramEnvParameter4fARB` | DEAD | Same. |
+| Full ARB program family (Build 8): `ProgramEnvParameter4d/4dv/4fvARB`, `ProgramLocalParameter4d/4dv/4f/4fvARB`, `GetProgramEnvParameterdv/fvARB`, `GetProgramLocalParameterdv/fvARB`, `GetProgramivARB`, `GetProgramStringARB`, `IsProgramARB` | DEAD | Added after the Build 7 verdict: mapped in qgl.h to these leak-logging stubs so a reference from ANY renderer TU names itself. Get* variants write defined zeroes / an empty string; `IsProgramARB` returns `GL_FALSE`. (Previously these names existed only as tr_init.cpp's pointer variables — patch 01 — which stay NULL.) |
+| `jkaGLGetIntegerv(GL_PROGRAM_ERROR_POSITION_ARB)` (0x864B) | REAL (defensive) | Returns **−1** ("no program error"): the accept-and-ignore `ProgramStringARB` stub can never produce one. Build 7 lesson — the layer previously wrote 0 here and rd-vanilla's `assert(iErrPos == -1)` in tr_arb.cpp turned that into a silent process abort. Patch 03 makes the path unreachable; this makes any recurrence non-fatal. |
 
 ## TexEnv → TEV mapping (draw time, gl_core.c)
 

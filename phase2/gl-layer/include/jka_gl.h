@@ -410,6 +410,24 @@ void jkaGLProgramStringARB(GLenum target, GLenum format, GLsizei len, const GLvo
 void jkaGLGenProgramsARB(GLsizei n, GLuint *programs);
 void jkaGLDeleteProgramsARB(GLsizei n, const GLuint *programs);
 void jkaGLProgramEnvParameter4fARB(GLenum target, GLuint index, GLfloat x, GLfloat y, GLfloat z, GLfloat w);
+/* Rest of the ARB program family (Build 8): leak-logging stubs so any
+ * reference from any renderer TU links here and names itself, instead
+ * of being reachable only through tr_init.cpp's never-loaded pointer
+ * variables. All dead-by-capability (scope 3.2). */
+void jkaGLProgramEnvParameter4dARB(GLenum target, GLuint index, GLdouble x, GLdouble y, GLdouble z, GLdouble w);
+void jkaGLProgramEnvParameter4dvARB(GLenum target, GLuint index, const GLdouble *params);
+void jkaGLProgramEnvParameter4fvARB(GLenum target, GLuint index, const GLfloat *params);
+void jkaGLProgramLocalParameter4dARB(GLenum target, GLuint index, GLdouble x, GLdouble y, GLdouble z, GLdouble w);
+void jkaGLProgramLocalParameter4dvARB(GLenum target, GLuint index, const GLdouble *params);
+void jkaGLProgramLocalParameter4fARB(GLenum target, GLuint index, GLfloat x, GLfloat y, GLfloat z, GLfloat w);
+void jkaGLProgramLocalParameter4fvARB(GLenum target, GLuint index, const GLfloat *params);
+void jkaGLGetProgramEnvParameterdvARB(GLenum target, GLuint index, GLdouble *params);
+void jkaGLGetProgramEnvParameterfvARB(GLenum target, GLuint index, GLfloat *params);
+void jkaGLGetProgramLocalParameterdvARB(GLenum target, GLuint index, GLdouble *params);
+void jkaGLGetProgramLocalParameterfvARB(GLenum target, GLuint index, GLfloat *params);
+void jkaGLGetProgramivARB(GLenum target, GLenum pname, GLint *params);
+void jkaGLGetProgramStringARB(GLenum target, GLenum pname, GLvoid *string);
+GLboolean jkaGLIsProgramARB(GLuint program);
 
 #ifdef __cplusplus
 }

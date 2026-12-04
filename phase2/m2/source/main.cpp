@@ -1,5 +1,5 @@
 /*
- * Jedi Knight 3DS — Build 7 (M2: BSP world rendering)
+ * Jedi Knight 3DS — Build 8 (M2: BSP world rendering, glow-gate fix)
  *
  * The first build that runs the actual engine renderer: OpenJK's
  * rd-vanilla, compiled for ARM11 against our clean-room GL layer
@@ -17,7 +17,13 @@
  * House style: build number on log line 1, flush-per-line SD log,
  * HOME suspend survival, START to exit, clean-exit line.
  *
- * Log: sdmc:/jka/build7.log
+ * Build 8 vs 7: M2 PATCH 03 (rd-vanilla/tr_arb.cpp) — ARB_InitGlowShaders
+ * now honours g_bDynamicGlowSupported instead of the macro-retargeted
+ * qglGenProgramsARB address test, which could never fail and led to the
+ * assert(iErrPos == -1) abort that silently killed Build 7 during
+ * R_InitShaders. See phase2/hardware-verdict-build7.md.
+ *
+ * Log: sdmc:/jka/build8.log
  */
 #include <3ds.h>
 #include <stdio.h>
@@ -39,9 +45,9 @@
 
 extern "C" refexport_t *QDECL GetRefAPI(int apiVersion, refimport_t *refimp);
 
-#define BUILD_NUMBER 7
+#define BUILD_NUMBER 8
 #define BUILD_TAG "JKP2-M2WORLD-178"
-#define LOG_PATH "sdmc:/jka/build7.log"
+#define LOG_PATH "sdmc:/jka/build8.log"
 #define PORT_DIR "sdmc:/jka"
 #define BASE_DIR "sdmc:/jka/base"
 #define EXPECTED_COMMIT_178 (186646528LL)
@@ -261,7 +267,7 @@ int main(int argc, char **argv) {
 
   gfxInitDefault();
   consoleInit(GFX_BOTTOM, NULL);
-  printf("JEDI KNIGHT 3DS - BUILD %d\n%s M2 BSP world rendering\n", BUILD_NUMBER, BUILD_TAG);
+  printf("JEDI KNIGHT 3DS - BUILD %d\n%s M2 BSP world rendering (glow-gate fix)\n", BUILD_NUMBER, BUILD_TAG);
 
   mkdir(PORT_DIR, 0777);
   HLogOpen(LOG_PATH);

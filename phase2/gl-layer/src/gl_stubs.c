@@ -200,3 +200,86 @@ void jkaGLProgramEnvParameter4fARB(GLenum target, GLuint index, GLfloat x, GLflo
     (void)target; (void)index; (void)x; (void)y; (void)z; (void)w;
     JKA_LOG_ONCE("jkaGL: CAPABILITY LEAK: ProgramEnvParameter4fARB called — dead-by-capability (scope 3.2)");
 }
+
+/* Rest of the ARB program family (Build 8): same disposition — each
+ * logs once if ever called, so a recurrence through ANY entry point
+ * names itself in the log. Get* variants write defined zeroes (and
+ * GetProgramStringARB an empty string) so callers never read garbage;
+ * IsProgramARB honestly answers GL_FALSE — no program objects exist. */
+void jkaGLProgramEnvParameter4dARB(GLenum target, GLuint index, GLdouble x, GLdouble y, GLdouble z, GLdouble w)
+{
+    (void)target; (void)index; (void)x; (void)y; (void)z; (void)w;
+    JKA_LOG_ONCE("jkaGL: CAPABILITY LEAK: ProgramEnvParameter4dARB called — dead-by-capability (scope 3.2)");
+}
+void jkaGLProgramEnvParameter4dvARB(GLenum target, GLuint index, const GLdouble *params)
+{
+    (void)target; (void)index; (void)params;
+    JKA_LOG_ONCE("jkaGL: CAPABILITY LEAK: ProgramEnvParameter4dvARB called — dead-by-capability (scope 3.2)");
+}
+void jkaGLProgramEnvParameter4fvARB(GLenum target, GLuint index, const GLfloat *params)
+{
+    (void)target; (void)index; (void)params;
+    JKA_LOG_ONCE("jkaGL: CAPABILITY LEAK: ProgramEnvParameter4fvARB called — dead-by-capability (scope 3.2)");
+}
+void jkaGLProgramLocalParameter4dARB(GLenum target, GLuint index, GLdouble x, GLdouble y, GLdouble z, GLdouble w)
+{
+    (void)target; (void)index; (void)x; (void)y; (void)z; (void)w;
+    JKA_LOG_ONCE("jkaGL: CAPABILITY LEAK: ProgramLocalParameter4dARB called — dead-by-capability (scope 3.2)");
+}
+void jkaGLProgramLocalParameter4dvARB(GLenum target, GLuint index, const GLdouble *params)
+{
+    (void)target; (void)index; (void)params;
+    JKA_LOG_ONCE("jkaGL: CAPABILITY LEAK: ProgramLocalParameter4dvARB called — dead-by-capability (scope 3.2)");
+}
+void jkaGLProgramLocalParameter4fARB(GLenum target, GLuint index, GLfloat x, GLfloat y, GLfloat z, GLfloat w)
+{
+    (void)target; (void)index; (void)x; (void)y; (void)z; (void)w;
+    JKA_LOG_ONCE("jkaGL: CAPABILITY LEAK: ProgramLocalParameter4fARB called — dead-by-capability (scope 3.2)");
+}
+void jkaGLProgramLocalParameter4fvARB(GLenum target, GLuint index, const GLfloat *params)
+{
+    (void)target; (void)index; (void)params;
+    JKA_LOG_ONCE("jkaGL: CAPABILITY LEAK: ProgramLocalParameter4fvARB called — dead-by-capability (scope 3.2)");
+}
+void jkaGLGetProgramEnvParameterdvARB(GLenum target, GLuint index, GLdouble *params)
+{
+    (void)target; (void)index;
+    if (params) { params[0] = 0.0; params[1] = 0.0; params[2] = 0.0; params[3] = 0.0; }
+    JKA_LOG_ONCE("jkaGL: CAPABILITY LEAK: GetProgramEnvParameterdvARB called — dead-by-capability (scope 3.2); returning zeroes");
+}
+void jkaGLGetProgramEnvParameterfvARB(GLenum target, GLuint index, GLfloat *params)
+{
+    (void)target; (void)index;
+    if (params) { params[0] = 0.0f; params[1] = 0.0f; params[2] = 0.0f; params[3] = 0.0f; }
+    JKA_LOG_ONCE("jkaGL: CAPABILITY LEAK: GetProgramEnvParameterfvARB called — dead-by-capability (scope 3.2); returning zeroes");
+}
+void jkaGLGetProgramLocalParameterdvARB(GLenum target, GLuint index, GLdouble *params)
+{
+    (void)target; (void)index;
+    if (params) { params[0] = 0.0; params[1] = 0.0; params[2] = 0.0; params[3] = 0.0; }
+    JKA_LOG_ONCE("jkaGL: CAPABILITY LEAK: GetProgramLocalParameterdvARB called — dead-by-capability (scope 3.2); returning zeroes");
+}
+void jkaGLGetProgramLocalParameterfvARB(GLenum target, GLuint index, GLfloat *params)
+{
+    (void)target; (void)index;
+    if (params) { params[0] = 0.0f; params[1] = 0.0f; params[2] = 0.0f; params[3] = 0.0f; }
+    JKA_LOG_ONCE("jkaGL: CAPABILITY LEAK: GetProgramLocalParameterfvARB called — dead-by-capability (scope 3.2); returning zeroes");
+}
+void jkaGLGetProgramivARB(GLenum target, GLenum pname, GLint *params)
+{
+    (void)target; (void)pname;
+    if (params) params[0] = 0;
+    JKA_LOG_ONCE("jkaGL: CAPABILITY LEAK: GetProgramivARB called — dead-by-capability (scope 3.2); returning 0");
+}
+void jkaGLGetProgramStringARB(GLenum target, GLenum pname, GLvoid *string)
+{
+    (void)target; (void)pname;
+    if (string) ((char *)string)[0] = '\0';
+    JKA_LOG_ONCE("jkaGL: CAPABILITY LEAK: GetProgramStringARB called — dead-by-capability (scope 3.2); returning empty string");
+}
+GLboolean jkaGLIsProgramARB(GLuint program)
+{
+    (void)program;
+    JKA_LOG_ONCE("jkaGL: CAPABILITY LEAK: IsProgramARB called — dead-by-capability (scope 3.2); no program objects exist");
+    return GL_FALSE;
+}

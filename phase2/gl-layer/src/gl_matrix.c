@@ -220,6 +220,14 @@ void jkaGLGetIntegerv(GLenum pname, GLint *params)
         params[0] = jkaState.viewport[0]; params[1] = jkaState.viewport[1];
         params[2] = jkaState.viewport[2]; params[3] = jkaState.viewport[3]; return;
     case GL_MATRIX_MODE_LIT:       params[0] = (GLint)jkaMatrixMode; return;
+    case GL_PROGRAM_ERROR_POSITION_ARB: /* 0x864B — dead-by-capability ARB
+        programs. ProgramStringARB is an accept-and-ignore stub, so it can
+        never produce a program error; the honest answer is -1 ("no
+        error"). Defense in depth (Build 7 lesson): rd-vanilla's
+        upload-then-assert idiom in tr_arb.cpp turned this query's old
+        0 into a process abort. Patch 03 keeps that path unreachable;
+        this keeps any recurrence non-fatal. */
+        params[0] = -1; return;
     default:
         jkaSetError(GL_INVALID_ENUM);
         JKA_LOG_ONCE("jkaGL: GetIntegerv unsupported pname 0x%x", pname);

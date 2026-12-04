@@ -117,5 +117,23 @@
 #define qglGenProgramsARB             jkaGLGenProgramsARB
 #define qglDeleteProgramsARB          jkaGLDeleteProgramsARB
 #define qglProgramEnvParameter4fARB   jkaGLProgramEnvParameter4fARB
+/* Rest of the ARB program family (Build 8): mapped to the layer's
+ * leak-logging stubs so a reference from ANY TU names itself in the
+ * log. tr_init.cpp #undefs every one of these (M2 PATCH 01) and uses
+ * its own pointer variables, which stay NULL — the honest verdict. */
+#define qglProgramEnvParameter4dARB     jkaGLProgramEnvParameter4dARB
+#define qglProgramEnvParameter4dvARB    jkaGLProgramEnvParameter4dvARB
+#define qglProgramEnvParameter4fvARB    jkaGLProgramEnvParameter4fvARB
+#define qglProgramLocalParameter4dARB   jkaGLProgramLocalParameter4dARB
+#define qglProgramLocalParameter4dvARB  jkaGLProgramLocalParameter4dvARB
+#define qglProgramLocalParameter4fARB   jkaGLProgramLocalParameter4fARB
+#define qglProgramLocalParameter4fvARB  jkaGLProgramLocalParameter4fvARB
+#define qglGetProgramEnvParameterdvARB  jkaGLGetProgramEnvParameterdvARB
+#define qglGetProgramEnvParameterfvARB  jkaGLGetProgramEnvParameterfvARB
+#define qglGetProgramLocalParameterdvARB jkaGLGetProgramLocalParameterdvARB
+#define qglGetProgramLocalParameterfvARB jkaGLGetProgramLocalParameterfvARB
+#define qglGetProgramivARB              jkaGLGetProgramivARB
+#define qglGetProgramStringARB          jkaGLGetProgramStringARB
+#define qglIsProgramARB                 jkaGLIsProgramARB
 
 #endif /* JKA_QGL_H */

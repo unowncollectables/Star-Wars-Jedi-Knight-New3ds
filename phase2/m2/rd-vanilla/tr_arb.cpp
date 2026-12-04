@@ -113,6 +113,43 @@ const unsigned char g_strGlowPShaderARB[] =
 #define GL_PROGRAM_ERROR_POSITION_ARB					0x864B
 
 void ARB_InitGlowShaders(void) {
+	// ==== JK3DS M2 PATCH 03 (glow capability gate) ====
+	// Upstream gates the body below on `if ( qglGenProgramsARB )`. On
+	// this target that test is meaningless: qgl.h retargets the name by
+	// macro to jkaGLGenProgramsARB in every TU except tr_init.cpp, so
+	// the "pointer" being tested is a function ADDRESS — always
+	// non-NULL — even though GLimp_InitExtensions (tr_init.cpp, via
+	// ri.GL_ExtensionSupported / ri.GL_GetProcAddress, which the host
+	// answers honestly) recorded ARB programs as NOT supported and left
+	// its own checked pointer variables NULL. CreateInternalShaders
+	// calls this function unconditionally, so on the Build 7 hardware
+	// run the gate passed, the layer's dead-by-capability stubs were
+	// called, and the assert( iErrPos == -1 ) after
+	// qglGetIntegerv( GL_PROGRAM_ERROR_POSITION_ARB ) aborted the
+	// process (the layer writes 0 for that pname; assert output goes
+	// to stderr, which a CIA discards — the death was silent in the
+	// log: no ri.Error, no FATAL line).
+	//
+	// The renderer's own combined verdict is g_bDynamicGlowSupported
+	// (defined in tr_backend.cpp, set by GLimp_InitExtensions, which
+	// runs in InitOpenGL before R_InitShaders): true only if texture
+	// rectangle + ARB vertex/fragment program + >= 4 texture units +
+	// (NV combiners or fragment program) ALL check out. It can never
+	// be true under the GL layer's advertised capabilities (2 texture
+	// units, no ARB programs, no rectangle textures), and the
+	// render-time glow path is gated on it anyway — so creating the
+	// glow programs here would be dead work even where the pointers
+	// loaded. Skip, say so in the log, and leave tr.glowVShader /
+	// tr.glowPShader zero (which also keeps R_Shutdown's
+	// DeleteProgramsARB branch off).
+	extern bool g_bDynamicGlowSupported;
+	if ( !g_bDynamicGlowSupported )
+	{
+		ri.Printf( PRINT_ALL, "...skipping ARB glow shader init (dynamic glow not supported on this GL)\n" );
+		return;
+	}
+	// ==== end M2 PATCH 03 ====
+
 	// Allocate and Load the global 'Glow' Vertex Program. - AReis
 	if ( qglGenProgramsARB )
 	{

@@ -12,7 +12,7 @@ include $(DEVKITARM)/3ds_rules
 # upstream by build-build7.sh) + the harness in source/.
 OJ		:=	$(HOME)/workspace/research_notes/jedi-knight-deep/round2/downloads/OpenJK
 GLDIR		:=	$(TOPDIR)/../gl-layer
-TARGET		:=	jka3ds_build7
+TARGET		:=	jka3ds_build8
 BUILD		:=	build
 SOURCES		:=	source rd-vanilla rd-common qdeps
 INCLUDES	:=	include $(GLDIR)/include $(TOPDIR)/rd-vanilla $(TOPDIR) $(OJ)/shared $(OJ)/code $(OJ)/code/qcommon $(OJ)/shared/qcommon $(OJ)/code/rd-common $(OJ)/lib/gsl-lite/include $(OJ)/lib/minizip/include $(OJ)/lib
