@@ -383,3 +383,77 @@ warnings), layer host NO_BACKEND check passes, ELF carries the skip
 line + new stub strings, CIA title CTR-P-JK08 / 0004000004A4B700
 verified in-file. Card: builds/test-card-build8.md. Hardware verdict
 is Nate's run.
+
+## M1 state-scene pass — Build 9 (Dec 3, 2026)
+
+The Spike A follow-on that never got its own pass: the hardware-verify
+list from implementation-status.md (fog LUT, StencilOpSeparate split,
+clear depth word, PolygonOffset, GL_TEXTURE_ENV_COLOR), worked as
+four parallel audit lanes + integration. Nate's Build 8 verdict is
+still pending; nothing here touches the M2 workstream.
+
+**Audits (all in phase2/m1-audit-*.md, census in
+m1-polygonoffset-census.md):**
+
+- **Fog — the LUT builder was broken, twice.** (a) It stored fog
+  *amounts*; the hardware applies GL *visibility* factors
+  (out = f·colour + (1−f)·fogcolour, per citro3d's FogLut_Exp and the
+  PICA combiner semantics). (b) It passed 256 absolute samples to
+  FogLut_FromArray, whose input is 128 values at depths k/128 +
+  128 per-step differences (proven from the installed libcitro3d.a
+  disassembly + 3dbrew's LUT format) — so only the far half of the
+  depth range ever became values and the difference fields held
+  absolute factors, a clamped sawtooth under interpolation. Also:
+  the rebuild key carried two fog-colour components the LUT never
+  uses and omitted `persp` (latent stale-LUT bug). extractNearFar
+  and zFlip=false audited CORRECT. A raw-depth inverse caveat under
+  non-default glDepthRange was derived (≈3.3× near-distance error at
+  (0,0.3); pinned fog for (0,0)/(1,1) draws).
+- **Stencil split — CORRECT, one latent bug.** Trigger, pass
+  construction (incl. the gpuCullFor truth table, CCW/CW), state
+  hygiene, 8/8 op mapping and zfail-slot fidelity all verified; the
+  renderer's Carmack's-reverse op triplets land in the two-pass
+  branch. Bug: jkaGLStencilFunc cleared stencilSeparate (GL: it must
+  not touch ops) — an OpSeparate→StencilFunc sequence would silently
+  disarm the split. Not live in any renderer call sequence (all put
+  StencilFunc first); fixed anyway.
+- **Clear word — CORRECT by design, two caveats.** Packing
+  (depth<<8)|stencil, inversion (GL 1.0 → word 0 = far under the
+  flipped compares) and rounding verified against citro3d's GX fill
+  path and the D24S8 layout; devkitPro's own GPU examples corroborate
+  (all clear the combined word with depth 0). Caveats documented in
+  the status doc: deferred clears read values at apply time; the
+  combined hardware word means clearing depth rewrites stencil and
+  vice versa (platform-forced; renderer never clears stencil alone).
+- **PolygonOffset census (measured on Nate's pk3s):** 133 of 3,391
+  retail shader defs (3.92%) use the keyword — 100 static level
+  decals, 23 runtime marks, 4 shadows, 4 footsteps, 2 shield shells;
+  renderer defaults factor −1 / units −2 (tr_init.cpp:1684-85),
+  applied per-shader at tr_shade.cpp:2077.
+
+**Fixes landed in the layer (all before shipping):**
+1. fogEmit rewritten: 129 visibility-factor samples at k/128 packed
+   as values+differences; buffer depths renormalised through the
+   current glDepthRange before inversion (closes the caveat too);
+   rebuild key = mode/density/start/end/near/far/persp/range; FOGLUT
+   rebuild log line (values at entries 0/32/64/96/127).
+2. jkaGLStencilFunc no longer clears stencilSeparate.
+3. PolygonOffset units term emitted via the jkaClipRows z-row fold
+   (clip.z += units·2⁻²⁴·w, gated on POLYGON_OFFSET_FILL); factor
+   term stays recorded-only (needs per-fragment slope).
+4. jkaGLTexEnvfv + GL_TEXTURE_ENV_COLOR added (REAL, 102nd entry
+   point); BLEND's constant is settable for the first time.
+
+**Build 9 (smoke9/, tag JKP2-M1STATE-178, CTR-P-JK09 /
+0004000004A4B800, verified in-file):** six phases × ~4 s — P1 fog
+corridor (LINEAR 8→32, near 1 far 60), P2 stencil in/out volume test
+(tint where stencil != 0; the outside cube's silhouette must stay
+clean), P3 clear-word probes (depth 0.20 shows / 0.30 hidden /
+stencil 0xA5 shows), P4 precision chart at 60 units (gaps 0…0.05,
+slow sway; theory ~0.0002 units/LSB), P5 coplanar decal A/B
+(PolygonOffset(−1,−2) on the right cross only), P6 BLEND env-colour
+A/B via TexEnvfv (black vs red). Each phase logs its expectation;
+the layer's FOGLUT and split-pass lines corroborate. Card:
+builds/test-card-build9.md. Hardware verdict is Nate's run — the
+four scene-verifiable dispositions (fog, stencil, clear word,
+env colour) close when his eyes confirm them.

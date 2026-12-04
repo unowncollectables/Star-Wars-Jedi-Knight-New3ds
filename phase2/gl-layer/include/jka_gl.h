@@ -100,6 +100,7 @@ typedef void          GLvoid;
 /* texture targets / params */
 #define GL_TEXTURE_ENV          0x2300
 #define GL_TEXTURE_ENV_MODE     0x2200
+#define GL_TEXTURE_ENV_COLOR    0x2201
 #define GL_TEXTURE_WRAP_S       0x2802
 #define GL_TEXTURE_WRAP_T       0x2803
 #define GL_TEXTURE_MAG_FILTER   0x2800
@@ -340,6 +341,11 @@ void jkaGLTexParameteri(GLenum target, GLenum pname, GLint param);
 void jkaGLTexParameterf(GLenum target, GLenum pname, GLfloat param);
 void jkaGLTexParameterfv(GLenum target, GLenum pname, const GLfloat *params);
 void jkaGLTexEnvf(GLenum target, GLenum pname, GLfloat param);
+/* TexEnvfv is likewise not in rd-vanilla's called set (it only calls
+ * TexEnvf), but GL_TEXTURE_ENV_COLOR cannot be set without it — the
+ * GL_BLEND TexEnv constant lives behind this entry point. Layer
+ * extension, added at M1; see docs/implementation-status.md. */
+void jkaGLTexEnvfv(GLenum target, GLenum pname, const GLfloat *params);
 void jkaGLDeleteTextures(GLsizei n, const GLuint *textures);
 
 /* GenTextures is not in rd-vanilla's called set (it manages its own

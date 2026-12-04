@@ -184,7 +184,10 @@ void jkaGLStencilFunc(GLenum func, GLint ref, GLuint mask)
 {
     if (!validTestFunc(func)) { jkaSetError(GL_INVALID_ENUM); return; }
     jkaState.stencilFunc = func; jkaState.stencilRef = ref; jkaState.stencilFuncMask = mask;
-    jkaState.stencilSeparate = GL_FALSE; /* plain StencilFunc resets both faces */
+    /* NOTE: StencilFunc does NOT touch the ops, so stencilSeparate is
+     * left alone — clearing it here (as an earlier version did) would
+     * silently disarm the split pass after an OpSeparate->StencilFunc
+     * sequence. M1 stencil audit, m1-audit-stencil.md point 1. */
 }
 
 static int validStencilOp(GLenum op)
@@ -325,7 +328,7 @@ void jkaGLTexEnvf(GLenum target, GLenum pname, GLfloat param)
     if (pname != GL_TEXTURE_ENV_MODE)
     {
         jkaSetError(GL_INVALID_ENUM);
-        JKA_LOG_ONCE("jkaGL: TexEnvf unsupported pname 0x%x (GL_TEXTURE_ENV_COLOR needs TexEnvfv, absent from the header)", pname);
+        JKA_LOG_ONCE("jkaGL: TexEnvf unsupported pname 0x%x (GL_TEXTURE_ENV_COLOR is set via jkaGLTexEnvfv)", pname);
         return;
     }
     mode = (GLenum)param;
@@ -343,4 +346,29 @@ void jkaGLTexEnvf(GLenum target, GLenum pname, GLfloat param)
         jkaGL_Log("jkaGL: TexEnvf invalid mode 0x%x", mode);
         break;
     }
+}
+
+/* TexEnvfv (M1 addition): the only route to GL_TEXTURE_ENV_COLOR.
+ * rd-vanilla never calls it (its called set uses TexEnvf only), but
+ * without it the GL_BLEND TexEnv constant was stuck at the GL default
+ * (0,0,0,0). MODE via fv delegates to the f form, per spec. */
+void jkaGLTexEnvfv(GLenum target, GLenum pname, const GLfloat *params)
+{
+    if (target != GL_TEXTURE_ENV) { jkaSetError(GL_INVALID_ENUM); return; }
+    if (!params) { jkaSetError(GL_INVALID_VALUE); return; }
+    if (pname == GL_TEXTURE_ENV_COLOR)
+    {
+        jkaState.texEnvColor[jkaState.activeUnit][0] = params[0];
+        jkaState.texEnvColor[jkaState.activeUnit][1] = params[1];
+        jkaState.texEnvColor[jkaState.activeUnit][2] = params[2];
+        jkaState.texEnvColor[jkaState.activeUnit][3] = params[3];
+        return;
+    }
+    if (pname == GL_TEXTURE_ENV_MODE)
+    {
+        jkaGLTexEnvf(target, pname, params[0]);
+        return;
+    }
+    jkaSetError(GL_INVALID_ENUM);
+    JKA_LOG_ONCE("jkaGL: TexEnvfv unsupported pname 0x%x", pname);
 }

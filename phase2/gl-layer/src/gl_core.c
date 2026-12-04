@@ -30,10 +30,10 @@
  *    resolves under our static retarget, so the one-drawcall
  *    Carmack's-reverse path (INCR_WRAP front / DECR_WRAP back) is
  *    live and depends on this (audit §2b/§2e #12).
- *  - citro3d exposes no polygon-offset / depth-bias call, so
- *    PolygonOffset is RECORDED in shadow state and not emitted
- *    (status doc, M1 open item). DepthRange IS emitted — folded into
- *    the MVP Z row as described above.
+ *  - citro3d exposes no polygon-offset / depth-bias call, so the
+ *    PolygonOffset UNITS term is folded into the MVP Z row in
+ *    jkaClipRows (M1); the factor term stays recorded-only (it needs
+ *    per-fragment depth slope). DepthRange is folded the same way.
  */
 #include "jka_gl_internal.h"
 #include "jka_gl_platform.h"
@@ -194,7 +194,7 @@ static int               jkaInFrame = 0;
 static unsigned          jkaFrames = 0;
 static C3D_FogLut        jkaFogLut;
 static int               jkaFogLutValid = 0;
-static GLfloat           jkaFogKey[8]; /* fog params + near/far the LUT was built from */
+static GLfloat           jkaFogKey[9]; /* every input the LUT data depends on */
 
 static u32 packRGBA8(float r, float g, float b, float a)
 {
@@ -398,8 +398,8 @@ static void extractNearFar(float *nearOut, float *farOut, int *isPersp)
 static void fogEmit(void)
 {
     float nearZ, farZ;
-    int persp, i;
-    float key[8];
+    int persp;
+    float key[9];
     if (!jkaState.fog)
     {
         if (!jkaEmittedValid || jkaEmitted.fog)
@@ -409,34 +409,65 @@ static void fogEmit(void)
     extractNearFar(&nearZ, &farZ, &persp);
     key[0] = (float)jkaState.fogMode; key[1] = jkaState.fogDensity;
     key[2] = jkaState.fogStart; key[3] = jkaState.fogEnd;
-    key[4] = nearZ; key[5] = farZ;
-    key[6] = jkaState.fogColor[0]; key[7] = jkaState.fogColor[2];
+    key[4] = nearZ; key[5] = farZ; key[6] = (float)persp;
+    key[7] = (float)jkaState.depthNear; key[8] = (float)jkaState.depthFar;
     if (!jkaFogLutValid || memcmp(key, jkaFogKey, sizeof(key)) != 0)
     {
+        /* The hardware table is 128 entries of (value, difference):
+         * FogLut_FromArray reads data[0..127] as the values at buffer
+         * depths k/128 and data[128..255] as the per-step differences
+         * — the layout FogLut_Exp builds (verified against the
+         * installed libcitro3d.a; m1-audit-fog.md §1c). Stored values
+         * are GL VISIBILITY factors, the weight the hardware puts on
+         * the fragment colour: 1 = unfogged, 0 = fully fogged (§1b).
+         * Entry k serves buffer depth B = k/128; because the layer
+         * folds glDepthRange into the MVP, B is first renormalised
+         * back to the standard depth coordinate (B-dn)/(df-dn)
+         * before the eye-z inversion (§5). The fog colour is NOT a
+         * LUT input (emitted separately below); persp and the depth
+         * range ARE, and are in the key (§3). */
         float data[256];
-        for (i = 0; i < 256; i++)
+        float v[129];
+        float dn = (float)jkaState.depthNear, df = (float)jkaState.depthFar;
+        int k;
+        for (k = 0; k <= 128; k++)
         {
-            float d01 = i / 255.0f;
-            float z = persp ? FogLut_CalcZ(d01, nearZ, farZ)
-                            : farZ - d01 * (farZ - nearZ);
-            float f;
+            float B = k / 128.0f;
+            float s01 = (df - dn > 1e-6f) ? (B - dn) / (df - dn) : B;
+            float z, f;
+            if (s01 < 0.0f) s01 = 0.0f;
+            if (s01 > 1.0f) s01 = 1.0f;
+            z = persp ? FogLut_CalcZ(s01, nearZ, farZ)
+                      : farZ - s01 * (farZ - nearZ);
             if (jkaState.fogMode == GL_LINEAR)
             {
                 float span = jkaState.fogEnd - jkaState.fogStart;
-                f = span > 0.0f ? (z - jkaState.fogStart) / span : 1.0f;
+                f = span > 0.0f ? (jkaState.fogEnd - z) / span : 0.0f;
             } else if (jkaState.fogMode == GL_EXP2) {
                 float e = jkaState.fogDensity * z;
-                f = 1.0f - expf(-e * e);
+                f = expf(-e * e);
             } else { /* GL_EXP */
-                f = 1.0f - expf(-jkaState.fogDensity * z);
+                f = expf(-jkaState.fogDensity * z);
             }
             if (f < 0.0f) f = 0.0f;
             if (f > 1.0f) f = 1.0f;
-            data[i] = f;
+            v[k] = f;
+        }
+        for (k = 0; k < 128; k++)
+        {
+            data[k] = v[k];
+            data[128 + k] = v[k + 1] - v[k];
         }
         FogLut_FromArray(&jkaFogLut, data);
         memcpy(jkaFogKey, key, sizeof(key));
         jkaFogLutValid = 1;
+        /* Rebuilds happen only on a parameter change, so this line is
+         * naturally bounded — the log corroboration for the M1 fog
+         * scene: entry 0 is the far end (buffer depth 0), entry 127
+         * the near end, and visibility factors run low -> high. */
+        jkaGL_Log("jkaGL FOGLUT mode=0x%x density=%.3f start=%.2f end=%.2f near=%.2f far=%.2f persp=%d lut[0]=%.3f lut[32]=%.3f lut[64]=%.3f lut[96]=%.3f lut[127]=%.3f",
+                  jkaState.fogMode, jkaState.fogDensity, jkaState.fogStart, jkaState.fogEnd,
+                  nearZ, farZ, persp, data[0], data[32], data[64], data[96], data[127]);
     }
     C3D_FogGasMode(GPU_FOG, GPU_PLAIN_DENSITY, false);
     C3D_FogColor(packRGBA8(jkaState.fogColor[0], jkaState.fogColor[1],
@@ -568,9 +599,9 @@ static void emitState(const GLenum *stOps, int cullOverride)
             C3D_SetTexEnv(s, &env);
         }
     }
-    /* NOTE: PolygonOffset (polyFactor/polyUnits) is recorded in shadow
-     * state but not emitted — citro3d exposes no depth-bias control.
-     * Tracked as an M1 open item in docs/implementation-status.md. */
+    /* NOTE: PolygonOffset has no citro3d call to emit here — its units
+     * term is folded into the MVP z-row in jkaClipRows (see there);
+     * the factor term stays recorded-only. */
 }
 
 /* --- submission -------------------------------------------------------- */
@@ -606,6 +637,26 @@ static void jkaClipRows(const GLfloat m[16], float rows[4][4])
     b = (float)(-(jkaState.depthNear + jkaState.depthFar) * 0.5);
     for (j = 0; j < 4; j++)
         rows[2][j] = a * r[2][j] + b * r[3][j];
+    /* PolygonOffset, units term (M1): GL adds offset = factor*maxSlope
+     * + units*r to window depth, r = one 24-bit depth LSB. Window depth
+     * and our buffer depth are reflections of each other about the
+     * depth-range midpoint (buffer = dn+df - window), so the offset
+     * enters clip z with the opposite sign: clip.z += offset * w.
+     * Negative units (the renderer's decal setting) therefore raise
+     * buffer depth — closer, under our flipped compares — exactly as
+     * GL pulls the fragment toward the eye. Only the units term is
+     * applied: the factor term needs the per-fragment screen-space
+     * depth slope, which a matrix fold cannot express, so polyFactor
+     * stays recorded-only (docs/implementation-status.md). Gated on
+     * GL_POLYGON_OFFSET_FILL, the enable rd-vanilla sets for every
+     * `polygonOffset` shader (tr_shade.cpp); the LINE enable only
+     * feeds the r_showtris wireframe path, which degrades to FILL. */
+    if (jkaState.polyOffsetFill && jkaState.polyUnits != 0.0f)
+    {
+        float off = jkaState.polyUnits * (1.0f / 16777216.0f);
+        for (j = 0; j < 4; j++)
+            rows[2][j] += off * r[3][j];
+    }
     for (j = 0; j < 4; j++)
         rows[3][j] = r[3][j];
 }

@@ -12,8 +12,9 @@ Authoritative disposition table for every entry point in `include/jka_gl.h`
 Amended dispositions from Lane A's M0 audits (`docs/m0-audits.md`) are applied
 and marked **[audit]**.
 
-**Counts: 101 entry points — REAL 57 · RECORDED-emitted 17 ·
+**Counts: 102 entry points — REAL 58 · RECORDED-emitted 17 ·
 RECORDED-not-emitted 7 · STUB-LOGGED 10 · DEAD 10.**
+(M1 added `jkaGLTexEnvfv` as a REAL layer extension, +1 REAL.)
 
 Build: `make` in this directory produces `build/libjkagl.a` (ARM11,
 armv6k hard-float, `-O2`), zero errors, zero warnings. The picasso vertex
@@ -86,7 +87,8 @@ group is the main world-rendering path, not a compatibility path.
 | `jkaGLBindTexture` | REAL | Per-unit binding; unknown names create objects (GL semantics); table is a 4096-slot open-addressing hash (renderer manages its own numbers), high-water logged. |
 | `jkaGLTexImage2D` | REAL | Formats: RGB/RGBA + UBYTE, RGB + UNSIGNED_SHORT_5_6_5 (native GPU_RGB565), RGBA + 5_5_5_1 / 4_4_4_4 (expanded to RGBA8). CPU Morton-tiled swizzle into a heap staging buffer, uploaded per level via `C3D_TexLoadImage` (Build 5 fix: CPU writes into `C3D_Tex` image memory fault on VRAM textures — the CIA RSF maps VRAM read-only for the CPU; see `phase2/crash-analysis-build4.md`). NPOT padded to POT by edge replication (logged). **Real mip chains**: CPU box-downsample per level when the min filter is a MIPMAP filter (also the GL default); allocation VRAM-first (`C3D_TexInitVRAM`) for non-mipmapped, `C3D_TexInitMipmap` for mipmapped. Caller-supplied level>0 writes into an existing chain. Unsupported format/type → `GL_INVALID_ENUM` + log **with the texture name**. A level-0 CPU copy is retained so a later min-filter change can promote a texture to a mip chain (rebuild implemented). |
 | `jkaGLTexParameteri` / `TexParameterf` / `TexParameterfv` | REAL | Wrap S/T (CLAMP→border, CLAMP_TO_EDGE, REPEAT, MIRRORED_REPEAT — all four map to PICA wrap registers), mag/min filters incl. mip-filter selection, applied to the `C3D_Tex` param word. PRIORITY recorded only (residency policy is Spike C's). |
-| `jkaGLTexEnvf` | REAL | Five classic modes recorded per unit and programmed as TEV stages at draw time (see gl_state/gl_core). `GL_COMBINE` → logs by name + MODULATE fallback (§3.2). NOTE: header has no `TexEnvfv`, so `GL_TEXTURE_ENV_COLOR` cannot be set — BLEND uses the GL default env colour (0,0,0,0). See "Header problems". |
+| `jkaGLTexEnvf` | REAL | Five classic modes recorded per unit and programmed as TEV stages at draw time (see gl_state/gl_core). `GL_COMBINE` → logs by name + MODULATE fallback (§3.2). |
+| `jkaGLTexEnvfv` | REAL | **M1 addition (layer extension).** The only route to `GL_TEXTURE_ENV_COLOR`: sets the per-unit env colour the GL_BLEND TEV stage interpolates toward (previously stuck at the GL default (0,0,0,0) — see "Header problems", now resolved). MODE via fv delegates to the f form. Not in rd-vanilla's called set; scene-verified by Build 9 P6. |
 | `jkaGLDeleteTextures` | REAL | Frees `C3D_Tex` + CPU copy, unbinds from all units, frees the slot. |
 | `jkaGLTexSubImage2D` | STUB-LOGGED | Named, counted; M4 (videomap/RoQ hookup). |
 | `jkaGLCopyTexImage2D` / `CopyTexSubImage2D` | STUB-LOGGED | Named, counted; M4 (framebuffer-to-texture via render targets). |
@@ -104,15 +106,15 @@ compares are value-based and unflipped.
 | `jkaGLBlendFunc` | RECORDED-emitted | `C3D_AlphaBlend(ADD, ADD, …)`; blend disabled ≡ ONE/ZERO factors. Full Q3 factor set incl. SRC_ALPHA_SATURATE (alpha side → ONE, per spec). |
 | `jkaGLDepthFunc` / `DepthMask` | RECORDED-emitted | `C3D_DepthTest` with flipped func + write mask (colour mask and depth mask share the GPU write-mask word). |
 | `jkaGLAlphaFunc` | RECORDED-emitted | `C3D_AlphaTest`, ref scaled ×255. |
-| `jkaGLStencilFunc` / `StencilMask` | RECORDED-emitted | `C3D_StencilTest(enable, func, ref&0xFF, funcMask&0xFF, writeMask&0xFF)`. |
+| `jkaGLStencilFunc` / `StencilMask` | RECORDED-emitted | `C3D_StencilTest(enable, func, ref&0xFF, funcMask&0xFF, writeMask&0xFF)`. **M1 audit fix:** StencilFunc previously cleared `stencilSeparate`, which GL forbids (it does not touch ops) — after an OpSeparate→StencilFunc sequence the split pass would silently never fire. Verified not live in rd-vanilla's call order; fixed anyway (`m1-audit-stencil.md` point 1). |
 | `jkaGLStencilOp` | RECORDED-emitted | All 8 ops map 1:1, **including `GL_INCR_WRAP`→`GPU_STENCIL_INCR_WRAP` and `GL_DECR_WRAP`→`GPU_STENCIL_DECR_WRAP` — the wrap bits exist in the PICA200 stencil-op encoding and are emitted for real.** |
 | `jkaGLStencilOpSeparate` | RECORDED-emitted | **[audit §2b — M1-priority, now closed by construction]** Front and back ops recorded separately. PICA200 has a *single* stencil-op register (`GPUREG_STENCIL_OP`), so when front≠back the backend **splits the draw into two cull-separated passes** (back faces with back ops, front faces with front ops), which reproduces two-sided stencil exactly — the scope §2.6 "split the pass" route. When the user's own cull already removes one face class, a single pass with the surviving class's ops is emitted. **Proc-probe note:** under our static qgl.h retarget the symbol exists as a direct define; the renderer's `GL_GetProcAddress("glStencilOpSeparate")` probe (`tr_init.cpp:678`) is GLimp-side — if GLimp returns this symbol (it should: we implement it), `doStencilShadowsInOneDrawcall` is set and the one-drawcall Carmack's-reverse path (`tr_shadows.cpp:356-357`, FRONT KEEP/INCR_WRAP/KEEP, BACK KEEP/DECR_WRAP/KEEP) is live and works via the split. If GLimp returned NULL instead, the renderer would fall back to its two-pass INCR/DECR path — also supported. Either resolution is honest; silence would not be. |
 | `jkaGLCullFace` / `FrontFace` | RECORDED-emitted | `C3D_CullFace` with FrontFace-orientation correction (GPU modes are CCW-based). `GL_FRONT_AND_BACK` → draw suppressed + log-once (no GPU cull-both mode). |
 | `jkaGLScissor` | RECORDED-emitted | `C3D_SetScissor` when SCISSOR_TEST enabled, with tilt axis swap. Hardware-verify item (below). |
 | `jkaGLColorMask` | RECORDED-emitted | Folded into the `C3D_DepthTest` write-mask word. |
-| `jkaGLFogf` / `Fogfv` / `Fogi` | RECORDED-emitted | LUT built from the **renderer's actual parameters**: LINEAR/EXP/EXP2 evaluated per LUT entry over eye-z recovered from the *current projection matrix's* near/far (extracted from the software stack — not hard-coded constants) via citro3d's `FogLut_CalcZ` convention; emitted via `C3D_FogGasMode`/`FogColor`/`FogLutBind`. LUT indexing convention is a hardware-verify item (below). |
+| `jkaGLFogf` / `Fogfv` / `Fogi` | RECORDED-emitted | LUT built from the **renderer's actual parameters**: LINEAR/EXP/EXP2 evaluated over eye-z recovered from the *current projection matrix's* near/far (extracted from the software stack — not hard-coded constants); emitted via `C3D_FogGasMode`/`FogColor`/`FogLutBind`. **M1 audit + fix (`m1-audit-fog.md`):** the original builder was wrong twice — it stored fog *amounts* where the hardware applies GL *visibility* factors, and it passed 256 absolute samples to `FogLut_FromArray`, whose input is 128 values + 128 per-step differences (the `FogLut_Exp` layout, proven from the installed libcitro3d.a). Now: 129 visibility-factor samples at buffer depths k/128, packed as values + differences; buffer depths renormalised through the current glDepthRange before the eye-z inversion (non-default ranges — view models (0,0.3), sky (1,1) — now invert correctly); the rebuild key covers mode/density/start/end/near/far/persp/depth-range (the old key carried two fog-colour components the LUT never depended on and omitted `persp`). `extractNearFar` and `zFlip=false` audited CORRECT. Rebuilds log a `FOGLUT` line (samples of the table). Scene-verified by Build 9 P1. |
 | `jkaGLPolygonMode` | RECORDED-not-emitted | Recorded; LINE/POINT degrade to FILL with a one-time log (§2.6). |
-| `jkaGLPolygonOffset` | RECORDED-not-emitted | **M1 open item:** citro3d exposes no depth-bias/polygon-offset control. Values are recorded in shadow state; nothing is emitted and nothing is silently faked. |
+| `jkaGLPolygonOffset` | PARTIALLY EMITTED (M1) | citro3d exposes no depth-bias control, but the **units term is now emitted**: folded into the MVP z-row in `jkaClipRows` (clip.z += units·2⁻²⁴·w, sign-corrected for this layer's reflected depth) whenever `GL_POLYGON_OFFSET_FILL` is enabled. The **factor term stays recorded-only** — it needs the per-fragment screen-space depth slope, which a matrix fold cannot express. **Impact (measured, `m1-polygonoffset-census.md`):** 133 of 3,391 retail shader definitions (3.92%) carry the `polygonOffset` keyword — 100 static level decals/overlays, 23 runtime impact/saber/burn marks, 4 shadow shaders, 4 footsteps, 2 shield shells — all driven at the renderer's defaults (factor −1, units −2, tr_init.cpp:1684-85) via `tr_shade.cpp:2077`. The units term is the dominant term for facing decals (the coplanar case the keyword exists for); glancing-angle decals lose the factor contribution. Scene-verified by Build 9 P5 (coplanar A/B). |
 | `jkaGLShadeModel` | RECORDED-not-emitted | Recorded; FLAT vs SMOOTH not distinguished by the passthrough shader at this subset's fidelity. |
 | `jkaGLLineWidth` | RECORDED-not-emitted | Recorded; lines are dropped-with-log in the draw path this pass. |
 | `jkaGLClipPlane` | STUB-LOGGED | **[audit §2d]** The single site is the **portal-view clip** (`tr_backend.cpp:564`, `isPortal`). Equation recorded; no shader-side clip exists (PICA200 has no user clip planes). Flagged as a real future item that stands or falls with portal-view rendering — it must not silently accompany live portal views. |
@@ -121,7 +123,7 @@ compares are value-based and unflipped.
 
 | Entry point | Disposition | Notes |
 |---|---|---|
-| `jkaGLClear` / `ClearColor` / `ClearDepth` / `ClearStencil` | REAL | `C3D_RenderTargetClear`; depth word = inverted clear depth (top 24 bits) + stencil (low 8). Clears issued outside a frame are deferred and applied at the next BeginFrame. |
+| `jkaGLClear` / `ClearColor` / `ClearDepth` / `ClearStencil` | REAL | `C3D_RenderTargetClear`; depth word = inverted clear depth (top 24 bits) + stencil (low 8). Clears issued outside a frame are deferred and applied at the next BeginFrame. **M1 audit (`m1-audit-cleardepth.md`):** packing, inversion and rounding verified CORRECT against citro3d's GX fill + the D24S8 layout. Two documented caveats: (a) deferred clears read their *values* at apply time, not call time — a strict-GL divergence with zero rd-vanilla impact (it clears in-frame); (b) depth and stencil share one hardware fill word, so clearing one field rewrites the other with its current clear value, and the clear ignores the depth/stencil write masks — platform-forced, and the renderer never clears stencil alone. Scene-verified by Build 9 P3. |
 | `jkaGLFinish` | REAL | Outside a frame: `C3D_FrameSync` (real GPU fence). Inside a frame: citro3d has no mid-frame fence — commands flush at FrameEnd; logged once. Frame-granularity Finish. |
 | `jkaGLGetError` | REAL | Sticky first-error flag, cleared on read. Set by format/unit/enum errors across the layer. |
 | `jkaGLGetString` | REAL | §3.1 verbatim: VERSION `"1.1"`, VENDOR `"Jedi Knight 3DS Project"`, RENDERER `"DMP PICA200 (clean-room GL subset)"`, EXTENSIONS `"GL_ARB_multitexture GL_EXT_texture_env_add"`. |
@@ -163,31 +165,42 @@ passthrough. Bound textures are bound via `C3D_TexBind` at the same emission.
 
 ## Open items / hardware-verify list
 
-1. **PolygonOffset emission** — no citro3d depth-bias API found (checked
-   `c3d/*.h`, `3ds/gpu/*.h`). M1: either raw `GPUREG` depth-map writes
-   behind citro3d's back (risky) or accept recorded-only.
+1. **PolygonOffset factor term** — the units term is emitted via the
+   MVP z-row fold (M1, see table); the factor term (per-fragment
+   depth slope) remains recorded-only. Closing it needs either a
+   per-triangle slope approximation at submission time or a shader
+   derivative the fixed pipeline does not expose.
 2. **Framebuffer tilt direction** in the MVP fold (x′=y, y′=−x) and the
    viewport/scissor axis swaps — first hardware frame in the M0/M1
    state scene verifies orientation; a wrong sign is a one-line fix in
    `uploadMvp`.
-3. **Fog LUT indexing** follows citro3d's `FogLut_CalcZ` convention;
-   verify against the M1 fog test quad.
+3. **Fog LUT indexing** — **closed as a code question at M1**
+   (`m1-audit-fog.md`): the builder was fixed (visibility factors,
+   128+128 `FogLut_FromArray` layout, depth-range renormalisation,
+   complete rebuild key). Remaining step is Nate's eyes on Build 9 P1.
 4. **Clear depth word layout** (inverted depth << 8 | stencil) —
-   verify in the M0 cleared-frame check.
-5. **Sub-tile mip levels** (<8 px): written as raw copies rather than
+   **verified by design at M1** (`m1-audit-cleardepth.md`, points
+   1–3 CORRECT; caveats documented in the Clear row). Remaining step
+   is Nate's eyes on Build 9 P3.
+5. **StencilOpSeparate split pass** — **verified by audit at M1**
+   (`m1-audit-stencil.md`: trigger, pass construction, state hygiene,
+   op mapping and zfail-slot fidelity all CORRECT; the one latent
+   StencilFunc bug found there is fixed). Remaining step is Nate's
+   eyes on Build 9 P2.
+6. **Sub-tile mip levels** (<8 px): written as raw copies rather than
    tiled swizzles; `C3D_TexCalcMaxLevel` stops at 8 px so levels below
    that should not be allocated — verify no texture hits this path.
-6. **Oversize draws** (>65,536 verts) chunk through the single linear
+7. **Oversize draws** (>65,536 verts) chunk through the single linear
    VBO without an inter-chunk fence (logged once). Tess batches are
    <1,000 verts **[audit]**, so this is a theoretical path only.
-7. **Finish inside a frame** is frame-granularity (see table).
+8. **Finish inside a frame** is frame-granularity (see table).
 
 ## Header problems found (reported, NOT silently changed)
 
-1. **No `jkaGLTexEnvfv`** in `jka_gl.h` — `GL_TEXTURE_ENV_COLOR` can
-   therefore never be set; GL_BLEND TexEnv uses the default env colour
-   (0,0,0,0). rd-vanilla's called set only uses `TexEnvf`, so nothing
-   live is blocked, but a future `TexEnvfv` addition is the clean fix.
+1. ~~**No `jkaGLTexEnvfv`** in `jka_gl.h`~~ — **resolved at M1:**
+   `jkaGLTexEnvfv` + the `GL_TEXTURE_ENV_COLOR` constant were added
+   as a layer extension; BLEND's constant is now settable (Build 9
+   P6 verifies it reaches the TEV).
 2. `jka_gl.h` lacks `GL_PACK_ALIGNMENT` / `GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT`
    constants — handled inside the layer with spec-value literals in
    `GetIntegerv`/`GetFloatv`; no header change needed unless the
