@@ -688,3 +688,64 @@ Nate's run** — the floor photo is the verdict; the FLOORLOG
 pre/post pair + TEXLIVE lines name the field or clear the struct
 and memory for Build 16 (decision table in
 m3-floorhunt-build15.md).
+
+**Build 15 verdict (Nate's photo + build15.log, Dec 4, 2026):**
+FLOOR STILL STATIC — corridor photo: yellow trim band renders
+across the floor, walls clean, floor surface still multicolour
+static. FLOORLOG pre == post == record for tex 2097 AND control
+2098 (data/fmt/size 262144/dim 256x256/wrap REPEAT/REPEAT/
+maxLevel 5/allocLevels 6); TEXLIVE MATCH on all levels L0–L5
+for both textures. Mechanisms (A) struct disturbance and
+(B) memory stomp are both DEAD — the fault is downstream of
+texture memory (GPU sampling / register block / TEV), Build 16
+territory. LOADSTAGE lines present (load bar worked log-side).
+FRAMET character windows consistent with Build 14 (wall ~78–85,
+ghoul2 ~52–55, g2flush ~35). Clean run: LoadWorld done
+(17,535 ms), 1,643 frames, EXIT CLEAN. Full verdict:
+hardware-verdict-build7.md (Build 15 section).
+
+**Build 16** (tag JKP2-M3FLOOR-178, CTR-P-JK16 /
+0004000004A4BF00, verified in-file: title id + product code in the
+CIA, build16.log path + LOADSTAGE/STATELOG strings in the ELF):
+the LoadScreen tex2d fix + the indexed unique-vertex perf
+candidate. Night-shift F2 (night-shift-floor-tex2d.md) convicted
+Build 15's load bar: LoadScreen disabled GL_TEXTURE_2D on both
+units for its own draws and restored neither, and nothing else in
+the engine re-enables it — so unit0 tex2d stayed 0 all run, TEV
+stage0 went passthrough, the floor diffuse was never sampled, and
+Build 15's floor verdict was VOID. Build 16's LoadScreen saves
+each unit's tex2d enable before its draws and restores it after
+(m2/source/main.cpp; saveTex2d0/saveTex2d1 in the ELF). F3
+(night-shift-floor-attrib.md) audited the TEV + vertex-attribute
+path and EXONERATED the layer — no layer bug convicted there, so
+no F3 fix is carried in Build 16. F3's one residue is Build 17's
+first item (instrumentation, not a fix): STATELOG's identical
+tptr[0]==tptr[1] alongside differing tc ranges is arithmetically
+impossible via the fetch paths — a client-pointer bookkeeping /
+log-attribution question (Build 12's log had DISTINCT tptrs);
+Build 17's STATELOG should print clientActiveUnit +
+texCoordArray[u] + the fetch path taken. Also in:
+perf candidate 1+3 (gl-layer, host-verified bit-exact) — indexed
+unique-vertex submission + fetch force-inline/single-unit +
+fetch-direct-into-VBuf, default ON, harness A/B-alternates
+indexedOpt per FRAMET window. FLOORLOG/TEXLIVE + bind-time
+re-assert retained as witnesses. Completion-lane catches before
+push: the RSF still read Build 15 / CTR-P-JK15 (UniqueId was
+already 0x4A4BF) and BUILD_NUMBER in main.cpp still read 15 —
+both corrected and the CIA rebuilt, so the shipped binary
+self-reports BUILD 16 and installs in the JK16 slot. Card:
+builds/test-card-build16.md. **Azahar verification (plain Azahar,
+CIA-install route per night-shift-azahar.md): PASS on the fix's
+proof** — evidence-20261204-082649 (420 s run) and
+evidence-20261204-083555 (300 s run, final binary): LOADSTAGE
+16→100% complete, ladder P-A→P-B→P-C→P-D cycles and repeats,
+and every STATELOG floor batch shows `unit0 boundTex=2097
+tex2d=1` (32 tex2d=1 lines, ZERO tex2d=0 in the final run's
+1,730-line build16.log) — the exact line Build 15 showed as
+tex2d=0. The 420 s run also closed clean (SUMMARY frames=5752,
+EXIT clean); the 300 s run's log ends mid-cycle (START keypress
+missed the window, a known Azahar screenshot/focus quirk — no
+guest error). **Hardware verdict pending Nate's run** — P-B
+(≈40–48 s, diffuse-only) floor photo is the first honest floor
+test; FRAMET's indexedOpt on/off windows price the perf
+candidate.

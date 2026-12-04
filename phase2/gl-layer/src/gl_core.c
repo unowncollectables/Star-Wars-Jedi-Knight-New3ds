@@ -207,6 +207,7 @@ void jkaGLDebugGetSubmitStats(JkaGlSubmitStats *out)
     out->fetchTicks = jkaGlFetchTicks;
     out->fetchVerts = jkaGlFetchVerts;
     out->fetchFastVerts = jkaGlFetchFastVerts;
+    out->fetchUniqueVerts = jkaGlFetchUniqueVerts;
 }
 
 void jkaGLDebugResetSubmitStats(void)
@@ -219,6 +220,7 @@ void jkaGLDebugResetSubmitStats(void)
     jkaGlFetchTicks = 0;
     jkaGlFetchVerts = 0;
     jkaGlFetchFastVerts = 0;
+    jkaGlFetchUniqueVerts = 0;
 }
 
 /* ================================================================== */
@@ -229,6 +231,7 @@ void jkaGLDebugResetSubmitStats(void)
 #define JKA_SCREEN_W 400
 #define JKA_SCREEN_H 240
 #define JKA_VBUF_VERTS 65536
+#define JKA_IBUF_INDICES 65536 /* u16 index buffer for the indexed path */
 
 #define DISPLAY_TRANSFER_FLAGS \
     (GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) | \
@@ -240,6 +243,7 @@ static DVLB_s           *jkaDvlb = NULL;
 static shaderProgram_s   jkaProgram;
 static int               jkaULocMvp = -1;
 static JkaVertex        *jkaVBuf = NULL;
+static unsigned short   *jkaIBuf = NULL;
 static int               jkaInFrame = 0;
 static unsigned          jkaFrames = 0;
 static C3D_FogLut        jkaFogLut;
@@ -294,6 +298,10 @@ int jkaBackend_Init(void)
     if (!jkaVBuf)
     { jkaGL_Log("jkaGL: linearAlloc of vertex buffer (%d verts) failed", JKA_VBUF_VERTS); return 0; }
 
+    jkaIBuf = (unsigned short*)linearAlloc(JKA_IBUF_INDICES * sizeof(unsigned short));
+    if (!jkaIBuf)
+    { jkaGL_Log("jkaGL: linearAlloc of index buffer (%d indices) failed", JKA_IBUF_INDICES); return 0; }
+
     jkaFogLutValid = 0;
     jkaInFrame = 0;
     jkaFrames = 0;
@@ -303,6 +311,7 @@ int jkaBackend_Init(void)
 void jkaBackend_Shutdown(void)
 {
     if (jkaVBuf) { linearFree(jkaVBuf); jkaVBuf = NULL; }
+    if (jkaIBuf) { linearFree(jkaIBuf); jkaIBuf = NULL; }
     if (jkaTarget) { C3D_RenderTargetDelete(jkaTarget); jkaTarget = NULL; }
     shaderProgramFree(&jkaProgram);
     if (jkaDvlb) { DVLB_Free(jkaDvlb); jkaDvlb = NULL; }
@@ -870,12 +879,68 @@ static void drawChunks(const JkaVertex *verts, int count)
             chunk = JKA_VBUF_VERTS;
             JKA_LOG_ONCE("jkaGL: draw of %d verts exceeds the %d-vert vertex buffer; chunked through the single buffer without an inter-chunk fence", count, JKA_VBUF_VERTS);
         }
-        memcpy(jkaVBuf, verts + offset, (size_t)chunk * sizeof(JkaVertex));
+        /* Candidate 3: verts already in the linear buffer (fetched
+         * there directly by gl_draw.c) need no copy at all. */
+        if (verts + offset != jkaVBuf)
+            memcpy(jkaVBuf, verts + offset, (size_t)chunk * sizeof(JkaVertex));
         BufInfo_Init(buf);
         BufInfo_Add(buf, jkaVBuf, sizeof(JkaVertex), 4, 0x3210);
         C3D_DrawArrays(GPU_TRIANGLES, 0, chunk);
         offset += chunk;
     }
+}
+
+/* Night-shift perf (candidate 1): indexed submission. Unique verts
+ * go to jkaVBuf (skipped when gl_draw.c already fetched them there),
+ * u16 indices to jkaIBuf (likewise), then one C3D_DrawElements per
+ * index chunk. Index chunking slices the index list at triangle
+ * boundaries; the vertex upload happens once for the whole batch,
+ * so the two-sided-stencil split passes share it. vertCount is
+ * guaranteed <= JKA_VBUF_VERTS by the draw layer's u16 guard. */
+static void drawChunksIndexed(const JkaVertex *verts, int vertCount,
+                              const unsigned short *indices, int indexCount)
+{
+    C3D_BufInfo *buf = C3D_GetBufInfo();
+    int offset = 0;
+    if (vertCount > JKA_VBUF_VERTS)
+    {
+        JKA_LOG_ONCE("jkaGL: indexed draw of %d unique verts exceeds the %d-vert vertex buffer; draw dropped", vertCount, JKA_VBUF_VERTS);
+        return;
+    }
+    if (verts != jkaVBuf)
+        memcpy(jkaVBuf, verts, (size_t)vertCount * sizeof(JkaVertex));
+    BufInfo_Init(buf);
+    BufInfo_Add(buf, jkaVBuf, sizeof(JkaVertex), 4, 0x3210);
+    while (offset < indexCount)
+    {
+        int chunk = indexCount - offset;
+        if (chunk > JKA_IBUF_INDICES)
+        {
+            chunk = JKA_IBUF_INDICES - (JKA_IBUF_INDICES % 3);
+            JKA_LOG_ONCE("jkaGL: indexed draw of %d indices exceeds the %d-index buffer; chunked through the single buffer without an inter-chunk fence", indexCount, JKA_IBUF_INDICES);
+        }
+        if (indices + offset != jkaIBuf)
+            memcpy(jkaIBuf, indices + offset, (size_t)chunk * sizeof(unsigned short));
+        C3D_DrawElements(GPU_TRIANGLES, chunk, C3D_UNSIGNED_SHORT, jkaIBuf);
+        offset += chunk;
+    }
+}
+
+/* Direct buffer access for gl_draw.c (candidates 1+3): fetch
+ * straight into the linear buffers so the copies above are skipped.
+ * The buffers are rewritten by every submission, which is safe
+ * because citro3d consumes them synchronously into the command
+ * buffer at Draw time (same lifetime the memcpy path relied on). */
+JkaVertex *jkaBackend_DirectVerts(int vertCount)
+{
+    if (!jkaVBuf || vertCount < 0 || vertCount > JKA_VBUF_VERTS) return NULL;
+    return jkaVBuf;
+}
+
+unsigned short *jkaBackend_DirectIndices(int indexCount)
+{
+    if (!jkaIBuf || indexCount < 0 || indexCount > JKA_IBUF_INDICES) return NULL;
+    return jkaIBuf;
 }
 
 /* Build 13 submit instrumentation: timed wrappers so jkaBackend_Submit
@@ -910,10 +975,24 @@ static void jkaSubmitDrawTimed(const JkaVertex *verts, int count)
     jkaGlSubmitDrawTicks += svcGetSystemTick() - t0;
 }
 
-void jkaBackend_Submit(const JkaVertex *verts, int count)
+static void jkaSubmitDrawIndexedTimed(const JkaVertex *verts, int vertCount,
+                                        const unsigned short *indices, int indexCount)
+{
+    const u64 t0 = svcGetSystemTick();
+    drawChunksIndexed(verts, vertCount, indices, indexCount);
+    jkaGlSubmitDrawTicks += svcGetSystemTick() - t0;
+}
+
+/* Shared submit body. When indices is non-NULL the draw is indexed:
+ * verts holds vertCount unique verts, the census counts indexCount
+ * (so lvert stays comparable with the expanded path), and both
+ * stencil-split passes reuse the one vertex/index upload. */
+static void jkaSubmitInternal(const JkaVertex *verts, int count,
+                              const unsigned short *indices, int indexCount)
 {
     int stateChanged, split;
-    if (!jkaInFrame || !verts || count <= 0) return;
+    const int censusVerts = indices ? indexCount : count;
+    if (!jkaInFrame || !verts || censusVerts <= 0) return;
 
     if (jkaState.cullFace && jkaState.cullMode == GL_FRONT_AND_BACK)
     {
@@ -927,7 +1006,7 @@ void jkaBackend_Submit(const JkaVertex *verts, int count)
 
     /* Build 13: per-class submit census (class hint set by the renderer). */
     jkaGlSubmitCount[jkaGlSubmitClass]++;
-    jkaGlSubmitVerts[jkaGlSubmitClass] += (unsigned int)count;
+    jkaGlSubmitVerts[jkaGlSubmitClass] += (unsigned int)censusVerts;
 
     stateChanged = !jkaEmittedValid || memcmp(&jkaState, &jkaEmitted, sizeof(JkaState)) != 0
         || jkaTexDebugBoundName(0) != jkaEmittedTex[0]
@@ -941,7 +1020,8 @@ void jkaBackend_Submit(const JkaVertex *verts, int count)
     if (!split)
     {
         if (stateChanged) { jkaSubmitEmitTimed(NULL, -1); jkaEmitted = jkaState; jkaEmittedValid = GL_TRUE; }
-        jkaSubmitDrawTimed(verts, count);
+        if (indices) jkaSubmitDrawIndexedTimed(verts, count, indices, indexCount);
+        else         jkaSubmitDrawTimed(verts, count);
         return;
     }
 
@@ -957,22 +1037,37 @@ void jkaBackend_Submit(const JkaVertex *verts, int count)
     {
         /* Only back faces survive the user's cull: back ops alone. */
         jkaSubmitEmitTimed(&jkaState.stFailB, -1);
-        jkaSubmitDrawTimed(verts, count);
+        if (indices) jkaSubmitDrawIndexedTimed(verts, count, indices, indexCount);
+        else         jkaSubmitDrawTimed(verts, count);
     }
     else if (jkaState.cullFace && jkaState.cullMode == GL_BACK)
     {
         jkaSubmitEmitTimed(&jkaState.stFail, -1);
-        jkaSubmitDrawTimed(verts, count);
+        if (indices) jkaSubmitDrawIndexedTimed(verts, count, indices, indexCount);
+        else         jkaSubmitDrawTimed(verts, count);
     }
     else
     {
         static const GLenum backFirst = 0; (void)backFirst;
         jkaSubmitEmitTimed(&jkaState.stFailB, (int)gpuCullFor(GL_FRONT, jkaState.frontFace)); /* draw back faces, back ops */
-        jkaSubmitDrawTimed(verts, count);
+        if (indices) jkaSubmitDrawIndexedTimed(verts, count, indices, indexCount);
+        else         jkaSubmitDrawTimed(verts, count);
         jkaSubmitEmitTimed(&jkaState.stFail, (int)gpuCullFor(GL_BACK, jkaState.frontFace));   /* draw front faces, front ops */
-        jkaSubmitDrawTimed(verts, count);
+        if (indices) jkaSubmitDrawIndexedTimed(verts, count, indices, indexCount);
+        else         jkaSubmitDrawTimed(verts, count);
     }
     jkaEmittedValid = GL_FALSE; /* overrides were emitted; force re-emit next draw */
+}
+
+void jkaBackend_Submit(const JkaVertex *verts, int count)
+{
+    jkaSubmitInternal(verts, count, NULL, 0);
+}
+
+void jkaBackend_SubmitIndexed(const JkaVertex *verts, int vertCount,
+                              const unsigned short *indices, int indexCount)
+{
+    jkaSubmitInternal(verts, vertCount, indices, indexCount);
 }
 
 #else /* JKA_GL_NO_BACKEND: host syntax/symbol check build */
@@ -989,6 +1084,9 @@ unsigned jkaBackend_FrameCount(void) { return jkaFramesHost; }
 void jkaBackend_Finish(void) { }
 void jkaBackend_Clear(GLbitfield mask) { (void)mask; }
 void jkaBackend_Submit(const JkaVertex *verts, int count) { (void)verts; (void)count; }
+void jkaBackend_SubmitIndexed(const JkaVertex *verts, int vertCount, const unsigned short *indices, int indexCount) { (void)verts; (void)vertCount; (void)indices; (void)indexCount; }
+JkaVertex *jkaBackend_DirectVerts(int vertCount) { (void)vertCount; return NULL; }
+unsigned short *jkaBackend_DirectIndices(int indexCount) { (void)indexCount; return NULL; }
 void jkaGLDebugArmClipLog(void) { }
 void jkaGLDebugArmStateLog(void) { }
 void jkaGLDebugArmFloorLog(void) { }

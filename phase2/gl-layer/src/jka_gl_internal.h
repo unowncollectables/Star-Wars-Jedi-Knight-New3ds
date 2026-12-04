@@ -114,6 +114,19 @@ void     jkaBackend_Present(int eye);
 void     jkaBackend_Clear(GLbitfield mask);
 void     jkaBackend_Finish(void);
 void     jkaBackend_Submit(const JkaVertex *verts, int count); /* triangles only */
+/* Night-shift perf (candidates 1+3): indexed submission + direct
+ * buffer access. SubmitIndexed submits vertCount unique verts with
+ * indexCount u16 indices (triangle list); the submit census counts
+ * indexCount verts so lvert stays comparable with the expanded
+ * path. DirectVerts/DirectIndices return the backend's linear
+ * vertex/index buffers when the requested count fits (3DS only;
+ * NULL on host builds), letting gl_draw.c fetch straight into the
+ * upload buffers and deleting the drawChunks memcpy; SubmitIndexed
+ * and drawChunks both skip their copy when handed those pointers. */
+void     jkaBackend_SubmitIndexed(const JkaVertex *verts, int vertCount,
+                                  const unsigned short *indices, int indexCount);
+JkaVertex *jkaBackend_DirectVerts(int vertCount);
+unsigned short *jkaBackend_DirectIndices(int indexCount);
 unsigned jkaBackend_FrameCount(void);
 int      jkaBackend_InFrame(void);
 
@@ -142,6 +155,7 @@ extern volatile int jkaGlSubmitClass;
 extern volatile unsigned long long jkaGlFetchTicks;
 extern volatile unsigned int jkaGlFetchVerts;
 extern volatile unsigned int jkaGlFetchFastVerts;
+extern volatile unsigned int jkaGlFetchUniqueVerts;
 
 void jkaGLDebugSetSubmitClass(int cls);
 void jkaGLDebugGetSubmitStats(JkaGlSubmitStats *out);

@@ -62,6 +62,19 @@ void jkaGLDebugArmFloorLog(void);
 void jkaGLDebugSetTcSwap(int swap);
 int  jkaGLDebugTcSwap(void);
 
+/* Night-shift perf (phase2/night-shift-perf-plan.md candidates 1+3):
+ * A/B switch for the indexed unique-vertex submission path in
+ * gl_draw.c. While non-zero (the default — host verification of the
+ * indexed path against the original per-index path is bit-exact;
+ * see phase2/night-shift-perf-impl.md), DrawElements on the fast
+ * layout fetches each batch's unique vertices once and submits
+ * them with a u16 index buffer. Set to 0 to restore the Build 14
+ * expanded per-index fetch for A/B comparison. Same debug-setter
+ * pattern as jkaGLDebugSetTcSwap; the harness alternates it per
+ * summary window like r_g2SkinOpt. */
+void jkaGLDebugSetIndexedOpt(int on);
+int  jkaGLDebugIndexedOpt(void);
+
 /* Build 13 (Lane B, m3-ghoul2-flush-audit.md): jkaBackend_Submit
  * instrumentation — per-class (0 = world/other, 1 = ghoul2, set via
  * jkaGLDebugSetSubmitClass) submit / emitState / vertex counters and
@@ -84,6 +97,12 @@ typedef struct
     unsigned long long fetchTicks;
     unsigned int fetchVerts;
     unsigned int fetchFastVerts;
+    /* Night-shift perf (candidate 1): unique vertices actually
+     * fetched by the indexed path (per submitted index on every
+     * other path, where no dedup happens). Proof counter for the
+     * plan: lfetchT/ldrawT must fall at unchanged lvert while this
+     * reads ~unique/index of fetchVerts. */
+    unsigned int fetchUniqueVerts;
 } JkaGlSubmitStats;
 
 void jkaGLDebugSetSubmitClass(int cls);

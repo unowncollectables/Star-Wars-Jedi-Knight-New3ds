@@ -135,3 +135,40 @@ Lane B (m3-flush2-lane-b.md) convicted the fetch/convert loop in
 gl_draw.c (~90 ms of g2flush, outside both old accumulators) and
 shipped a bit-identical fast path. Build 14 carries both: fast
 fetch + FLOORDIAG (tex 2097 forced non-mipmap for one run).
+
+# JK Build 15 verdict — Nate's photo + log, Dec 4, 2026
+FLOOR STILL STATIC. Photo (corridor view): the yellow trim band
+renders across the floor and the walls are clean, but the floor
+surface itself is still multicolour static — the same surviving
+floor noise as Builds 13/14, unchanged by Build 15's reassert.
+Log: LoadWorld done (17,535 ms), 1,643 frames, EXIT CLEAN — a
+clean run, no crash, no FATAL.
+FLOORLOG: pre == post == record for BOTH tex 2097 (the floor,
+textures/rift/floor1b) and the control tex 2098, at every ladder
+phase — data DATA-MATCH, fmt 0, size 262144 (struct == record),
+dim 256x256, param wrapS=REPEAT / wrapT=REPEAT, maxLevel 5,
+allocLevels 6. The C3D_Tex struct at draw time is exactly what the
+layer's own records say it should be, before and after the
+jkaTexReassert rewrite.
+TEXLIVE: MATCH on all levels L0–L5 for both textures — the live
+texture memory at draw time checksums identically to the upload
+record on every level (2097: L0 68edf9ce, L1 98e1c8f3, L2
+66026c51, L3 fca49996, L4 814db267, L5 753081da; 2098 likewise
+MATCH L0–L5).
+VERDICT ON THE TWO SUSPECT MECHANISMS: (A) struct disturbance —
+DEAD. The struct fields are undisturbed at draw time; pre ==
+post == record, so there was nothing for the reassert to fix and
+the floor did not change. (B) memory stomp — DEAD. The texture
+bytes in memory at draw time are bit-identical to what was
+uploaded, on every mip level, for the floor texture and the
+control alike. With staged bytes (Build 14 TEXSUM), allocation,
+fetched texcoords, struct, and now live memory all proven, the
+fault is downstream of texture memory — in GPU sampling /
+register-block / TEV territory, which is where Build 16 looks.
+LOAD BAR: LOADSTAGE lines present in the log (16 / 24 / 32 / 40 /
+48 / 88 / 94 / 100%) — the load-progress bar worked log-side.
+FRAMET: character windows consistent with Build 14 — wall
+~78–85 ms, ghoul2 ~52–55 ms, g2flush ~35 ms (e.g. wall 82.15 /
+ghoul2 54.42 / g2flush 35.13; wall 85.03 / ghoul2 54.12 /
+g2flush 34.80). No perf regression from the reassert/FLOORLOG
+instrumentation.

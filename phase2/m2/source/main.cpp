@@ -1,6 +1,27 @@
 /*
- * Jedi Knight 3DS — Build 15 (M3 floor hunt: FLOORLOG/TEXLIVE +
- * bind-time texture re-assert + load progress bar)
+ * Jedi Knight 3DS — Build 16 (LoadScreen tex2d fix + indexed
+ * unique-vertex perf candidate; FLOORLOG/TEXLIVE + re-assert kept)
+ *
+ * Build 16 changes:
+ *  (1) LOADSCREEN TEX2D FIX (night-shift F2, convicted): Build 15's
+ *      LoadScreen disabled GL_TEXTURE_2D on both units and restored
+ *      neither; the renderer never re-enables unit0, so TEV stage0
+ *      was passthrough all run and the floor diffuse was never
+ *      sampled (Build 15's visual floor test void). LoadScreen now
+ *      saves each unit's tex2d enable and restores it after its
+ *      draws; the bar itself is unchanged. Proof target: STATELOG
+ *      unit0 tex2d=1 on the floor batch again (Builds 13/14 shape).
+ *  (2) PERF CANDIDATE 1+3 (night-shift perf impl, host-verified
+ *      bit-exact): indexed unique-vertex submission (23,925 indexes
+ *      reference only ~6.5k unique verts) + fetchVertexFast
+ *      force-inline/single-unit + fetch directly into the VBuf.
+ *      Default ON; the harness A/B-alternates indexedOpt per
+ *      summary window (NOTE lines) and FRAMET gains lfetchUniq.
+ *  (3) F3's attribute/TEV audit landed and EXONERATED the layer
+ *      (loaders, BufInfo 0x3210, shader, TEV pairing all proven
+ *      correct; walls are the passing control) — no F3 fix to
+ *      carry. FLOORLOG/TEXLIVE + bind-time re-assert stay in as
+ *      the ongoing witnesses; the ladder is unchanged.
  *
  * Build 15 changes:
  *  (1) FLOOR HUNT (the headline): by Build 14's log, everything
@@ -133,7 +154,7 @@
  * House style: build number on log line 1, flush-per-line SD log,
  * HOME suspend survival, START to exit, clean-exit line.
  *
- * Log: sdmc:/jka/build15.log
+ * Log: sdmc:/jka/build16.log
  */
 #include <3ds.h>
 #include <stdio.h>
@@ -157,9 +178,9 @@
 
 extern "C" refexport_t *QDECL GetRefAPI(int apiVersion, refimport_t *refimp);
 
-#define BUILD_NUMBER 15
+#define BUILD_NUMBER 16
 #define BUILD_TAG "JKP2-M3FLOOR-178"
-#define LOG_PATH "sdmc:/jka/build15.log"
+#define LOG_PATH "sdmc:/jka/build16.log"
 #define PORT_DIR "sdmc:/jka"
 #define BASE_DIR "sdmc:/jka/base"
 #define EXPECTED_COMMIT_178 (186646528LL)
@@ -255,9 +276,21 @@ static byte *ExtractVis(const byte *bsp, int bspLen, int *numClusters, int *clus
  * 48 -> 88 step across it — not an animation: the bar moves when a
  * stage completes. Stage labels land in the log as LOADSTAGE lines
  * and on the bottom-screen console. Runs on the worker thread, which
- * owns the citro3d context; the renderer's first frame re-emits all
- * state (jkaEmittedValid is reset at BeginFrame), so the load
- * screen's disables/matrices cannot leak into the render. */
+ * owns the citro3d context.
+ *
+ * Build 16 fix (night-shift F2, night-shift-floor-tex2d.md): the
+ * Build 15 version of this function disabled GL_TEXTURE_2D on both
+ * units and restored neither. That claim above used to read "the
+ * renderer's first frame re-emits all state, so the disables cannot
+ * leak" — WRONG for tex2d: BeginFrame's emitState re-emits the
+ * CURRENT jkaState, it restores nothing, and the renderer never
+ * re-enables unit0 (GL_SetDefaultState is one-shot at init;
+ * DrawMultitextured manages unit1 only). Result: every Build 15
+ * STATELOG showed unit0 tex2d=0, TEV stage0 went passthrough, and
+ * the floor's diffuse (tex 2097) was bound but never sampled —
+ * Build 15's visual floor test was void. Fix: save each unit's
+ * tex2d enable before disabling and restore it after the draws;
+ * the active unit is left at 0, exactly as the old code left it. */
 static void LoadScreen(int pct, const char *stage) {
   HLog("LOADSTAGE %d%% %s", pct, stage);
   jkaGL_PlatformBeginFrame();
@@ -269,8 +302,10 @@ static void LoadScreen(int pct, const char *stage) {
   jkaGLDisable(GL_FOG);
   jkaGLDisable(GL_CULL_FACE);
   jkaGLActiveTextureARB(GL_TEXTURE0_ARB);
+  const GLboolean saveTex2d0 = jkaGLIsEnabled(GL_TEXTURE_2D);
   jkaGLDisable(GL_TEXTURE_2D);
   jkaGLActiveTextureARB(GL_TEXTURE1_ARB);
+  const GLboolean saveTex2d1 = jkaGLIsEnabled(GL_TEXTURE_2D);
   jkaGLDisable(GL_TEXTURE_2D);
   jkaGLActiveTextureARB(GL_TEXTURE0_ARB);
   jkaGLMatrixMode(GL_PROJECTION);
@@ -299,6 +334,13 @@ static void LoadScreen(int pct, const char *stage) {
     jkaGLVertex2f(x1, 164.0f); jkaGLVertex2f(40.0f, 164.0f);
     jkaGLEnd();
   }
+  /* Restore the borrowed per-unit tex2d enables (Build 16, F2 fix);
+   * active unit ends at 0, as the pre-fix code left it. */
+  jkaGLActiveTextureARB(GL_TEXTURE0_ARB);
+  if (saveTex2d0) jkaGLEnable(GL_TEXTURE_2D); else jkaGLDisable(GL_TEXTURE_2D);
+  jkaGLActiveTextureARB(GL_TEXTURE1_ARB);
+  if (saveTex2d1) jkaGLEnable(GL_TEXTURE_2D); else jkaGLDisable(GL_TEXTURE_2D);
+  jkaGLActiveTextureARB(GL_TEXTURE0_ARB);
   jkaGL_PlatformPresent(0);
 }
 
@@ -421,6 +463,8 @@ static void RunBuild(void) {
   unsigned windowStartFrame = 0;
   int ladderPhase = -1; /* Build 12 red-smear ladder (m3-redsmear-audit.md) */
   int skinOptMode = 1; /* r_g2SkinOpt value active during the current summary window */
+  int indexedOptMode = 1; /* GL-layer indexed unique-vertex path (night-shift perf candidate 1) active during the current summary window; summaries A/B it like r_g2SkinOpt */
+  jkaGLDebugSetIndexedOpt(1); /* default ON: host-verified bit-exact (night-shift-perf-impl.md) */
   bool speedsOn = true;
 
   jkaFtReset(); /* Build 12 FRAMET (Lane B): accumulators start clean */
@@ -556,7 +600,7 @@ static void RunBuild(void) {
            * the layer counters too). */
           JkaGlSubmitStats ls;
           jkaGLDebugGetSubmitStats(&ls);
-          HLog("FRAMET win=%df wall=%.2f front=%.2f world=%.2f ghoul2=%.2f other=%.2f present=%.2f harness=%.2f resid=%.2f surfs(w/g/o)=%.1f/%.1f/%.1f g2surf=%.2f g2flush=%.2f wflush=%.2f lsub(w/g)=%.1f/%.1f lemit(w/g)=%.1f/%.1f lvert(w/g)=%.0f/%.0f lemitT=%.2f ldrawT=%.2f lfetchT=%.2f lfetchFast=%.0f%% shade=%.2f",
+          HLog("FRAMET win=%df wall=%.2f front=%.2f world=%.2f ghoul2=%.2f other=%.2f present=%.2f harness=%.2f resid=%.2f surfs(w/g/o)=%.1f/%.1f/%.1f g2surf=%.2f g2flush=%.2f wflush=%.2f lsub(w/g)=%.1f/%.1f lemit(w/g)=%.1f/%.1f lvert(w/g)=%.0f/%.0f lemitT=%.2f ldrawT=%.2f lfetchT=%.2f lfetchFast=%.0f%% lfetchUniq=%.0f shade=%.2f",
                wf, wallMs, sec[JKA_FT_FRONT], sec[JKA_FT_WORLD], sec[JKA_FT_GHOUL2],
                sec[JKA_FT_OTHER], sec[JKA_FT_PRESENT], sec[JKA_FT_HARNESS], wallMs - sum,
                (double)jkaFtSurfs[JKA_FT_WORLD] / wf, (double)jkaFtSurfs[JKA_FT_GHOUL2] / wf,
@@ -573,6 +617,11 @@ static void RunBuild(void) {
                 * ComputeColors + ComputeTexCoords, both classes). */
                (double)ls.fetchTicks / 268123.480 / wf,
                ls.fetchVerts ? (double)ls.fetchFastVerts * 100.0 / (double)ls.fetchVerts : 0.0,
+               /* Night-shift perf (candidate 1 proof counter):
+                * unique vertices fetched per frame — must read
+                * ~6.9k in character windows while lvert(g) stays
+                * 23,925 in indexedOpt=1 windows. */
+               (double)ls.fetchUniqueVerts / wf,
                sec[JKA_FT_SHADE]);
         }
         jkaFtReset();
@@ -583,6 +632,12 @@ static void RunBuild(void) {
       skinOptMode = skinOptMode ? 0 : 1;
       M2_SetCvar("r_g2SkinOpt", skinOptMode ? "1" : "0");
       HLog("NOTE r_g2SkinOpt -> %d for the next window (M3 PATCH 04 A/B)", skinOptMode);
+      /* A/B the indexed unique-vertex path the same way: alternate
+       * the GL-layer switch every window so one log prices indexed
+       * vs Build 14 expanded fetch on identical content. */
+      indexedOptMode = indexedOptMode ? 0 : 1;
+      jkaGLDebugSetIndexedOpt(indexedOptMode);
+      HLog("NOTE indexedOpt -> %d for the next window (night-shift perf candidate 1 A/B)", indexedOptMode);
       windowStartFrame = frame;
       lastSummary = now;
     } else {

@@ -44,6 +44,24 @@
 volatile unsigned long long jkaGlFetchTicks = 0;
 volatile unsigned int jkaGlFetchVerts = 0;
 volatile unsigned int jkaGlFetchFastVerts = 0;
+/* Night-shift perf (candidate 1): unique vertices actually fetched.
+ * On the indexed path this counts each batch vertex once; on every
+ * other path it counts the per-index/per-vertex fetches (no dedup
+ * happens there), so the counter pair fetchVerts/fetchUniqueVerts
+ * prices the dedup directly in the FRAMET line. */
+volatile unsigned int jkaGlFetchUniqueVerts = 0;
+
+/* Night-shift perf A/B switch (candidates 1+3), same debug-setter
+ * discipline as jkaTcSwap: non-zero enables the indexed
+ * unique-vertex path + direct-to-VBuf fetch. DEFAULT ON: the host
+ * equivalence check (phase2/scratch/perf-candidate/hostcheck.c,
+ * results in phase2/night-shift-perf-impl.md) shows the indexed
+ * path's expanded vertex stream is bit-identical to the original
+ * per-index path across the real tess layouts and the fallback
+ * deviations. Set to 0 for the Build 14 behaviour. */
+static int jkaIndexedOpt = 1;
+void jkaGLDebugSetIndexedOpt(int on) { jkaIndexedOpt = on ? 1 : 0; }
+int  jkaGLDebugIndexedOpt(void) { return jkaIndexedOpt; }
 
 /* GL spec type constants not carried by jka_gl.h (values are the
  * published GL constants; used only for client-array type decoding). */
@@ -246,7 +264,19 @@ static int fetchFastLayout(JkaFastLayout *fl)
     return 1;
 }
 
-static void fetchVertexFast(GLint idx, JkaVertex *out, const JkaFastLayout *fl)
+/* Night-shift perf (candidate 3): the Build 14 ELF showed
+ * fetchVertexFast as a real bl-called function per index
+ * (night-shift-perf-plan.md candidate 3, point 1). Force it inline
+ * into the fetch loops, and add a single-unit specialization:
+ * Ghoul2 batches never enable the unit-1 texcoord array, so the
+ * two-unit loop's second iteration is pure overhead there. Both
+ * variants produce bit-identical output to the loop above them in
+ * history (the 1U variant is exactly the loop with u==1 resolved
+ * to the current-texcoord branch, which is what tcBase[1]==NULL
+ * selects); the host equivalence check covers both. */
+#define JKA_FORCE_INLINE static inline __attribute__((always_inline))
+
+JKA_FORCE_INLINE void fetchVertexFast(GLint idx, JkaVertex *out, const JkaFastLayout *fl)
 {
     int u;
     memcpy(out->pos, fl->posBase + (size_t)idx * 16, 3 * sizeof(float));
@@ -270,6 +300,33 @@ static void fetchVertexFast(GLint idx, JkaVertex *out, const JkaFastLayout *fl)
             out->tc[u][1] = jkaCurTC[u][1];
         }
     }
+    tcMaybeSwap(out);
+}
+
+/* Single-unit specialization: valid only when fl->tcBase[1] is NULL
+ * (unit-1 array disabled or pointerless), which is the Ghoul2 case. */
+JKA_FORCE_INLINE void fetchVertexFast1U(GLint idx, JkaVertex *out, const JkaFastLayout *fl)
+{
+    memcpy(out->pos, fl->posBase + (size_t)idx * 16, 3 * sizeof(float));
+    if (fl->colBase)
+    {
+        const unsigned char *c = fl->colBase + (size_t)idx * 4;
+        out->col[0] = jkaUbyteNorm[c[0]];
+        out->col[1] = jkaUbyteNorm[c[1]];
+        out->col[2] = jkaUbyteNorm[c[2]];
+        out->col[3] = jkaUbyteNorm[c[3]];
+    } else {
+        out->col[0] = jkaCurColor[0]; out->col[1] = jkaCurColor[1];
+        out->col[2] = jkaCurColor[2]; out->col[3] = jkaCurColor[3];
+    }
+    if (fl->tcBase[0])
+        memcpy(out->tc[0], fl->tcBase[0] + (size_t)idx * 8, 2 * sizeof(float));
+    else {
+        out->tc[0][0] = jkaCurTC[0][0];
+        out->tc[0][1] = jkaCurTC[0][1];
+    }
+    out->tc[1][0] = jkaCurTC[1][0];
+    out->tc[1][1] = jkaCurTC[1][1];
     tcMaybeSwap(out);
 }
 
@@ -531,6 +588,39 @@ void jkaGLDrawArrays(GLenum mode, GLint first, GLsizei count)
         JKA_LOG_ONCE("jkaGL: DrawArrays with no vertex array; draw dropped");
         return;
     }
+    /* Night-shift perf (candidate 3): for the common TRIANGLES case
+     * fetch directly into the backend's linear vertex buffer when it
+     * is offered, deleting the drawChunks memcpy entirely (the
+     * backend recognises its own pointer and skips the copy).
+     * Sequential indices are all distinct, so unique == count. */
+    if (jkaIndexedOpt && mode == GL_TRIANGLES && jkaAccCount == 0)
+    {
+        JkaVertex *dv = jkaBackend_DirectVerts(count);
+        if (dv)
+        {
+            JkaFastLayout fl;
+            const int fast = fetchFastLayout(&fl);
+            const int trim = count - (count % 3);
+            const unsigned long long ft0 = JKA_FETCH_TICK();
+            if (count % 3)
+                jkaGL_Log("jkaGL: GL_TRIANGLES draw with %d verts (not a multiple of 3); trailing %d dropped", count, count % 3);
+            if (fast && !fl.tcBase[1])
+                for (i = 0; i < trim; i++)
+                    fetchVertexFast1U(first + i, &dv[i], &fl);
+            else if (fast)
+                for (i = 0; i < trim; i++)
+                    fetchVertexFast(first + i, &dv[i], &fl);
+            else
+                for (i = 0; i < trim; i++)
+                    fetchVertex(first + i, &dv[i]);
+            jkaGlFetchTicks += JKA_FETCH_TICK() - ft0;
+            jkaGlFetchVerts += (unsigned int)count;
+            jkaGlFetchUniqueVerts += (unsigned int)count;
+            if (fast) jkaGlFetchFastVerts += (unsigned int)count;
+            jkaBackend_Submit(dv, trim);
+            return;
+        }
+    }
     /* Fetch into the accumulator buffer as scratch (conversion has its
      * own buffer), then restore the count — Begin/End state is untouched
      * because DrawArrays is only legal outside Begin/End. */
@@ -539,7 +629,10 @@ void jkaGLDrawArrays(GLenum mode, GLint first, GLsizei count)
         JkaFastLayout fl;
         const int fast = fetchFastLayout(&fl);
         const unsigned long long ft0 = JKA_FETCH_TICK();
-        if (fast)
+        if (fast && !fl.tcBase[1])
+            for (i = 0; i < count; i++)
+                fetchVertexFast1U(first + i, &jkaAcc[jkaAccCount + i], &fl);
+        else if (fast)
             for (i = 0; i < count; i++)
                 fetchVertexFast(first + i, &jkaAcc[jkaAccCount + i], &fl);
         else
@@ -547,6 +640,7 @@ void jkaGLDrawArrays(GLenum mode, GLint first, GLsizei count)
                 fetchVertex(first + i, &jkaAcc[jkaAccCount + i]);
         jkaGlFetchTicks += JKA_FETCH_TICK() - ft0;
         jkaGlFetchVerts += (unsigned int)count;
+        jkaGlFetchUniqueVerts += (unsigned int)count;
         if (fast) jkaGlFetchFastVerts += (unsigned int)count;
     }
     {
@@ -555,6 +649,163 @@ void jkaGLDrawArrays(GLenum mode, GLint first, GLsizei count)
         submitConverted(jkaAcc + base, count, mode);
         jkaAccCount = base;
     }
+}
+
+/* ------------------------------------------------------------------ */
+/* Indexed unique-vertex submission (night-shift perf, candidate 1)  */
+/*                                                                     */
+/* Tess indexes are batch-local and batches cap <1,000 verts (M0     */
+/* audit), but Build 14's counters show 23,925 Ghoul2 indexes over    */
+/* only 6,497 unique verts — the expanded path fetches every vertex  */
+/* 3.68x and then memcpy's the full 44 B stream again in drawChunks. */
+/* This path fetches each unique vertex once (force-inlined fast     */
+/* fetch, single-unit specialization when unit 1 is unbound),        */
+/* builds a u16 index buffer, and submits through                    */
+/* jkaBackend_SubmitIndexed / C3D_DrawElements. Vertices are         */
+/* fetched directly into the backend's linear buffer when offered    */
+/* (candidate 3), so no copy remains on the common path.             */
+/*                                                                     */
+/* Fallback discipline (same as Build 14's fast path): ANY deviation */
+/* — non-triangle mode, generic layout, index outside u16 range,     */
+/* allocation failure, A/B switch off — returns 0 and the caller     */
+/* runs the original expanded path unchanged.                        */
+/* ------------------------------------------------------------------ */
+static int           *jkaRemap = NULL;
+static int            jkaRemapCap = 0;
+static JkaVertex     *jkaUniqScratch = NULL;
+static int            jkaUniqCap = 0;
+static unsigned short *jkaIdxScratch = NULL;
+static int            jkaIdxCap = 0;
+
+static int drawElementsIndexed(GLenum mode, GLsizei count, GLenum type,
+                               const GLvoid *indices, const JkaFastLayout *fl)
+{
+    GLsizei i;
+    int trim, maxIdx = -1, uniq = 0;
+    JkaVertex *dstVerts;
+    unsigned short *dstIdx;
+    const unsigned long long ft0 = JKA_FETCH_TICK();
+
+    if (mode != GL_TRIANGLES || count < 3) return 0;
+    trim = count - (count % 3);
+
+    /* Pass 1: widest index. Direct loads (candidate 3): tess index
+     * arrays are aligned glIndex_t arrays from the renderer. */
+    if (type == GL_UNSIGNED_INT)
+    {
+        const unsigned int *ib = (const unsigned int*)indices;
+        for (i = 0; i < trim; i++) if ((int)ib[i] > maxIdx) maxIdx = (int)ib[i];
+    }
+    else if (type == GL_UNSIGNED_SHORT)
+    {
+        const unsigned short *ib = (const unsigned short*)indices;
+        for (i = 0; i < trim; i++) if ((int)ib[i] > maxIdx) maxIdx = (int)ib[i];
+    }
+    else
+    {
+        const unsigned char *ib = (const unsigned char*)indices;
+        for (i = 0; i < trim; i++) if ((int)ib[i] > maxIdx) maxIdx = (int)ib[i];
+    }
+    /* Unique count <= maxIdx+1 must fit the u16 index + VBuf design. */
+    if (maxIdx < 0 || maxIdx >= 65536) return 0;
+
+    if (maxIdx + 1 > jkaRemapCap)
+    {
+        int *nb = (int*)realloc(jkaRemap, (size_t)(maxIdx + 1) * sizeof(int));
+        if (!nb) return 0;
+        jkaRemap = nb; jkaRemapCap = maxIdx + 1;
+    }
+    memset(jkaRemap, 0xFF, (size_t)(maxIdx + 1) * sizeof(int));
+
+    /* Fetch destination: the backend's linear buffer if offered
+     * (deletes the submit copy), else layer scratch. */
+    dstVerts = jkaBackend_DirectVerts(maxIdx + 1);
+    if (!dstVerts)
+    {
+        if (maxIdx + 1 > jkaUniqCap)
+        {
+            JkaVertex *nb = (JkaVertex*)realloc(jkaUniqScratch, (size_t)(maxIdx + 1) * sizeof(JkaVertex));
+            if (!nb) return 0;
+            jkaUniqScratch = nb; jkaUniqCap = maxIdx + 1;
+        }
+        dstVerts = jkaUniqScratch;
+    }
+    dstIdx = jkaBackend_DirectIndices(trim);
+    if (!dstIdx)
+    {
+        if (trim > jkaIdxCap)
+        {
+            unsigned short *nb = (unsigned short*)realloc(jkaIdxScratch, (size_t)trim * sizeof(unsigned short));
+            if (!nb) return 0;
+            jkaIdxScratch = nb; jkaIdxCap = trim;
+        }
+        dstIdx = jkaIdxScratch;
+    }
+
+    /* Pass 2: fetch each unique vertex once, emit remapped u16s. */
+    if (type == GL_UNSIGNED_INT)
+    {
+        const unsigned int *ib = (const unsigned int*)indices;
+        if (!fl->tcBase[1])
+            for (i = 0; i < trim; i++)
+            {
+                int u = jkaRemap[ib[i]];
+                if (u < 0) { u = uniq++; jkaRemap[ib[i]] = u; fetchVertexFast1U((GLint)ib[i], &dstVerts[u], fl); }
+                dstIdx[i] = (unsigned short)u;
+            }
+        else
+            for (i = 0; i < trim; i++)
+            {
+                int u = jkaRemap[ib[i]];
+                if (u < 0) { u = uniq++; jkaRemap[ib[i]] = u; fetchVertexFast((GLint)ib[i], &dstVerts[u], fl); }
+                dstIdx[i] = (unsigned short)u;
+            }
+    }
+    else if (type == GL_UNSIGNED_SHORT)
+    {
+        const unsigned short *ib = (const unsigned short*)indices;
+        if (!fl->tcBase[1])
+            for (i = 0; i < trim; i++)
+            {
+                int u = jkaRemap[ib[i]];
+                if (u < 0) { u = uniq++; jkaRemap[ib[i]] = u; fetchVertexFast1U((GLint)ib[i], &dstVerts[u], fl); }
+                dstIdx[i] = (unsigned short)u;
+            }
+        else
+            for (i = 0; i < trim; i++)
+            {
+                int u = jkaRemap[ib[i]];
+                if (u < 0) { u = uniq++; jkaRemap[ib[i]] = u; fetchVertexFast((GLint)ib[i], &dstVerts[u], fl); }
+                dstIdx[i] = (unsigned short)u;
+            }
+    }
+    else
+    {
+        const unsigned char *ib = (const unsigned char*)indices;
+        if (!fl->tcBase[1])
+            for (i = 0; i < trim; i++)
+            {
+                int u = jkaRemap[ib[i]];
+                if (u < 0) { u = uniq++; jkaRemap[ib[i]] = u; fetchVertexFast1U((GLint)ib[i], &dstVerts[u], fl); }
+                dstIdx[i] = (unsigned short)u;
+            }
+        else
+            for (i = 0; i < trim; i++)
+            {
+                int u = jkaRemap[ib[i]];
+                if (u < 0) { u = uniq++; jkaRemap[ib[i]] = u; fetchVertexFast((GLint)ib[i], &dstVerts[u], fl); }
+                dstIdx[i] = (unsigned short)u;
+            }
+    }
+
+    jkaGlFetchTicks += JKA_FETCH_TICK() - ft0;
+    jkaGlFetchVerts += (unsigned int)count;
+    jkaGlFetchFastVerts += (unsigned int)count;
+    jkaGlFetchUniqueVerts += (unsigned int)uniq;
+    if (count % 3)
+        jkaGL_Log("jkaGL: GL_TRIANGLES draw with %d verts (not a multiple of 3); trailing %d dropped", count, count % 3);
+    jkaBackend_SubmitIndexed(dstVerts, uniq, dstIdx, trim);
+    return 1;
 }
 
 void jkaGLDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid *indices)
@@ -581,6 +832,47 @@ void jkaGLDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid *in
      * backend chunks oversize submissions. We expand indices to a
      * triangle soup in the interleaved format, so no 16-bit index limit
      * exists anywhere in this layer. */
+    {
+        JkaFastLayout fl;
+        const int fast = fetchFastLayout(&fl);
+        /* Candidate 1: indexed unique-vertex submission (fast layout
+         * only; any deviation inside returns 0 -> expanded path). */
+        if (jkaIndexedOpt && fast &&
+            drawElementsIndexed(mode, count, type, indices, &fl))
+            return;
+        /* Candidate 3: expanded fetch directly into the backend's
+         * linear buffer for the common TRIANGLES case, deleting the
+         * drawChunks memcpy even when the indexed path declined
+         * (e.g. generic layout). */
+        if (jkaIndexedOpt && mode == GL_TRIANGLES && jkaAccCount == 0)
+        {
+            JkaVertex *dv = jkaBackend_DirectVerts(count);
+            if (dv)
+            {
+                const int trim = count - (count % 3);
+                const unsigned char *ib = (const unsigned char*)indices;
+                const unsigned long long ft0 = JKA_FETCH_TICK();
+                for (i = 0; i < trim; i++)
+                {
+                    GLint idx;
+                    if (type == GL_UNSIGNED_INT)        { idx = (GLint)((const unsigned int*)indices)[i]; }
+                    else if (type == GL_UNSIGNED_SHORT) { idx = ((const unsigned short*)indices)[i]; }
+                    else                                { idx = ib[i]; }
+                    if (fast && !fl.tcBase[1]) fetchVertexFast1U(idx, &dv[i], &fl);
+                    else if (fast)             fetchVertexFast(idx, &dv[i], &fl);
+                    else                       fetchVertex(idx, &dv[i]);
+                }
+                jkaGlFetchTicks += JKA_FETCH_TICK() - ft0;
+                jkaGlFetchVerts += (unsigned int)count;
+                jkaGlFetchUniqueVerts += (unsigned int)count;
+                if (fast) jkaGlFetchFastVerts += (unsigned int)count;
+                if (count % 3)
+                    jkaGL_Log("jkaGL: GL_TRIANGLES draw with %d verts (not a multiple of 3); trailing %d dropped", count, count % 3);
+                jkaBackend_Submit(dv, trim);
+                return;
+            }
+        }
+    }
     if (!accReserve(count)) return;
     {
         int base = jkaAccCount;
@@ -594,11 +886,13 @@ void jkaGLDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid *in
             if (type == GL_UNSIGNED_INT)        { unsigned int v; memcpy(&v, ib + (size_t)i * 4, 4); idx = (GLint)v; }
             else if (type == GL_UNSIGNED_SHORT) { unsigned short v; memcpy(&v, ib + (size_t)i * 2, 2); idx = v; }
             else                                { idx = ib[i]; }
-            if (fast) fetchVertexFast(idx, &jkaAcc[jkaAccCount + i], &fl);
-            else      fetchVertex(idx, &jkaAcc[jkaAccCount + i]);
+            if (fast && !fl.tcBase[1]) fetchVertexFast1U(idx, &jkaAcc[jkaAccCount + i], &fl);
+            else if (fast)             fetchVertexFast(idx, &jkaAcc[jkaAccCount + i], &fl);
+            else                       fetchVertex(idx, &jkaAcc[jkaAccCount + i]);
         }
         jkaGlFetchTicks += JKA_FETCH_TICK() - ft0;
         jkaGlFetchVerts += (unsigned int)count;
+        jkaGlFetchUniqueVerts += (unsigned int)count;
         if (fast) jkaGlFetchFastVerts += (unsigned int)count;
         jkaAccCount += count;
         submitConverted(jkaAcc + base, count, mode);
