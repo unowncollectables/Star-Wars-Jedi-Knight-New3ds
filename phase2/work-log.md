@@ -825,3 +825,230 @@ Azahar (present path unreliable for orientation, per M4-1) —
 hardware decides via builds/test-card-m4-2.md: splash upright?
 video animating? yellow bar tracks video or frozen? labels
 visible? button text upright?
+
+**Build M4-2 hardware verdict (Nate's photo, Dec 4, 2026):**
+Evidence is Nate's hardware photo
+(`~/workspace/user/files/30D82D01-DDDA-43D9-946F-C00CACAD1833-photo-4BD2BBED-3D8C-4E58-ADF2-7E16B988D1F6.jpg`);
+this run's `m4boot.log` has not arrived — the photo's bottom
+screen carries the counters. Full verdict:
+hardware-verdict-m4-2.md. ROW FLIP FIXED on hardware — the upright
+image is menu/splash.jpg drawn once by R_Splash (rd-vanilla/
+tr_init.cpp, R_Init → WIN_Present), image-content match exact
+including the legal fine print at the bottom of the photo. Flip
+scope: proven for static image uploads through the shared staging
+helper (uploadStagedLevel); TexSubImage re-uploads share that
+helper so the cinematic flips identically BY CONSTRUCTION, but
+the videologo window is not visible in the photo, so the
+cinematic's on-screen orientation is not directly witnessed;
+harness/world builds do not compile the flip in (macro off) —
+world-texture orientation remains an open harness question, NOT
+settled by this photo. **CORRECTION to the earlier record: tex
+2056 (M4-1 log) is the SPLASH downscaled to 256×256 by the
+layer's MAX_TEXTURE_SIZE=256, NOT "the RoQ cinematic scratch
+image" as the M4-1 investigation claimed.** TexSubImage2D LIVE
+on hardware: bottom-screen counters texSubApplied=5040,
+texSubDropped=0, frames=10,027 at fps=15.3, state=1 — the menu
+background cinematic (videologo shader = videoMap video/ja01,
+drawn in the background_video item's 256×256 centre window)
+updates continuously; the repeating "ENG HACK: approxmimating
+cinematic for Rage Pro or Voodoo" line is RoQ_init's notice
+(maxTextureSize<=256 clamp), prints per cinematic (re)open.
+CONSOLE MUTEX FIXED: the bottom-screen log is fully legible,
+zero interleave garbling (contrast the M4-1 photo). BUT the
+screen is still the SPLASH, not the live menu: the menu IS
+running (MENU REACHED state=CA_DISCONNECTED keyCatchers=0x2;
+~17–19 submits/frame in Azahar reports, consistent with the full
+main.menu item census), yet NONE of main.menu's
+WINDOW_STYLE_SHADER art items reach the screen (background
+gfx/menus/main_background, ring, centerwindow, leftwindow,
+rightwindow, background_text/_b side strips, starwars logo,
+background_video window) — the once-presented R_Splash frame
+shows through everywhere the menu doesn't draw. TEXT RENDERS AS
+SOLID SLABS: EXIT is a solid yellow slab at native resolution
+(glyph quads merged, only vestigial seams); the small yellow
+artifact overlapping the splash's "KNIGHT:" colon is the
+CONTROLS button text at its authored rect. Mechanism localised:
+the menu fonts carry glyph coverage ENTIRELY in the texture
+ALPHA channel (anewhope.tga pixel census: empty texels
+(0,0,0,0), glyph texels (255,255,255,coverage)) — that coverage
+is not reaching the framebuffer in the layer's text path;
+convertPixels is exonerated (RGBA8 path preserves alpha; 565
+only for caller-packed uploads); remaining suspects UNCONVICTED
+(TEV alpha combine for these draws, blend-factor translation,
+vertex-alpha handling, or the bound texture at glyph submits) —
+they go to the M4-3 census. LABEL POSITIONS: NO global UI
+offset — against ui/main.menu ground truth (assets1.pk3), EXIT
+(rect 255 444 130 24) sits exactly at its authored bottom-centre
+position, the CONTROLS slab overlays its authored rect
+(456 212 130 24), NEW/LOAD/SETUP share rows y=212/310; the
+earlier "labels cropped at the bottom edge" read conflated EXIT
++ the splash's own fine print — the labels problem is the
+text-rendering problem, not positioning (draw order note:
+SCR_DrawScreenField draws UI over the state field; the splash
+persists only because the art items don't draw). YELLOW BAR:
+NOT CONVICTED — the wide yellow bar under the logo (menu space
+≈ x 107–588, y 293–336) is NOT the button_glow texture
+(gfx/menus/menu_buttonback.jpg is a dark-BLUE gradient, wrong
+colour and shape), NOT splash content (menu/splash.jpg contains
+no yellow element), NOT RoQ content (all 14 RoQs frame-scanned:
+openinglogos = LucasArts/Raven logos, ja01 = planets,
+ja02–ja12 + jk0101_sw = story/crawl — none matches), NOT
+jediacademy.tga content (2-line lockup, no bar); it shares the
+text colour family (forecolor/descColor 1 .682 0) and spans the
+LOAD/SETUP row band (buttons y 310–334, undertexts y 292–317)
+but is continuous across the centre where no item exists —
+identity deferred to the M4-3 census. Also unidentified: the
+small picture-like object at the top-left of the photo matches
+NO main.menu item rect (uis.debugMode debug text is gated off;
+reflection and a misplaced videologo draw are both unproven) —
+the census will catch it if it is a submit. **Next step: the
+M4-3 full-frame submit census** (pointer: hardware-verdict-m4-2.md
+§§4–7 / Open items).
+
+**M4-3 (tag M4BOOT3, UniqueId 0x4A4C2) — Dec 4, 2026:** full-frame
+SUBMIT CENSUS build. M4-2's labels probe failed by design: its
+one-shot CLIPLOG/STATELOG arms were consumed by the frame's FIRST
+submit (the fullscreen background quad) in the Azahar run and, by
+construction, in Nate's hardware run — no art/glyph submit was
+ever captured. M4-3 replaces it with a census. Full record:
+phase2/m4-3-impl.md. (1) gl_texture.c gains `jkaTexDebugMean()` —
+mean colour of a texture's retained level-0 CPU copy (every 97th
+texel; RGBA8 [A,B,G,R]→GL order, RGB565 5/6/5). (2) gl_core.c
+gains the census arm `jkaGLDebugArmCensus(n)`: while armed, every
+submit logs one line — idx, vert count, menu-space rect (verts
+through jkaClipRows, same math as clipLogSubmit), unit-0 texture
+name/size/mean, verts[0] colour, tex2d/texEnv/blend/alpha/depth
+state — then CENSUS DONE. Inert unless armed; harness builds
+unaffected. (3) client_boot arms `jkaGLDebugArmCensus(80)` at
+MENU REACHED with the `M4 CENSUS ARMED` marker. Flip gate
+unchanged (hardware-proven). **Azahar verification (plain Azahar,
+CIA-install route, isolated scratch/azahar-m4, display :96): PASS
+gate criteria.** Evidence-20261204-163259: Com_Init complete,
+MENU REACHED (frames=300, fps=14.1), flip line at line 6, 80
+CENSUS lines perfectly periodic at **17 submits/frame**, CENSUS
+DONE submits=80, texSubApplied=5689 dropped=0, 5,766 frames at
+~16 fps, no FATAL/EB-ERROR; START missed (known focus quirk,
+M4-2 run-1 precedent — kill-ended log accepted).
+**Census convictions (Azahar submit stream; hardware census is
+the same build's payload):** (a) ALL shader-art submits are
+present every frame with real textures + sane state — bands,
+fullscreen dark-blue layer (tex 2090, mean a=0.812), window glow
+stack (mean alphas 0.076/0.039), centre halves, right panel ×3,
+gold corner item + additive fade pass; video window = tex 2056
+at (107,150)-(448,342). The client/draw-list is EXONERATED —
+the art loss is at/below emit/sample. (b) ALL text is one batch:
+168 verts, rect (19,52)-(350,440), font tex 2083 256x128 with
+mean RGB (1,1,1) / mean alpha 0.124 IN THE RETAINED CPU COPY —
+alpha-carried coverage survives into the layer; col0 honest
+white-grey, blend SRC_ALPHA/ONE_MINUS, MODULATE, aTest off.
+Slab fault is BELOW submit (emit/texenv/sampling). (c) NO submit
+matches the yellow bar rect (107,293)-(588,336) or carries yellow
+there — the bar is NOT a menu draw item; only candidates are
+video-texture content (x≤448) or a present-stage artefact; the
+bar's reach to x=588 stays UNPROVEN. (d) NO submit at the
+top-left object ≈(11,9)-(61,65) — that area is only covered by
+the top band, the fullscreen submits, and the glyph batch union;
+no dedicated item exists in the draw stream. Hardware decides
+the rest via builds/test-card-m4-3.md (one menu photo + START
+exit + sdmc:/jka/m4boot.log — the census is the payload).
+
+## M4-3 fold-in: ABI flag-day + frozen identity (Dec 4, 2026)
+
+- Programme-support ABI audit caught JK's live `-fno-short-enums`
+  hazard at the savegame boundary (1-byte enums DWARF-proven in the
+  shipped objects; whole-struct save writes vs the 4-byte-enum
+  desktop fixture). Flag added to `m4/Makefile` + all 8 harness
+  Makefiles, full rebuild. DWARF verification: `q_shared.o` all
+  enums byte_size 4 (EPointType 1 -> 4); `ojk_saved_game.o` zero
+  1-byte enums. Landed before savegames are supported — nothing
+  live invalidated.
+- FBI-alignment audit: M4 title identity FROZEN at UniqueId
+  0x4A4C2 / CTR-P-JKM4 (title 0x0004000004A4C200). Build number
+  now rides in the CIA version field; the shipped makerom binary
+  drops -ver's minor/micro fields (empirical: 1072->1024, 48->0),
+  so the number rides in the major field: M4-3 = -ver 3072.
+  Shipped CIA parsed back: title 0x0004000004A4C200, version
+  3072 -> 3.0.0. Detail: phase2/m4-3-impl.md.
+
+## M4-4: menu fixes + art arms + classes 13/44/62 (Dec 4, 2026)
+
+- Fix build for the M4-3 verdict (tag M4BOOT4, CIA parsed back:
+  title 0x0004000004A4C200, version 4096 -> 4.0.0). (1) Yellow
+  bar: host presents ONE clean cleared frame at MENU REACHED —
+  the loadscreen's 88% fill residue cannot survive it. (2) Font
+  slab (textslab §7.1): NoMip demote branch in texParamCommon;
+  the rebuild (texBuild(t,0) from the retained CPU copy) is
+  DEFERRED to first bind in jkaTexReassert — the synchronous
+  form panicked gxCmdQueueAdd (svcBreak) at texture 2086 in the
+  first Azahar gate by doubling load-storm GX traffic;
+  single-level textures just drop the flag. (3) Art arms per
+  artabsence §7, host-sequenced at menu entry: CENSUS2
+  emitted-state logging (40), depth kill (B), emit-everything
+  (C), submit-#6 isolation (D), cinematic TexSub freeze on tex
+  2056 (E, §9b corner block).
+- Fold-ins: class 13 (FrameBegin return tested + idempotent;
+  WIN_Present double-begin removed), class 44 (exit teardown
+  skip-on-park via g_m4ExitParked — SKIPPED lines parked,
+  begin/done brackets unparked; join unchanged by design),
+  class 62 (libjkagl.a now an ELF prerequisite in all six
+  consumer Makefiles).
+- Azahar gate PASS: menu reached, clean frame logged, census
+  80 + CENSUS2 40 done, arms B–E sequenced, freeze counted
+  1025 frozen uploads on tex 2056, texSubDropped=0, no fatal.
+  Standing caveat: injected START still doesn't land a guest
+  exit under Azahar (M4-3 precedent) — exit verdict is
+  hardware's. Detail: phase2/m4-4-impl.md; card:
+  builds/test-card-m4-4.md.
+
+## M5 rung 0: CM collision + zone probe (Dec 4, 2026)
+
+- Rung 0 of the M5 plan built on the post-flag-day M4-4 tree
+  (precondition re-verified by DWARF: q_shared.o enums all 4 B,
+  EPointType 4; ojk_saved_game.o zero 1-byte enums; the rung-0
+  build's own objects re-checked after the build).
+- New platform3ds/cm_probe.cpp: after Com_Init, the real client's
+  CM_LoadMap loads t1_inter (checksum 1253122924), CM_ClearMap,
+  then academy5 (checksum -761081992, signed print), each followed
+  by a zone_details dump. No server, no map command, no game/
+  cgame, no savegame contact. Tag M5CM0, frozen identity
+  0x4A4C2 / CTR-P-JKM4, CIA TMD parsed back: version 5120 -> 5.0.0.
+- Azahar Gate 0: PASS with two notes (evidence-20261204-193548-m5).
+  Zone peak 41,245,184 B (39.33 MB, ~22% of the 178 MB grant) at
+  menu + both CM loads; live zone after academy5 26,045,041 B.
+  academy5 entity bytes 5603 by strlen vs the gate's 5604 lump
+  length incl. trailing NUL — verified byte-exact against the
+  retail BSP in assets0.pk3, measurement difference only. No
+  EXIT clean line: START injection missed under Azahar again
+  (known focus quirk, M4-3 precedent — hardware card's payload).
+- Current-rules compliance audited in phase2/m5-0-impl.md: RSF
+  804MHz/L2/Core2-access/178MB; top target native 400x240 with
+  WIN_Init reporting the same mode (no downscale); bottom =
+  native console surface. Detail: phase2/m5-0-impl.md; card:
+  builds/test-card-m5-0.md.
+
+## M4-5 — demote-rebuild conviction build (Dec 4, 2026)
+- Root cause (static, citro3d disassembly): demote rebuilds fire
+  mid-frame; for VRAM destinations C3D_TexLoadImage QUEUES a
+  GX_TextureCopy that reads its source later — and
+  uploadStagedLevel free()d the staging buffer on return. Every
+  demoted texture's VRAM upload read freed, immediately-reused
+  heap = gold noise. Fix: the retire list (staging + replaced
+  C3D_Tex destroyed >=2 frames after the retire, ticked from
+  BeginFrame). Discriminators in the same build: DEMOTECHK
+  destination readbacks (2083/2056, immediate + deferred) and a
+  frame-sequenced DEMOTE-OFF A/B arm (phase A = M4-3 behaviour,
+  phase B at menu frame 30 = fix path).
+- Audit fold-ins bounded by the gate: cap 1024 + picmip 0 died
+  in Azahar pre-menu (40.4 MB level-0 pixels, linear heap
+  exhausted, 16 MB zone alloc fatal) -> ships cap 512 + picmip 1.
+  ETC1 and CPU-copy removal explicitly out of scope (impl §5).
+- Exit ladder completed (parked signal logged at fire time;
+  worker names the exit trigger). New JK icon in the CIA
+  (extracted, md5-verified). Version 5.0.0 — COLLIDES with
+  M5CM0's 5.0.0 on the same title; flagged in m4-5-impl.md §8.
+- Azahar gate round 2 PASS (boot/menu/arms/phases/DEMOTECHK, no
+  panic; evidence-20261204-210655). Azahar readbacks read DIFF
+  under its divergent texture storage — the conviction is the
+  hardware run's, by design. Built in a tree copy (m45-build-
+  tree/) because the shared tree moved to M5B1 mid-task;
+  provenance in m4-5-impl.md §9a. Card: builds/test-card-m4-5.md.

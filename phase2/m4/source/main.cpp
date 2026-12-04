@@ -19,7 +19,7 @@
 #include "jka_gl.h"
 #include "jka_gl_platform.h"
 
-#define BUILD_TAG "M4BOOT2"
+#define BUILD_TAG "M4BOOT5"
 #define LOG_PATH "sdmc:/jka/m4boot.log"
 #define PORT_DIR "sdmc:/jka"
 #define EXPECTED_COMMIT_178 (186646528LL)
@@ -67,13 +67,45 @@ static void WorkerMain(void *arg) {
 
 	M4_RunClient();
 
-	/* WIN_Present's discipline leaves one citro3d frame open (the
-	 * next frame's). Close it before shutdown: deleting the render
-	 * target mid-frame svcBreaks inside C3D_RenderTargetDelete
-	 * (Azahar run 3 exit dialog, PC=svcBreak LR=C3D_RenderTargetDelete). */
-	jkaGL_PlatformPresent(0);
-	jkaGL_PlatformShutdown();
-	HLog("M4 host: GL layer shutdown done");
+	/* M4-5: name the trigger that ended the client loop BEFORE the
+	 * teardown ladder runs, so the exit is on record from the first
+	 * input to the final marker with no silent gap: START is logged
+	 * at the input site (sys_3ds_input.cpp "IN: START pressed"),
+	 * the parked signal is logged by main() when APT delivers it,
+	 * the loop-exit line is client_boot's, and this line ties the
+	 * return to its cause. (M4-4's hardware log contained no exit
+	 * at all; Nate: "was no clean exit for it either that time.") */
+	HLog("M4 EXIT: client loop returned — trigger=%s",
+		 g_m4ExitParked ? "parked (HOME/APT)" :
+		 g_m4ExitKind == M4_EXIT_QUIT ? "Sys_Quit" :
+		 g_m4ExitKind == M4_EXIT_SYSERROR ? "Sys_Error" :
+		 "START (voluntary)");
+
+	/* M4-4 (registry class 44, audit-class44.md §2.3): the teardown
+	 * ladder below waits on the GX command queue with NO deadline —
+	 * C3D_RenderTargetDelete and C3D_Fini both end in
+	 * gxCmdQueueWait(-1), and the frame close (C3D_FrameEnd) waits
+	 * on the same queue. On a voluntary START exit GSP is alive and
+	 * they return promptly (three-for-three clean on record). On a
+	 * parked HOME/APT exit the service being waited on is the one
+	 * the exit starved — B2W2's 25-boot hang shape. So: parked =>
+	 * skip the waits whole, one flushed SKIPPED line each (HLog
+	 * flushes per line), and let process exit reclaim the GPU
+	 * state; unparked => keep the ladder, bracketed so a future
+	 * hang names its step. */
+	if (g_m4ExitParked) {
+		HLog("M4 EXIT: SKIPPED frame close (C3D_FrameEnd) — parked exit (class 44)");
+		HLog("M4 EXIT: SKIPPED GL layer teardown — C3D_RenderTargetDelete + C3D_Fini (parked)");
+	} else {
+		HLog("M4 host: GL layer shutdown begin");
+		/* WIN_Present's discipline leaves one citro3d frame open (the
+		 * next frame's). Close it before shutdown: deleting the render
+		 * target mid-frame svcBreaks inside C3D_RenderTargetDelete
+		 * (Azahar run 3 exit dialog, PC=svcBreak LR=C3D_RenderTargetDelete). */
+		jkaGL_PlatformPresent(0);
+		jkaGL_PlatformShutdown();
+		HLog("M4 host: GL layer shutdown done");
+	}
 	g_workerDone = true;
 }
 
@@ -82,11 +114,11 @@ int main(int argc, char **argv) {
 
 	gfxInitDefault();
 	consoleInit(GFX_BOTTOM, NULL);
-	printf("JEDI KNIGHT 3DS - %s\nM4-2: row flip + real TexSubImage2D\n", BUILD_TAG);
+	printf("JEDI KNIGHT 3DS - %s\nM4-5: demote-rebuild conviction build\n", BUILD_TAG);
 
 	mkdir(PORT_DIR, 0777);
 	HLogOpen(LOG_PATH);
-	HLog("JKA3DS tag=%s rsf-SystemModeExt=178MB (M4-2 real client)", BUILD_TAG);
+	HLog("JKA3DS tag=%s rsf-SystemModeExt=178MB (M4-5 on M4-4 real client)", BUILD_TAG);
 
 	s32 mainPrio = 0x30;
 	svcGetThreadPriority(&mainPrio, CUR_THREAD_HANDLE);
@@ -96,14 +128,33 @@ int main(int argc, char **argv) {
 		WorkerMain(NULL);
 	} else {
 		while (!g_workerDone) {
-			if (!aptMainLoop()) g_m4ExitRequested = true;
+			if (!aptMainLoop()) {
+				/* Parked (HOME/APT) exit: record WHY before asking the
+				 * worker to leave the client loop — the worker's
+				 * teardown branches on this flag (class 44). M4-5:
+				 * the signal itself is logged here, at the moment
+				 * APT delivers it — the first record of a parked
+				 * attempt (HLog is mutex-serialised, M4-2). */
+				HLog("M4 EXIT: parked exit signalled (aptMainLoop false — HOME/APT) — requesting worker exit (class 44 path)");
+				g_m4ExitParked = true;
+				g_m4ExitRequested = true;
+			}
 			svcSleepThread(10000000ULL); /* 10 ms */
 		}
 		threadJoin(worker, U64_MAX);
 		threadFree(worker);
 	}
 
-	HLog("JKA3DS tag=%s EXIT clean", BUILD_TAG);
-	gfxExit();
+	if (g_m4ExitParked) {
+		/* gfxExit waits unbounded on VBlank0 when it holds the GPU
+		 * right (audit-class44.md §0) — on a parked exit that event
+		 * is exactly what APT stopped delivering. Skip it; the
+		 * process is exiting anyway. */
+		HLog("M4 EXIT: SKIPPED gfxExit (parked)");
+		HLog("JKA3DS tag=%s EXIT clean (parked — teardown waits skipped, class 44)", BUILD_TAG);
+	} else {
+		HLog("JKA3DS tag=%s EXIT clean", BUILD_TAG);
+		gfxExit();
+	}
 	return 0;
 }

@@ -16,7 +16,7 @@ APP_DESCRIPTION	:= Phase 1 Ghoul2 skinning benchmark
 APP_AUTHOR	:= Ghost (for Nate)
 
 ARCH	:=	-march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
-CFLAGS	:=	-g -Wall -O2 -mword-relocations -ffunction-sections $(ARCH) $(INCLUDE) -D__3DS__
+CFLAGS	:=	-g -Wall -O2 -mword-relocations -ffunction-sections -fno-short-enums $(ARCH) $(INCLUDE) -D__3DS__
 # MEMMODE_TAG / MEMMODE_RSF are injected by build-cia.sh per variant
 CFLAGS	+=	$(MEMMODE_DEFS)
 CXXFLAGS	:= $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++11

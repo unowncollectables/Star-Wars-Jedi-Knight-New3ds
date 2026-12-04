@@ -25,6 +25,20 @@
  * A CPU copy of level 0 is retained per texture so a later
  * TexParameteri can promote a texture to a mip chain, and so the
  * status of residency can be accounted.
+ *
+ * M4-5 (hardware-verdict-m4-4.md §10): C3D_TexLoadImage is only
+ * synchronous for LINEAR destinations (memcpy) and for VRAM
+ * destinations when no frame is open. Mid-frame, a VRAM load is a
+ * QUEUED GX texture copy whose source is read later — so staging
+ * buffers for VRAM destinations, and C3D_Tex objects replaced by a
+ * rebuild, are RETIRED (freed by jkaTexFrameTick at age
+ * JKA_RETIRE_AGE), never freed in the frame that referenced them.
+ * The M4-4 demote rebuild violated this on every texture it
+ * touched, which is why every demoted texture sampled a
+ * neighbour's bytes as gold noise while its staged checksum,
+ * retained copy and emitted state all read perfect. DEMOTECHK
+ * readbacks (tex 2083/2056) checksum the rebuilt destination so
+ * this class can never again hide behind source-side checksums.
  */
 #include "jka_gl_internal.h"
 
@@ -41,6 +55,7 @@ typedef struct
     void   *c3dTex;        /* C3D_Tex* (backend) or dummy (host check) */
     int     hasImage;
     int     mipmapped;
+    int     demotePending; /* M4-4: NoMip demote deferred to first bind (see texParamCommon) */
     int     w, h;          /* level-0 dims actually allocated (padded to POT) */
     int     srcW, srcH;    /* dims the caller asked for */
     int     bpp;           /* bytes per pixel in GPU format: 4 (RGBA8) or 2 (RGB565) */
@@ -65,6 +80,16 @@ typedef struct
     void          *dataPtr;
     unsigned       lvlFnv[9];
     size_t         lvlBytes[9];
+    /* M4-5 DEMOTECHK (hardware-verdict-m4-4.md §10 witness 1): after
+     * a watched texture's demote rebuild (2083 = font, 2056 =
+     * cinematic/splash), a DEFERRED destination readback is armed:
+     * at the texture's next bind (>= 1 frame later, when any queued
+     * GX texture copy has certainly executed) the level-0 bytes AT
+     * THE DESTINATION are checksummed against these snapshots. */
+    int            rbArmed;        /* deferred readback pending */
+    unsigned       rbStagedFnv;    /* lvlFnv[0] snapshot at rebuild */
+    void          *rbData;         /* destination pointer at rebuild */
+    unsigned       rbTexSub;       /* jkaGlTexSubApplied at rebuild */
 } JkaTex;
 
 /* Build 13 TEXSUM (m3 noise hunt): FNV-1a 32 over a byte buffer — the
@@ -84,6 +109,141 @@ static JkaTex  jkaTexTable[JKA_TEX_SLOTS];
 static GLuint  jkaTexBound[JKA_MAX_UNITS];
 static int     jkaTexHighWater;
 static GLuint  jkaNextGenName = 1;
+
+/* ------------------------------------------------------------------ */
+/* M4-5: the demote-rebuild conviction machinery.                      */
+/*                                                                    */
+/* THE INDICTMENT (from citro3d disassembly, this build): in          */
+/* C3D_TexLoadImage, a VRAM destination goes through                  */
+/* C3D_SyncTextureCopy. With NO frame open that function waits for    */
+/* the GX queue and the copy's completion event — fully synchronous.  */
+/* With a frame OPEN (jkaBackend_BeginFrame has run — and the demote  */
+/* rebuild always fires mid-frame, at first bind inside emitState)    */
+/* it instead SplitFrames and QUEUES a GX_TextureCopy into the        */
+/* command buffer: the copy executes later, in queue order, reading   */
+/* its SOURCE whenever the GPU reaches it. uploadStagedLevel used to  */
+/* free() its heap staging buffer the moment TexLoadImage returned —  */
+/* so every mid-frame VRAM upload DMA'd from freed heap, which the    */
+/* allocator immediately reuses (the next texture's staging, vertex   */
+/* staging, ...): the destination received a NEIGHBOUR's bytes. That  */
+/* is the M4-4 signature exactly — every demoted texture (all rebuilt */
+/* into VRAM, all mid-frame) samples structured gold noise; every     */
+/* linear texture (memcpy branch, synchronous) is untouched; the      */
+/* staged checksums always matched because nobody ever checksummed    */
+/* the DESTINATION.                                                   */
+/*                                                                    */
+/* THE FIX: a staging buffer or a replaced C3D_Tex is never freed     */
+/* in the frame that referenced it. It is RETIRED — destroyed by      */
+/* jkaTexFrameTick once it is JKA_RETIRE_AGE frames old. Frames are   */
+/* SYNCDRAW (jkaBackend_BeginFrame waits for the previous frame's     */
+/* drawing to complete, and a queued copy precedes its frame's draws  */
+/* in queue order), so at age 2 the GPU is provably done with it.     */
+/* The demote A/B switch and the DEMOTECHK destination readbacks      */
+/* below are the witnesses that prove or kill this on hardware.       */
+/* ------------------------------------------------------------------ */
+#define JKA_RETIRE_AGE 2
+
+typedef struct
+{
+    void         *c3dTex;  /* retired C3D_Tex* (C3D_TexDelete + free) */
+    unsigned char *stage;  /* retired staging buffer (free) */
+    unsigned      frame;   /* jkaFrameCounter value at retirement */
+} JkaRetire;
+
+static JkaRetire *jkaRetireList = NULL;
+static size_t     jkaRetireCount = 0, jkaRetireCap = 0;
+static unsigned   jkaFrameCounter = 0;
+
+static void jkaRetirePush(void *c3dTex, unsigned char *stage)
+{
+    if (jkaRetireCount == jkaRetireCap)
+    {
+        size_t ncap = jkaRetireCap ? jkaRetireCap * 2 : 64;
+        JkaRetire *nl = (JkaRetire*)realloc(jkaRetireList, ncap * sizeof(JkaRetire));
+        if (!nl)
+        {
+            /* Cannot defer safely: fall back to immediate destroy.
+             * A one-frame hazard on an OOM path beats leaking the
+             * object forever; log it so the fallback is evidence. */
+            jkaGL_Log("jkaGL: retire list grow failed — destroying retired object immediately (OOM fallback)");
+#ifdef JKA_HAVE_C3D
+            if (c3dTex) { C3D_TexDelete((C3D_Tex*)c3dTex); free(c3dTex); }
+#else
+            free(c3dTex);
+#endif
+            free(stage);
+            return;
+        }
+        jkaRetireList = nl;
+        jkaRetireCap = ncap;
+    }
+    jkaRetireList[jkaRetireCount].c3dTex = c3dTex;
+    jkaRetireList[jkaRetireCount].stage = stage;
+    jkaRetireList[jkaRetireCount].frame = jkaFrameCounter;
+    jkaRetireCount++;
+}
+
+static void jkaRetireDestroyOne(JkaRetire *r)
+{
+#ifdef JKA_HAVE_C3D
+    if (r->c3dTex) { C3D_TexDelete((C3D_Tex*)r->c3dTex); free(r->c3dTex); }
+#else
+    free(r->c3dTex);
+#endif
+    free(r->stage);
+    r->c3dTex = NULL;
+    r->stage = NULL;
+}
+
+/* Called from jkaBackend_BeginFrame (gl_core.c) once per new frame:
+ * advance the counter and destroy everything old enough that the
+ * GPU cannot still be reading it. */
+void jkaTexFrameTick(void)
+{
+    size_t i = 0;
+    jkaFrameCounter++;
+    while (i < jkaRetireCount)
+    {
+        if (jkaFrameCounter - jkaRetireList[i].frame >= JKA_RETIRE_AGE)
+        {
+            jkaRetireDestroyOne(&jkaRetireList[i]);
+            jkaRetireList[i] = jkaRetireList[--jkaRetireCount];
+        } else i++;
+    }
+}
+
+static void jkaRetireDrainAll(void)
+{
+    size_t i;
+    for (i = 0; i < jkaRetireCount; i++) jkaRetireDestroyOne(&jkaRetireList[i]);
+    jkaRetireCount = 0;
+}
+
+/* Storage class of a texture data pointer, by the SAME range test
+ * citro3d's C3D_TexLoadImage uses to pick its upload route:
+ * 0x1F000000..0x1F600000 is VRAM (6 MB); anything else is linear. */
+static int jkaPtrIsVRAM(const void *p)
+{
+    unsigned v = (unsigned)(uintptr_t)p;
+    return v - 0x1F000000u < 0x600000u;
+}
+static const char *jkaStorageName(JkaTex *t, const void *dataPtr)
+{
+    if (dataPtr && jkaPtrIsVRAM(dataPtr)) return "VRAM";
+    return t->mipmapped ? "linear-mipmap" : "linear";
+}
+
+/* M4-5 demote A/B master switch (verdict §10 witness 2). Starts
+ * DISABLED: phase A is the M4-3 behaviour (demotePending held,
+ * jkaTexReassert re-pins maxLevel on the intact mip chain). The
+ * host enables it frame-sequenced at menu entry (phase B). */
+static int jkaDemoteEnabled = 0;
+void jkaGLDebugSetDemoteEnabled(int on)
+{
+    jkaDemoteEnabled = on ? 1 : 0;
+    jkaGL_Log("jkaGL: NoMip demote %s (M4-5 A/B switch)", jkaDemoteEnabled ? "ENABLED — pending demotes rebuild at next bind" : "DISABLED — demotes held, mip chains stay (M4-3 behaviour)");
+}
+int jkaGLDebugDemoteEnabled(void) { return jkaDemoteEnabled; }
 
 static unsigned texHash(GLuint name) { return (name * 2654435761u) >> 20; } /* /4096 slots */
 
@@ -125,6 +285,7 @@ static JkaTex *texFind(GLuint name, int create)
 void jkaTexReset(void)
 {
     int i, u;
+    jkaRetireDrainAll(); /* M4-5: retired objects/stages die with the table */
     for (i = 0; i < JKA_TEX_SLOTS; i++)
     {
         JkaTex *t = &jkaTexTable[i];
@@ -174,6 +335,69 @@ int jkaTexDebugBoundLevels(int unit)
     return t->allocLevels;
 }
 
+/* M4-4 CENSUS2 (phase2/m4-3-textslab.md §7.2 item 1): the bound
+ * texture's recorded min filter — pairs with jkaTexDebugBoundLevels
+ * so a log line can prove a NoMip texture's post-fix state
+ * (allocLevels 1 + non-mipmap filter) at submit time. 0 if none. */
+GLenum jkaTexDebugBoundMinFilter(int unit)
+{
+    JkaTex *t;
+    if (unit < 0 || unit >= JKA_MAX_UNITS) return 0;
+    t = texFind(jkaTexBound[unit], 0);
+    if (!t || !t->hasImage) return 0;
+    return t->minFilter;
+}
+
+/* M4-3 submit census (phase2/m4-3-impl.md): mean colour of a texture's
+ * retained level-0 CPU copy, sampled every 97th texel. The CPU copy is
+ * in GPU pixel format: RGBA8 texels are stored [A,B,G,R] per texel
+ * (see convertPixels), RGB565 texels are standard 5/6/5 packing.
+ * outRGBA is emitted in GL order (r,g,b,a), each component 0..1.
+ * Returns 1 on success, 0 if the texture does not exist or has no
+ * retained CPU copy. */
+int jkaTexDebugMean(GLuint name, float outRGBA[4], int *outW, int *outH)
+{
+    JkaTex *t = texFind(name, 0);
+    size_t total, i;
+    double sr = 0.0, sg = 0.0, sb = 0.0, sa = 0.0;
+    long n = 0;
+    if (!t || !t->cpuCopy || t->w <= 0 || t->h <= 0) return 0;
+    total = (size_t)t->w * (size_t)t->h;
+    if (t->gpuFmt565)
+    {
+        const unsigned short *px = (const unsigned short*)t->cpuCopy;
+        for (i = 0; i < total; i += 97)
+        {
+            unsigned v = px[i];
+            sr += ((v >> 11) & 0x1F) * (255.0 / 31.0);
+            sg += ((v >> 5) & 0x3F) * (255.0 / 63.0);
+            sb += (v & 0x1F) * (255.0 / 31.0);
+            sa += 255.0;
+            n++;
+        }
+    }
+    else
+    {
+        const unsigned char *px = t->cpuCopy;
+        for (i = 0; i < total; i += 97)
+        {
+            sa += px[i * 4 + 0]; /* A */
+            sb += px[i * 4 + 1]; /* B */
+            sg += px[i * 4 + 2]; /* G */
+            sr += px[i * 4 + 3]; /* R */
+            n++;
+        }
+    }
+    if (!n) return 0;
+    outRGBA[0] = (float)(sr / (double)n / 255.0);
+    outRGBA[1] = (float)(sg / (double)n / 255.0);
+    outRGBA[2] = (float)(sb / (double)n / 255.0);
+    outRGBA[3] = (float)(sa / (double)n / 255.0);
+    if (outW) *outW = t->w;
+    if (outH) *outH = t->h;
+    return 1;
+}
+
 /* ------------------------------------------------------------------ */
 /* Build 15 floor hunt: bind-time re-assert + FLOORLOG/TEXLIVE.       */
 /*                                                                    */
@@ -197,6 +421,7 @@ int jkaTexDebugBoundLevels(int unit)
 /* ------------------------------------------------------------------ */
 #ifdef JKA_HAVE_C3D
 static void texApplyParams(JkaTex *t); /* defined below; re-assert reuses it */
+static int texBuild(JkaTex *t, int wantMips); /* defined below; deferred demote applies through it */
 #endif
 
 void jkaTexReassert(int unit)
@@ -207,6 +432,67 @@ void jkaTexReassert(int unit)
     if (unit < 0 || unit >= JKA_MAX_UNITS) return;
     t = texFind(jkaTexBound[unit], 0);
     if (!t || !t->hasImage || !t->c3dTex) return;
+    if (t->rbArmed)
+    {
+        /* M4-5 DEMOTECHK deferred readback (verdict §10 witness 1):
+         * >= 1 frame has passed since this texture's demote rebuild,
+         * so any GX texture copy queued by it has executed. Checksum
+         * the level-0 bytes AT THE DESTINATION and compare against
+         * the staged checksum recorded at upload. MATCH = the
+         * rebuilt object's bytes are exactly what was staged (the
+         * M4-5 retire fix holds); DIFF = the rebuild's upload /
+         * registration is convicted in one line. CPU reads of VRAM
+         * are legal here (the RSF maps VRAM read-only to the CPU —
+         * writes fault, reads do not). */
+        C3D_Tex *rtex = (C3D_Tex*)t->c3dTex;
+        t->rbArmed = 0;
+        if (rtex && t->lvlBytes[0])
+        {
+            unsigned dest = texFnv1a((const unsigned char*)rtex->data, t->lvlBytes[0]);
+            jkaGL_Log("jkaGL DEMOTECHK tex=%u READBACK-DEFERRED dest=%08x stagedAtRebuild=%08x stagedNow=%08x %s data=%p (record %p) texSubDelta=%u bytes=%u",
+                      t->name, dest, t->rbStagedFnv, t->lvlFnv[0],
+                      (dest == t->rbStagedFnv || dest == t->lvlFnv[0]) ? "MATCH" : "DIFF",
+                      (void*)rtex->data, t->rbData,
+                      jkaGlTexSubApplied - t->rbTexSub,
+                      (unsigned)t->lvlBytes[0]);
+        }
+    }
+    if (t->demotePending && jkaDemoteEnabled)
+    {
+        /* M4-4 deferred NoMip demote (see texParamCommon), gated by
+         * the M4-5 A/B switch: apply the rebuild HERE, at first
+         * bind — never inside the load-time TexParameteri storm,
+         * whose doubled upload traffic overflowed gxCmdQueue in the
+         * first M4-4 Azahar gate (svcBreak in gxCmdQueueAdd at
+         * texture 2086). One rebuild per texture, before the draw
+         * that samples it. While the A/B switch is OFF the pending
+         * flag simply stays set and the re-assert below re-pins
+         * maxLevel on the intact chain (M4-3 behaviour). */
+        int watched = (t->name == 2083 || t->name == 2056);
+        t->demotePending = 0;
+        jkaGL_Log("jkaGL: texture %u demoted to non-mipmap at first bind (deferred NoMip demote) — M4-4 NoMip fix, M4-5 retire path", t->name);
+        if (watched)
+            jkaGL_Log("jkaGL DEMOTECHK tex=%u BEFORE data=%p storage=%s levels=%d staged0=%08x",
+                      t->name, t->dataPtr, jkaStorageName(t, t->dataPtr),
+                      t->allocLevels, t->lvlFnv[0]);
+        texBuild(t, 0);
+        if (!t->c3dTex) return;
+        if (watched)
+        {
+            C3D_Tex *ntex = (C3D_Tex*)t->c3dTex;
+            unsigned destNow = t->lvlBytes[0] ? texFnv1a((const unsigned char*)ntex->data, t->lvlBytes[0]) : 0;
+            jkaGL_Log("jkaGL DEMOTECHK tex=%u AFTER data=%p storage=%s staged0=%08x bytes=%u",
+                      t->name, (void*)ntex->data, jkaStorageName(t, ntex->data),
+                      t->lvlFnv[0], (unsigned)t->lvlBytes[0]);
+            jkaGL_Log("jkaGL DEMOTECHK tex=%u READBACK-IMMEDIATE dest=%08x staged=%08x %s (a VRAM copy queued mid-frame may not have landed yet — the DEFERRED readback at next bind is the decisive witness)",
+                      t->name, destNow, t->lvlFnv[0],
+                      destNow == t->lvlFnv[0] ? "MATCH" : "DIFF");
+            t->rbArmed = 1;
+            t->rbStagedFnv = t->lvlFnv[0];
+            t->rbData = ntex->data;
+            t->rbTexSub = jkaGlTexSubApplied;
+        }
+    }
     tex = (C3D_Tex*)t->c3dTex;
     if (t->dataPtr) tex->data = t->dataPtr;
     tex->fmt = t->gpuFmt565 ? GPU_RGB565 : GPU_RGBA8;
@@ -455,7 +741,15 @@ static int uploadStagedLevel(JkaTex *t, int level, const unsigned char *src, int
     free(flipped);
     if (level < 9) { t->lvlFnv[level] = texFnv1a(stage, bytes); t->lvlBytes[level] = bytes; } /* Build 15 TEXLIVE record */
     C3D_TexLoadImage(tex, stage, GPU_TEXFACE_2D, level);
-    free(stage);
+    /* M4-5: for a VRAM destination the load above may be a QUEUED
+     * GX texture copy (frame open — see the retire-list note at the
+     * top of this file): the DMA reads `stage` whenever the GPU
+     * reaches it, so the buffer must outlive the frame. Retire it;
+     * jkaTexFrameTick frees it once the copy has provably run. For
+     * a linear destination TexLoadImage memcpys synchronously and
+     * the immediate free stays correct. */
+    if (jkaPtrIsVRAM(tex->data)) jkaRetirePush(NULL, stage);
+    else free(stage);
     return 1;
 #else
     (void)t; (void)level; (void)src; (void)w; (void)h; (void)bytes;
@@ -554,7 +848,17 @@ static int texBuild(JkaTex *t, int wantMips)
     unsigned char *owned = NULL;
     int lw = t->w, lh = t->h;
 
-    if (t->c3dTex) { C3D_TexDelete((C3D_Tex*)t->c3dTex); free(t->c3dTex); t->c3dTex = NULL; }
+    if (t->c3dTex)
+    {
+        /* M4-5: do NOT C3D_TexDelete the replaced object here. This
+         * rebuild can run mid-frame (the demote path), while GPU
+         * commands queued earlier in the frame may still sample the
+         * old object's memory; freeing it now hands that memory to
+         * the allocator under a live reader. Retire it — the tick
+         * destroys it once no queued command can reference it. */
+        jkaRetirePush(t->c3dTex, NULL);
+        t->c3dTex = NULL;
+    }
     tex = (C3D_Tex*)malloc(sizeof(C3D_Tex));
     if (!tex) { jkaSetError(GL_OUT_OF_MEMORY); return 0; }
 
@@ -809,11 +1113,50 @@ static void texParamCommon(GLenum target, GLenum pname, GLint ip, GLfloat fp, in
         if (ip != GL_NEAREST && ip != GL_LINEAR && !filterIsMipmap((GLenum)ip))
         { jkaSetError(GL_INVALID_ENUM); return; }
         t->minFilter = (GLenum)ip;
+        if (filterIsMipmap(t->minFilter)) t->demotePending = 0; /* a mip filter cancels a pending demote */
         if (t->hasImage && filterIsMipmap(t->minFilter) && !t->mipmapped)
         {
             /* Promote: rebuild with a real mip chain from the CPU copy. */
             jkaGL_Log("jkaGL: texture %u promoted to mip chain by TexParameteri min filter change", t->name);
             texBuild(t, 1);
+        } else if (t->hasImage && !filterIsMipmap(t->minFilter) && t->mipmapped)
+        {
+            /* M4-4 demote (phase2/m4-3-textslab.md §5/§7.1): the
+             * texture was BUILT mipmapped because texBuild's wantMips
+             * was decided at TexImage time from the slot's DEFAULT
+             * min filter (GL_NEAREST_MIPMAP_LINEAR) — the renderer's
+             * final non-mipmap filter (e.g. Upload32's GL_LINEAR for
+             * every RE_RegisterShaderNoMip image: fonts, lightmaps,
+             * 2D art) is only set afterwards, and until now nothing
+             * ever revised the allocation. On PICA200, level
+             * selection is governed by lodParam.maxLevel, not the
+             * param word's filter bits, so the chain was sampled
+             * anyway — glyph alpha box-averaged into slabs. The
+             * remedy is a non-mipmap rebuild from the retained
+             * level-0 CPU copy (levels=1, maxLevel=0, and
+             * jkaTexReassert's maxLevel = allocLevels-1 becomes 0
+             * by construction) — but NOT synchronously here: the
+             * first M4-4 Azahar gate panicked in gxCmdQueueAdd
+             * (svcBreak) at texture 2086 because rebuilding inside
+             * the load-time TexParameteri storm doubled the GX
+             * upload traffic faster than the queue drains. So:
+             * single-level allocations just drop the flag (nothing
+             * to rebuild); real chains mark demotePending and the
+             * rebuild lands in jkaTexReassert at first bind, before
+             * the first draw that samples the texture. */
+            if (t->allocLevels <= 1)
+            {
+                t->mipmapped = 0;
+                jkaGL_Log("jkaGL: texture %u demoted to non-mipmap by TexParameteri min filter change (already 1 level, no rebuild) — M4-4 NoMip fix",
+                          t->name);
+                texApplyParams(t);
+            } else
+            {
+                t->demotePending = 1;
+                jkaGL_Log("jkaGL: texture %u demote to non-mipmap DEFERRED to first bind (was %d levels) — M4-4 NoMip fix",
+                          t->name, t->allocLevels);
+                texApplyParams(t);
+            }
         } else texApplyParams(t);
         break;
     case GL_TEXTURE_PRIORITY:
@@ -862,6 +1205,25 @@ volatile unsigned int jkaGlTexSubDropped = 0;
 unsigned jkaGLDebugTexSubApplied(void) { return jkaGlTexSubApplied; }
 unsigned jkaGLDebugTexSubDropped(void) { return jkaGlTexSubDropped; }
 
+/* M4-4 cinematic-freeze arm (hardware-verdict-m4-3.md §9b): while
+ * armed, TexSubImage2D calls are counted as frozen and NOT applied —
+ * the cinematic texture (the only TexSub caller class; tex 2056 in
+ * the menu) holds its last uploaded frame while everything else in
+ * the menu keeps animating. If the corner block on Nate's panel
+ * freezes with it, the block IS the cinematic texture, hardware-
+ * proven in the same run. The first frozen call logs the texture
+ * name so the log proves which texture the arm caught. */
+static int jkaTexSubFreeze = 0;
+static int jkaTexSubFreezeLogged = 0;
+volatile unsigned int jkaGlTexSubFrozen = 0;
+
+void jkaGLDebugSetTexSubFreeze(int on)
+{
+    jkaTexSubFreeze = on ? 1 : 0;
+    if (on) jkaTexSubFreezeLogged = 0;
+}
+unsigned jkaGLDebugTexSubFrozen(void) { return jkaGlTexSubFrozen; }
+
 void jkaGLTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
                         GLsizei width, GLsizei height, GLenum format, GLenum type, const GLvoid *pixels)
 {
@@ -882,6 +1244,20 @@ void jkaGLTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset
     {
         jkaGlTexSubDropped++;
         JKA_LOG_ONCE("jkaGL: TexSubImage2D dropped — bound texture has no retained CPU copy to merge into (counted)");
+        return;
+    }
+    if (jkaTexSubFreeze)
+    {
+        /* M4-4 freeze arm: hold the texture's current frame. The call
+         * is well-formed and would have applied; it is counted
+         * separately (not applied, not dropped). */
+        if (!jkaTexSubFreezeLogged)
+        {
+            jkaTexSubFreezeLogged = 1;
+            jkaGL_Log("jkaGL: TexSub FREEZE ARM active — first frozen call on texture %u (%dx%d); its content now holds while the menu runs (M4-4 §9b arm)",
+                      t->name, t->w, t->h);
+        }
+        jkaGlTexSubFrozen++;
         return;
     }
     if (!pixels || width <= 0 || height <= 0)

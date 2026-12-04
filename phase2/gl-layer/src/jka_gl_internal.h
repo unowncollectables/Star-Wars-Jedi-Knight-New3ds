@@ -115,13 +115,16 @@ void  jkaTexReset(void);
 void *jkaTexBoundC3D(int unit);                     /* C3D_Tex* or NULL (opaque) */
 int   jkaTexBoundHasImage(int unit);
 GLuint jkaTexDebugBoundName(int unit);              /* Build 12 state log */
+int    jkaTexDebugMean(GLuint name, float outRGBA[4], int *outW, int *outH); /* M4-3 census: mean colour of the retained level-0 CPU copy (GL order), 0 if none */
 int    jkaTexDebugBoundLevels(int unit);            /* allocated mip levels, -1 if none */
+GLenum jkaTexDebugBoundMinFilter(int unit);         /* M4-4 CENSUS2: bound texture's recorded min filter, 0 if none */
 /* M4-2: TexSubImage2D counters (gl_texture.c) — applied = merged
  * into the retained CPU copy + full level-0 re-upload staged;
  * dropped = level != 0, no CPU copy, or bad format (logged). */
 extern volatile unsigned int jkaGlTexSubApplied;
 extern volatile unsigned int jkaGlTexSubDropped;
 void   jkaTexReassert(int unit);                    /* Build 15: rewrite the bound texture's C3D_Tex GPU-visible fields from layer records (bind-time, in emitState) */
+void   jkaTexFrameTick(void);                       /* M4-5: advance the frame counter that ages the retired GPU-object/staging-buffer list (gl_texture.c); called from jkaBackend_BeginFrame */
 void   jkaTexFloorLog(int unit, const char *when);  /* Build 15 FLOORLOG/TEXLIVE readback for watched textures 2097/2098 */
 
 /* Backend (gl_core.c; citro3d under __3DS__, no-op recording under

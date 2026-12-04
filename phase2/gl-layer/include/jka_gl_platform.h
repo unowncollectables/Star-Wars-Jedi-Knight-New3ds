@@ -45,6 +45,36 @@ void jkaGLDebugArmClipLog(void);
  * vertices. Discriminates texcoord cross-feeding at draw time. */
 void jkaGLDebugArmStateLog(void);
 
+/* M4-3 submit census (phase2/m4-3-impl.md): log the next `submits`
+ * draw submissions, one CENSUS line each — menu-space rect, unit-0
+ * texture name/size/mean colour, verts[0] colour, blend/alpha/depth
+ * state — then a CENSUS DONE line. Unlike the one-shot arms above,
+ * this names every submit in a frame. Inert unless armed. */
+void jkaGLDebugArmCensus(int submits);
+
+/* M4-4 probe arms (phase2/m4-3-artabsence.md §7 + hardware-verdict-
+ * m4-3.md §9b): CENSUS2 is the census line plus the EMITTED-state
+ * fields the M4-3 census never logged (depthFunc/depthMask,
+ * colorMask, scissor, viewport, cull/front, fog, stencil, unit-1
+ * state, unit-0 allocLevels + minFilter, tc ranges, v0 clip) — the
+ * only channels left that could separate the art-absence victims
+ * from the survivors. The three frame arms are set by the host for
+ * exactly one menu frame each, sequenced by frame count:
+ *   DepthKill  — emitState forces depthTest off for every submit
+ *                (art-absence P2: depth channel convicted or dead).
+ *   EmitAll    — every submit runs a full emitState, no diffing
+ *                (P3: emit-diffing/shadow desync convicted or dead).
+ *   Isolate    — only the submit with this per-frame ordinal draws
+ *                (P5; -1 = off). Because menu frames never clear,
+ *                art that lands during an armed frame PERSISTS on
+ *                screen — one photo after the sequence reads the
+ *                accumulated result, and the log names the arm that
+ *                was active when each submit first landed. */
+void jkaGLDebugArmCensus2(int submits);
+void jkaGLDebugSetDepthKill(int on);
+void jkaGLDebugSetEmitAll(int on);
+void jkaGLDebugSetIsolateSubmit(int idx);
+
 /* Build 15 floor hunt (phase2/work-log.md Build 15): arm the
  * FLOORLOG/TEXLIVE readback — the next submissions that bind the
  * watched textures (2097 = textures/rift/floor1b, the noisy floor;
@@ -114,6 +144,26 @@ void jkaGLDebugResetSubmitStats(void);
  * no retained CPU copy / bad format; each class log-once). */
 unsigned jkaGLDebugTexSubApplied(void);
 unsigned jkaGLDebugTexSubDropped(void);
+
+/* M4-4 cinematic-freeze arm (hardware-verdict-m4-3.md §9b): while
+ * set, TexSubImage2D calls are counted as frozen and not applied —
+ * the cinematic texture holds its last frame while the menu keeps
+ * animating. Set by the host for a bounded window mid-run; the
+ * frozen counter is the log-side proof the arm caught calls. */
+void jkaGLDebugSetTexSubFreeze(int on);
+unsigned jkaGLDebugTexSubFrozen(void);
+
+/* M4-5 demote A/B arm (hardware-verdict-m4-4.md §10): the NoMip
+ * demote master switch. It starts DISABLED at process start (phase
+ * A: pending demotes are held, textures keep their mip chains with
+ * maxLevel re-pinned — the exact M4-3 behaviour) and the host
+ * enables it at a frame-sequenced point at menu entry (phase B:
+ * pending demotes rebuild at next bind, through the M4-5 retire-
+ * list fix). No config files; the host sequencer is the only
+ * caller. The DEMOTECHK destination readbacks for tex 2083/2056
+ * ride the phase-B rebuilds. */
+void jkaGLDebugSetDemoteEnabled(int on);
+int  jkaGLDebugDemoteEnabled(void);
 
 #ifdef __cplusplus
 }

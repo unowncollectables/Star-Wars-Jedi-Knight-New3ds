@@ -152,7 +152,7 @@ int jkaGL_PlatformInit(void)
         jkaGL_Log("jkaGL: platform init FAILED (backend)");
         return 0;
     }
-    jkaGL_Log("jkaGL: init ok — GL_VERSION=%s RENDERER=%s EXTENSIONS=%s MAX_TEXTURE_SIZE=256 MAX_TEXTURE_UNITS=2",
+    jkaGL_Log("jkaGL: init ok — GL_VERSION=%s RENDERER=%s EXTENSIONS=%s MAX_TEXTURE_SIZE=512 MAX_TEXTURE_UNITS=2",
               jkaGLGetString(GL_VERSION), jkaGLGetString(GL_RENDERER), jkaGLGetString(GL_EXTENSIONS));
 #if JKA_GL_FLIP_UPLOAD_ROWS
     jkaGL_Log("jkaGL: JKA_GL_FLIP_UPLOAD_ROWS=1 compiled in (M4-2): texture rows reversed at upload staging; CPU copies stay in caller order");
@@ -253,6 +253,18 @@ static C3D_FogLut        jkaFogLut;
 static int               jkaFogLutValid = 0;
 static GLfloat           jkaFogKey[9]; /* every input the LUT data depends on */
 
+/* M4-4 probe arms (phase2/m4-3-artabsence.md §7): host-set, one menu
+ * frame each, sequenced by the host (client_boot.cpp). Declared here
+ * because BeginFrame (ordinal reset), emitState (depth kill) and
+ * jkaSubmitInternal (emit-all / isolation) all consume them; the
+ * setters + CENSUS2 logger live with the census section below. All
+ * zero/off unless the M4-4 host arms them — harness builds never do,
+ * so their behaviour is bit-unaffected. */
+static int               jkaProbeDepthKill = 0;   /* emitState: force depthTest off */
+static int               jkaProbeEmitAll = 0;     /* submit: full emitState per submit */
+static int               jkaProbeIsolate = -1;    /* submit ordinal to keep; -1 = off */
+static int               jkaProbeFrameSubmitIdx = 0; /* submits seen in the current frame */
+
 static u32 packRGBA8(float r, float g, float b, float a)
 {
     if (r < 0) r = 0;
@@ -325,10 +337,37 @@ void jkaBackend_Shutdown(void)
 void jkaBackend_BeginFrame(void)
 {
     if (!jkaTarget) return;
-    C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+    /* Registry class 13 (programme-support/audit-greps-jk.md), fixed
+     * in M4-4: begin is now IDEMPOTENT and the C3D_FrameBegin return
+     * is TESTED. Previously the return was discarded and a re-entrant
+     * begin on an open frame proceeded exactly as if a new frame had
+     * begun (DrawOn re-issued, jkaEmittedValid reset) — Sam's queue-
+     * accumulation shape, kept symptom-free only by caller
+     * discipline. Callers that deliberately re-entered begin on an
+     * open frame (WIN_Present's double-begin, LoadScreen's interleave)
+     * now get a well-defined no-op; the double-begin itself is
+     * removed in sys_3ds_window.cpp. */
+    if (jkaInFrame) return; /* a frame is already open: nothing to do */
+    if (!C3D_FrameBegin(C3D_FRAME_SYNCDRAW))
+    {
+        /* citro3d says a frame IS in progress although jkaInFrame was
+         * 0 — the two frame states have desynced. Do not pretend a
+         * fresh frame began (no queue reset happened); re-sync to
+         * the frame that demonstrably exists and log it (once), so
+         * the desync is evidence, not a silent Sam-shaped trap. */
+        JKA_LOG_ONCE("jkaGL: C3D_FrameBegin returned FALSE with no frame open in the layer — frame-state desync; re-syncing to citro3d's open frame (class 13)");
+        C3D_FrameDrawOn(jkaTarget);
+        jkaTexFrameTick(); /* M4-5: age the retired GPU-object/stage list */
+        jkaInFrame = 1;
+        jkaEmittedValid = GL_FALSE;
+        jkaProbeFrameSubmitIdx = 0;
+        return;
+    }
     C3D_FrameDrawOn(jkaTarget);
+    jkaTexFrameTick(); /* M4-5: age the retired GPU-object/stage list */
     jkaInFrame = 1;
     jkaEmittedValid = GL_FALSE; /* re-emit all state on the frame's first draw */
+    jkaProbeFrameSubmitIdx = 0; /* M4-4 probe: per-frame submit ordinal */
 }
 
 void jkaBackend_Present(int eye)
@@ -616,12 +655,19 @@ static void emitState(const GLenum *stOps, int cullOverride)
 
     {
         u32 wm = 0;
+        /* M4-4 arm B (depth kill-switch): while armed, the depth test
+         * is forced off for every submit (and no depth is written).
+         * If art lands only under this arm, the depth channel is
+         * convicted; if art stays absent, depth is dead for good —
+         * including the emitted-func-deviation variant (art-absence
+         * §7 P2). Shadow state is untouched; CENSUS2 logs both. */
+        const int depthTestEff = jkaState.depthTest && !jkaProbeDepthKill;
         if (jkaState.colorMask[0]) wm |= GPU_WRITE_RED;
         if (jkaState.colorMask[1]) wm |= GPU_WRITE_GREEN;
         if (jkaState.colorMask[2]) wm |= GPU_WRITE_BLUE;
         if (jkaState.colorMask[3]) wm |= GPU_WRITE_ALPHA;
-        if (jkaState.depthTest && jkaState.depthMask) wm |= GPU_WRITE_DEPTH;
-        C3D_DepthTest(jkaState.depthTest ? true : false, mapDepthFunc(jkaState.depthFunc), (GPU_WRITEMASK)wm);
+        if (depthTestEff && jkaState.depthMask) wm |= GPU_WRITE_DEPTH;
+        C3D_DepthTest(depthTestEff ? true : false, mapDepthFunc(jkaState.depthFunc), (GPU_WRITEMASK)wm);
     }
     C3D_AlphaTest(jkaState.alphaTest ? true : false,
                   mapTestFunc(jkaState.alphaFunc), (int)(jkaState.alphaRef * 255.0f));
@@ -831,6 +877,193 @@ static void stateLogSubmit(const JkaVertex *verts, int count)
                   mn[1][0], mx[1][0], mn[1][1], mx[1][1]);
 }
 
+/* --- submit census arm (M4-3) --------------------------------------
+ * jkaGLDebugArmCensus(n) logs the next n submits, ONE line each:
+ * index, vertex count, the submit's bounds mapped to menu space
+ * (640x480; x=(ndc+1)/2*640, y=(1-ndc)/2*480, computed from the
+ * submitted verts through jkaClipRows exactly as clipLogSubmit
+ * does), the unit-0 texture's name/size/mean colour (retained CPU
+ * copy, via jkaTexDebugMean), verts[0]'s colour, and the blend /
+ * alpha-test / depth state the submit will be emitted with. This
+ * replaces the M4-2 one-shot CLIPLOG/STATELOG probe for the menu
+ * investigation: those arms were consumed by a frame's FIRST submit
+ * (the fullscreen background quad), so no art/glyph submit was ever
+ * captured. The census names EVERY submit in the frame. Verts with
+ * w<=0 cannot be projected; they are skipped and the rect is marked
+ * approximate with a trailing '~'. Inert unless armed; only the M4
+ * host arms it. */
+static int jkaCensusLeft = 0;
+static int jkaCensusIdx = 0;
+
+void jkaGLDebugArmCensus(int submits) { jkaCensusLeft = submits; jkaCensusIdx = 0; }
+
+static void censusLogSubmit(const JkaVertex *verts, int count, int censusVerts)
+{
+    GLfloat m[16];
+    float rows[4][4];
+    float nx0 = 1e30f, ny0 = 1e30f, nx1 = -1e30f, ny1 = -1e30f;
+    int i, approx = 0, any = 0;
+    GLuint tname;
+    float mean[4];
+    int tw = 0, th = 0, haveMean;
+    jkaMtxGetMVP(m);
+    jkaClipRows(m, rows);
+    for (i = 0; i < count; i++)
+    {
+        const float *p = verts[i].pos;
+        float cx = rows[0][0]*p[0] + rows[0][1]*p[1] + rows[0][2]*p[2] + rows[0][3];
+        float cy = rows[1][0]*p[0] + rows[1][1]*p[1] + rows[1][2]*p[2] + rows[1][3];
+        float cw = rows[3][0]*p[0] + rows[3][1]*p[1] + rows[3][2]*p[2] + rows[3][3];
+        float nx, ny;
+        if (cw <= 0.0f) { approx = 1; continue; }
+        nx = cx / cw; ny = cy / cw;
+        if (nx < nx0) nx0 = nx;
+        if (nx > nx1) nx1 = nx;
+        if (ny < ny0) ny0 = ny;
+        if (ny > ny1) ny1 = ny;
+        any = 1;
+    }
+    if (!any) { nx0 = ny0 = nx1 = ny1 = 0.0f; approx = 1; }
+    tname = jkaTexDebugBoundName(0);
+    mean[0] = mean[1] = mean[2] = mean[3] = -1.0f;
+    haveMean = tname ? jkaTexDebugMean(tname, mean, &tw, &th) : 0;
+    (void)haveMean; /* mean stays -1s and dims 0x0 when no CPU copy is retained */
+    jkaGL_Log("jkaGL CENSUS #%d count=%d rect=(%.0f,%.0f)-(%.0f,%.0f)%s tex0=%u %dx%d mean=(%.3f,%.3f,%.3f,%.3f) col0=(%.3f,%.3f,%.3f,%.3f) tex2d=%d texEnv=0x%x blend=%d src=0x%x dst=0x%x aTest=%d aFunc=0x%x aRef=%.3f depthTest=%d",
+              jkaCensusIdx, censusVerts,
+              (nx0 + 1.0f) * 0.5f * 640.0f, (1.0f - ny1) * 0.5f * 480.0f,
+              (nx1 + 1.0f) * 0.5f * 640.0f, (1.0f - ny0) * 0.5f * 480.0f,
+              approx ? "~" : "",
+              (unsigned)tname, tw, th,
+              mean[0], mean[1], mean[2], mean[3],
+              count > 0 ? verts[0].col[0] : 0.0f,
+              count > 0 ? verts[0].col[1] : 0.0f,
+              count > 0 ? verts[0].col[2] : 0.0f,
+              count > 0 ? verts[0].col[3] : 0.0f,
+              (int)jkaState.tex2d[0], jkaState.texEnvMode[0],
+              (int)jkaState.blend, jkaState.blendSrc, jkaState.blendDst,
+              (int)jkaState.alphaTest, jkaState.alphaFunc, jkaState.alphaRef,
+              (int)jkaState.depthTest);
+    jkaCensusIdx++;
+    if (--jkaCensusLeft <= 0)
+    {
+        jkaCensusLeft = 0;
+        jkaGL_Log("jkaGL CENSUS DONE submits=%d", jkaCensusIdx);
+    }
+}
+
+/* --- M4-4 probe arms: CENSUS2 + frame arms -------------------------
+ * CENSUS2 (art-absence §7 P1 + textslab §7.2 item 1 + verdict §9a(b)
+ * / §9b(a)): the census line PLUS every state channel the M4-3 census
+ * never logged — depthFunc (GL + emitted GPU func), depthMask,
+ * colorMask, scissor + rect, viewport, cull/frontFace, fog,
+ * stencilTest, unit-1 bound name / tex2d / texEnv, unit-0 texture
+ * allocLevels + minFilter, both units' tc ranges (the §9a strip /
+ * cursor discriminator), verts[0]'s clip coordinates, and — for the
+ * tex-2056 cinematic submit only — the full clip rows the MVP upload
+ * is built from (§9b(a): the emitted transform for that submit, from
+ * the same jkaClipRows math uploadMvp consumes). If a field differs
+ * between the victims (#0–#13) and the survivors (#14–#16) in a
+ * killing direction, it names the channel; if all are clean, the
+ * fault is below the shadow state. Inert unless armed. */
+static int jkaCensus2Left = 0;
+static int jkaCensus2Idx = 0;
+
+void jkaGLDebugArmCensus2(int submits) { jkaCensus2Left = submits; jkaCensus2Idx = 0; }
+void jkaGLDebugSetDepthKill(int on) { jkaProbeDepthKill = on ? 1 : 0; }
+void jkaGLDebugSetEmitAll(int on) { jkaProbeEmitAll = on ? 1 : 0; }
+void jkaGLDebugSetIsolateSubmit(int idx) { jkaProbeIsolate = idx; }
+
+static void census2LogSubmit(const JkaVertex *verts, int count, int censusVerts)
+{
+    GLfloat m[16];
+    float rows[4][4];
+    float nx0 = 1e30f, ny0 = 1e30f, nx1 = -1e30f, ny1 = -1e30f;
+    float tmn[2][2], tmx[2][2];
+    int i, u, approx = 0, any = 0;
+    GLuint tname, tname1;
+    float mean[4];
+    int tw = 0, th = 0;
+    float c0x = 0.0f, c0y = 0.0f, c0z = 0.0f, c0w = 0.0f;
+    jkaMtxGetMVP(m);
+    jkaClipRows(m, rows);
+    for (u = 0; u < 2; u++) { tmn[u][0] = tmn[u][1] = 1e30f; tmx[u][0] = tmx[u][1] = -1e30f; }
+    for (i = 0; i < count; i++)
+    {
+        const float *p = verts[i].pos;
+        float cx = rows[0][0]*p[0] + rows[0][1]*p[1] + rows[0][2]*p[2] + rows[0][3];
+        float cy = rows[1][0]*p[0] + rows[1][1]*p[1] + rows[1][2]*p[2] + rows[1][3];
+        float cz = rows[2][0]*p[0] + rows[2][1]*p[1] + rows[2][2]*p[2] + rows[2][3];
+        float cw = rows[3][0]*p[0] + rows[3][1]*p[1] + rows[3][2]*p[2] + rows[3][3];
+        float nx, ny;
+        if (i == 0) { c0x = cx; c0y = cy; c0z = cz; c0w = cw; }
+        for (u = 0; u < 2; u++)
+        {
+            if (verts[i].tc[u][0] < tmn[u][0]) tmn[u][0] = verts[i].tc[u][0];
+            if (verts[i].tc[u][0] > tmx[u][0]) tmx[u][0] = verts[i].tc[u][0];
+            if (verts[i].tc[u][1] < tmn[u][1]) tmn[u][1] = verts[i].tc[u][1];
+            if (verts[i].tc[u][1] > tmx[u][1]) tmx[u][1] = verts[i].tc[u][1];
+        }
+        if (cw <= 0.0f) { approx = 1; continue; }
+        nx = cx / cw; ny = cy / cw;
+        if (nx < nx0) nx0 = nx;
+        if (nx > nx1) nx1 = nx;
+        if (ny < ny0) ny0 = ny;
+        if (ny > ny1) ny1 = ny;
+        any = 1;
+    }
+    if (!any) { nx0 = ny0 = nx1 = ny1 = 0.0f; approx = 1; }
+    if (count <= 0) { tmn[0][0] = tmn[0][1] = tmn[1][0] = tmn[1][1] = 0.0f; tmx[0][0] = tmx[0][1] = tmx[1][0] = tmx[1][1] = 0.0f; }
+    tname = jkaTexDebugBoundName(0);
+    tname1 = jkaTexDebugBoundName(1);
+    mean[0] = mean[1] = mean[2] = mean[3] = -1.0f;
+    if (tname) (void)jkaTexDebugMean(tname, mean, &tw, &th);
+    jkaGL_Log("jkaGL CENSUS2 #%d count=%d rect=(%.0f,%.0f)-(%.0f,%.0f)%s tex0=%u %dx%d mean=(%.3f,%.3f,%.3f,%.3f) col0=(%.3f,%.3f,%.3f,%.3f) tex2d=%d texEnv=0x%x blend=%d src=0x%x dst=0x%x aTest=%d aFunc=0x%x aRef=%.3f depthTest=%d depthFunc=0x%x gpuDepthFunc=%d depthMask=%d depthKill=%d colorMask=%d%d%d%d scissor=%d sc=(%d,%d,%d,%d) vp=(%d,%d,%d,%d) cull=%d front=0x%x fog=%d stencil=%d tex1=%u tex2d1=%d texEnv1=0x%x levels0=%d minFilter0=0x%x tc0=[%.3f,%.3f]x[%.3f,%.3f] tc1=[%.3f,%.3f]x[%.3f,%.3f] v0clip=(%.2f,%.2f,%.2f,%.2f)",
+              jkaCensus2Idx, censusVerts,
+              (nx0 + 1.0f) * 0.5f * 640.0f, (1.0f - ny1) * 0.5f * 480.0f,
+              (nx1 + 1.0f) * 0.5f * 640.0f, (1.0f - ny0) * 0.5f * 480.0f,
+              approx ? "~" : "",
+              (unsigned)tname, tw, th,
+              mean[0], mean[1], mean[2], mean[3],
+              count > 0 ? verts[0].col[0] : 0.0f,
+              count > 0 ? verts[0].col[1] : 0.0f,
+              count > 0 ? verts[0].col[2] : 0.0f,
+              count > 0 ? verts[0].col[3] : 0.0f,
+              (int)jkaState.tex2d[0], jkaState.texEnvMode[0],
+              (int)jkaState.blend, jkaState.blendSrc, jkaState.blendDst,
+              (int)jkaState.alphaTest, jkaState.alphaFunc, jkaState.alphaRef,
+              (int)jkaState.depthTest, jkaState.depthFunc,
+              jkaState.depthTest ? (int)mapDepthFunc(jkaState.depthFunc) : -1,
+              (int)jkaState.depthMask, jkaProbeDepthKill,
+              (int)jkaState.colorMask[0], (int)jkaState.colorMask[1],
+              (int)jkaState.colorMask[2], (int)jkaState.colorMask[3],
+              (int)jkaState.scissorTest,
+              jkaState.scissor[0], jkaState.scissor[1], jkaState.scissor[2], jkaState.scissor[3],
+              jkaState.viewport[0], jkaState.viewport[1], jkaState.viewport[2], jkaState.viewport[3],
+              (int)jkaState.cullFace, jkaState.frontFace,
+              (int)jkaState.fog, (int)jkaState.stencilTest,
+              (unsigned)tname1, (int)jkaState.tex2d[1], jkaState.texEnvMode[1],
+              jkaTexDebugBoundLevels(0), (unsigned)jkaTexDebugBoundMinFilter(0),
+              tmn[0][0], tmx[0][0], tmn[0][1], tmx[0][1],
+              tmn[1][0], tmx[1][0], tmn[1][1], tmx[1][1],
+              c0x, c0y, c0z, c0w);
+    if (tname == 2056)
+    {
+        /* §9b(a): the cinematic submit's full clip rows — the exact
+         * transform uploadMvp hands the vertex shader for this draw. */
+        jkaGL_Log("jkaGL CENSUS2 MVP tex0=2056 rows: [%.4f %.4f %.4f %.4f] [%.4f %.4f %.4f %.4f] [%.4f %.4f %.4f %.4f] [%.4f %.4f %.4f %.4f]",
+                  rows[0][0], rows[0][1], rows[0][2], rows[0][3],
+                  rows[1][0], rows[1][1], rows[1][2], rows[1][3],
+                  rows[2][0], rows[2][1], rows[2][2], rows[2][3],
+                  rows[3][0], rows[3][1], rows[3][2], rows[3][3]);
+    }
+    jkaCensus2Idx++;
+    if (--jkaCensus2Left <= 0)
+    {
+        jkaCensus2Left = 0;
+        jkaGL_Log("jkaGL CENSUS2 DONE submits=%d", jkaCensus2Idx);
+    }
+}
+
 /* --- floor hunt readback arm (Build 15) ---------------------------
  * jkaGLDebugArmFloorLog() arms the FLOORLOG/TEXLIVE readback: the
  * next submissions binding a watched texture (2097 = the noisy
@@ -1005,15 +1238,31 @@ static void jkaSubmitInternal(const JkaVertex *verts, int count,
 
     if (jkaClipLogArm) { jkaClipLogArm = 0; clipLogSubmit(verts, count); }
     if (jkaStateLogArm) { jkaStateLogArm = 0; stateLogSubmit(verts, count); }
+    if (jkaCensusLeft > 0) censusLogSubmit(verts, count, censusVerts); /* M4-3 census */
+    if (jkaCensus2Left > 0) census2LogSubmit(verts, count, censusVerts); /* M4-4 CENSUS2 */
     floorLogCheck(0); /* Build 15: pre-draw FLOORLOG/TEXLIVE print */
 
     /* Build 13: per-class submit census (class hint set by the renderer). */
     jkaGlSubmitCount[jkaGlSubmitClass]++;
     jkaGlSubmitVerts[jkaGlSubmitClass] += (unsigned int)censusVerts;
 
+    /* M4-4 arms D/C: per-frame ordinal (reset by BeginFrame), the
+     * isolation drop, and the emit-everything override. The ordinal
+     * counts every submit that reached this point, armed or not, so
+     * it names the same submits the census/CENSUS2 enumerate. An
+     * isolated-out submit is logged by the censuses above and then
+     * dropped BEFORE any emit/draw — the frame's other submits never
+     * touch GPU state, which is the isolation arm's whole point. */
+    {
+        const int submitOrdinal = jkaProbeFrameSubmitIdx++;
+        if (jkaProbeIsolate >= 0 && submitOrdinal != jkaProbeIsolate)
+            return;
+    }
+
     stateChanged = !jkaEmittedValid || memcmp(&jkaState, &jkaEmitted, sizeof(JkaState)) != 0
         || jkaTexDebugBoundName(0) != jkaEmittedTex[0]
         || jkaTexDebugBoundName(1) != jkaEmittedTex[1];
+    if (jkaProbeEmitAll) stateChanged = 1; /* M4-4 arm C: no diffing while armed */
     split = jkaState.stencilTest && jkaState.stencilSeparate &&
             (jkaState.stFail != jkaState.stFailB || jkaState.stZFail != jkaState.stZFailB ||
              jkaState.stZPass != jkaState.stZPassB);
@@ -1092,6 +1341,11 @@ JkaVertex *jkaBackend_DirectVerts(int vertCount) { (void)vertCount; return NULL;
 unsigned short *jkaBackend_DirectIndices(int indexCount) { (void)indexCount; return NULL; }
 void jkaGLDebugArmClipLog(void) { }
 void jkaGLDebugArmStateLog(void) { }
+void jkaGLDebugArmCensus(int submits) { (void)submits; }
+void jkaGLDebugArmCensus2(int submits) { (void)submits; }
+void jkaGLDebugSetDepthKill(int on) { (void)on; }
+void jkaGLDebugSetEmitAll(int on) { (void)on; }
+void jkaGLDebugSetIsolateSubmit(int idx) { (void)idx; }
 void jkaGLDebugArmFloorLog(void) { }
 
 #endif /* JKA_HAVE_C3D */

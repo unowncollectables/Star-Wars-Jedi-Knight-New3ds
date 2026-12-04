@@ -25,7 +25,7 @@ ARCH	:=	-march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
 # mismatch in tr_init's Ghoul2 table, tr_font's GetLetter call) — warnings
 # on the toolchain this code was written for; documented in the work log.
 M2DEFS	:=	-D__3DS__ -DFINAL_BUILD -DRENDERER -D_JK2EXE -include $(TOPDIR)/source/m2_prefix.h
-CFLAGS	:=	-g -Wall -O2 -mword-relocations -ffunction-sections $(ARCH) $(INCLUDE) $(M2DEFS)
+CFLAGS	:=	-g -Wall -O2 -mword-relocations -ffunction-sections -fno-short-enums $(ARCH) $(INCLUDE) $(M2DEFS)
 CXXFLAGS	:= $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++11 -fpermissive -Wno-write-strings -Wno-invalid-offsetof
 ASFLAGS	:=	-g $(ARCH)
 LDFLAGS	=	-specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
