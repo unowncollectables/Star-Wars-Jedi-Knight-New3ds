@@ -38,6 +38,20 @@ unsigned jkaGL_PlatformFrameCount(void);
  * For "submitted but invisible" diagnosis; see gl_core.c. */
 void jkaGLDebugArmClipLog(void);
 
+/* Build 12 red-smear ladder (phase2/m3-redsmear-audit.md): arm a
+ * one-shot log at the next draw submission — bound texture name per
+ * unit, per-unit texenv mode + GL_TEXTURE_2D enable, the client-array
+ * texcoord pointers per unit, and the tc0/tc1 ranges of the submitted
+ * vertices. Discriminates texcoord cross-feeding at draw time. */
+void jkaGLDebugArmStateLog(void);
+
+/* Build 12 red-smear ladder, phase P-D: while non-zero, the layer
+ * exchanges the two texcoord sets of every fetched/immediate vertex
+ * (diffuse sampled with the lightmap set and vice versa). Pure
+ * instrumentation: stock rendering is restored by setting it to 0. */
+void jkaGLDebugSetTcSwap(int swap);
+int  jkaGLDebugTcSwap(void);
+
 #ifdef __cplusplus
 }
 #endif

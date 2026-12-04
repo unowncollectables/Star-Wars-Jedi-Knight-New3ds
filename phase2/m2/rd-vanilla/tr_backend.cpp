@@ -25,6 +25,7 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 
 #include "tr_local.h"
 #include "tr_common.h"
+#include "jka_framet.h" /* Build 12 FRAMET section timing (Lane B) */
 
 backEndData_t	*backEndData;
 backEndState_t	backEnd;
@@ -641,6 +642,41 @@ typedef struct
 static postRender_t g_postRenders[MAX_POST_RENDERS];
 static int g_numPostRenders = 0;
 
+/* ==== Build 12 FRAMET (Lane B): backend section attribution ====
+ * Inter-surface interval attribution: jkaFtPrevT/jkaFtPrevClass track
+ * the surface call that opened the current interval. Everything up to
+ * the NEXT surface call — including the RB_EndSurface flush of the
+ * batch that surface belonged to, which only runs when the following
+ * batch changes shader — is charged to the opening surface's class.
+ * The tail after the last surface (final EndSurface excluded: it is
+ * flushed before the tail bracket opens) is charged to OTHER.
+ * See jka_framet.h / phase2/m3-framecost-audit.md. */
+#ifdef __3DS__
+static unsigned long long jkaFtPrevT = 0;
+static int jkaFtPrevClass = JKA_FT_OTHER;
+
+static int JKA_FtClassFor( drawSurf_t *drawSurf, shader_t *shader ) {
+	const surfaceType_t t = *drawSurf->surface;
+	if ( t == SF_MDX ) {
+		return JKA_FT_GHOUL2;
+	}
+	if ( shader && shader->sky ) {
+		return JKA_FT_OTHER; /* sky batches: stage iterator is RB_StageIteratorSky */
+	}
+	if ( t == SF_FACE || t == SF_GRID || t == SF_TRIANGLES || t == SF_MD3 ) {
+		return JKA_FT_WORLD;
+	}
+	return JKA_FT_OTHER;
+}
+
+static void JKA_FtFlushTo( int nextClass ) {
+	const unsigned long long now = svcGetSystemTick();
+	jkaFtTicks[jkaFtPrevClass] += now - jkaFtPrevT;
+	jkaFtPrevT = now;
+	jkaFtPrevClass = nextClass;
+}
+#endif /* __3DS__ */
+
 void RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 	shader_t		*shader, *oldShader;
 	int				fogNum, oldFogNum;
@@ -659,6 +695,13 @@ void RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 	{ //only shadow on initial passes
 		didShadowPass = true;
 	}
+
+#ifdef __3DS__
+	/* FRAMET: RB_BeginDrawingView below charges to OTHER (the class
+	 * the interval tracker starts in for this list). */
+	jkaFtPrevT = svcGetSystemTick();
+	jkaFtPrevClass = JKA_FT_OTHER;
+#endif
 
 	// save original time for entity shader offsets
 	originalTime = backEnd.refdef.floatTime;
@@ -681,6 +724,10 @@ void RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 	for (i = 0, drawSurf = drawSurfs ; i < numDrawSurfs ; i++, drawSurf++) {
 		if ( drawSurf->sort == oldSort ) {
 			// fast path, same as previous sort
+#ifdef __3DS__
+			JKA_FtFlushTo( JKA_FtClassFor( drawSurf, oldShader ) );
+			jkaFtSurfs[jkaFtPrevClass]++;
+#endif
 			rb_surfaceTable[ *drawSurf->surface ]( drawSurf->surface );
 			continue;
 		}
@@ -830,6 +877,10 @@ void RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 		}
 
 		// add the triangles for this surface
+#ifdef __3DS__
+		JKA_FtFlushTo( JKA_FtClassFor( drawSurf, shader ) );
+		jkaFtSurfs[jkaFtPrevClass]++;
+#endif
 		rb_surfaceTable[ *drawSurf->surface ]( drawSurf->surface );
 	}
 
@@ -837,6 +888,13 @@ void RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 	if (oldShader != NULL) {
 		RB_EndSurface();
 	}
+
+#ifdef __3DS__
+	/* FRAMET: the final RB_EndSurface above still belongs to the last
+	 * batch's interval; from here (post-renders, shadow finish) the
+	 * tail charges to OTHER, flushed at function exit. */
+	JKA_FtFlushTo( JKA_FT_OTHER );
+#endif
 
 	if (tr_stencilled && tr_distortionPrePost)
 	{ //ok, cap it now
@@ -952,6 +1010,10 @@ void RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 		RB_ShadowFinish();
 		didShadowPass = true;
 	}
+
+#ifdef __3DS__
+	JKA_FtFlushTo( JKA_FT_OTHER ); /* FRAMET: close the OTHER tail */
+#endif
 
 // add light flares on lights that aren't obscured
 //	RB_RenderFlares();
@@ -1562,6 +1624,12 @@ const void	*RB_SwapBuffers( const void *data ) {
 		R_Free( stencilReadback );
 	}
 
+#ifdef __3DS__
+	const unsigned long long jkaFtPresentT0 = svcGetSystemTick();
+#else
+	const unsigned long long jkaFtPresentT0 = 0;
+#endif
+
     if ( !glState.finishCalled ) {
         qglFinish();
 	}
@@ -1569,6 +1637,7 @@ const void	*RB_SwapBuffers( const void *data ) {
     GLimp_LogComment( "***************** RB_SwapBuffers *****************\n\n\n" );
 
 	ri.WIN_Present(&window);
+	JKA_FT_ADD(JKA_FT_PRESENT, jkaFtPresentT0);
 
 	backEnd.projection2D = qfalse;
 

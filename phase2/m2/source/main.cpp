@@ -1,5 +1,19 @@
 /*
- * Jedi Knight 3DS — Build 11 (M3 + the world-load stack fix)
+ * Jedi Knight 3DS — Build 12 (M3 + red-smear ladder + FRAMET)
+ *
+ * Build 12 changes (m3-redsmear-audit.md, m3-framecost-audit.md):
+ * Build 11 rendered the world WRONG (Nate: "red smeared texture on
+ * a static like screen") and SLOW (~151 ms/f in the NPC view). Two
+ * parallel lanes audited it. PROVEN + FIXED: the GL layer uploaded
+ * caller mip levels past the chain C3D_TexInitMipmap allocated
+ * (122 uploads, writes past texture allocations in linear heap —
+ * heap corruption at load, prime suspect for the smear); the layer
+ * now drops beyond-chain levels. INSTRUMENTED: a 4-phase 8 s ladder
+ * (lightmap-only / diffuse-only / stock / texcoord-sets-swapped)
+ * discriminates the remaining smear suspects on hardware, and
+ * FRAMET section timing (front/world/ghoul2/other/present/harness)
+ * prices the frame. Everything else is Build 11 unchanged:
+ *
  *
  * Build 10's M3 harness (OpenJK rd-vanilla on our clean-room GL
  * layer, retail academy5 loaded by the engine's own BSP loader, real
@@ -57,6 +71,7 @@
 #include "pk3fs.h"
 #include "ri.h"
 #include "g2chars.h"
+#include "jka_framet.h" /* Build 12 FRAMET section timing (Lane B) */
 #include "qcommon/q_math.h" /* AnglesToAxis */
 
 #include "jka_gl.h"
@@ -66,8 +81,8 @@
 
 extern "C" refexport_t *QDECL GetRefAPI(int apiVersion, refimport_t *refimp);
 
-#define BUILD_NUMBER 11
-#define BUILD_TAG "JKP2-M3STACKFIX-178"
+#define BUILD_NUMBER 12
+#define BUILD_TAG "JKP2-M3LADDER-178"
 #define LOG_PATH "sdmc:/jka/build11.log"
 #define PORT_DIR "sdmc:/jka"
 #define BASE_DIR "sdmc:/jka/base"
@@ -266,15 +281,46 @@ static void RunBuild(void) {
   u64 lastSummary = runT0;
   unsigned frame = 0;
   unsigned windowStartFrame = 0;
+  int ladderPhase = -1; /* Build 12 red-smear ladder (m3-redsmear-audit.md) */
   int skinOptMode = 1; /* r_g2SkinOpt value active during the current summary window */
   bool speedsOn = true;
 
+  jkaFtReset(); /* Build 12 FRAMET (Lane B): accumulators start clean */
+
   while (!g_exitRequested) { /* main thread pumps aptMainLoop (see main) */
+    const unsigned long long ftHarnessT0 = svcGetSystemTick(); /* FRAMET harness segment 1 */
     hidScanInput();
     if (hidKeysDown() & KEY_START) break;
 
     u64 now = osGetTime();
     float tSec = (now - runT0) / 1000.0f;
+
+    /* --- Build 12 red-smear phase ladder (m3-redsmear-audit.md) ---
+     * Four 8 s phases, cycling, driven ONLY by the renderer's own
+     * stock cvars + the GL layer's debug TC-swap; no rendering code
+     * is modified. Each phase change logs its full intended state and
+     * arms the layer's one-shot STATELOG at the next draw.
+     *   P-A lightmap only   (r_lightmap=1: non-lightmap stages are
+     *                        skipped, lightmap stage TexEnv=REPLACE)
+     *   P-B diffuse only    (r_fullbright=1: lightmap bundle binds
+     *                        *whiteimage, so diffuse x white)
+     *   P-C stock multitexture (both cvars 0)
+     *   P-D stock + texcoord sets swapped in the GL layer          */
+    {
+      static const char *kLadderName[4] = {
+          "P-A lightmap-only", "P-B diffuse-only-no-lightmap",
+          "P-C stock-multitexture", "P-D tc-sets-swapped"};
+      int ph = ((int)(tSec / 8.0f)) % 4;
+      if (ph != ladderPhase) {
+        ladderPhase = ph;
+        M2_SetCvar("r_lightmap", ph == 0 ? "1" : "0");
+        M2_SetCvar("r_fullbright", ph == 1 ? "1" : "0");
+        jkaGLDebugSetTcSwap(ph == 3 ? 1 : 0);
+        jkaGLDebugArmStateLog();
+        HLog("LADDER %s begin t=%.1fs frame=%u state: r_lightmap=%d r_fullbright=%d tcSwap=%d (STATELOG armed for next draw; bound images/texenv in the STATELOG lines)",
+             kLadderName[ph], tSec, frame, ph == 0 ? 1 : 0, ph == 1 ? 1 : 0, ph == 3 ? 1 : 0);
+      }
+    }
 
     if (speedsOn && frame > 240) {
       /* ~4 s of the renderer's own r_speeds counters is plenty, and
@@ -316,7 +362,15 @@ static void RunBuild(void) {
     refdef.rdflags = 0;
     M2_SetFrameTime(refdef.time);
 
-    jkaGL_PlatformBeginFrame();
+    JKA_FT_ADD(JKA_FT_HARNESS, ftHarnessT0); /* FRAMET: harness segment 1 ends */
+    {
+      /* FRAMET: C3D_FrameBegin(SYNCDRAW) inside PlatformBeginFrame is
+       * where a saturated GPU/command buffer blocks — charge it to
+       * PRESENT, not to harness overhead. */
+      const unsigned long long ftBeginT0 = svcGetSystemTick();
+      jkaGL_PlatformBeginFrame();
+      JKA_FT_ADD(JKA_FT_PRESENT, ftBeginT0);
+    }
     M2_MarkFrameBegun();
     re->BeginFrame(STEREO_CENTER);
     re->ClearScene();
@@ -327,10 +381,34 @@ static void RunBuild(void) {
     re->EndFrame(&frontMs, &backMs);
     M2_PresentIfNeeded();
     frame++;
+    const unsigned long long ftHarness2T0 = svcGetSystemTick(); /* FRAMET harness segment 2 */
 
     if (now - lastSummary >= 10000) {
+      JKA_FT_ADD(JKA_FT_HARNESS, ftHarness2T0);
       HLog("FRAME %u t=%.1fs avg=%.2f ms/frame over the run so far, ri mem live = %lld bytes",
            frame, tSec, frame ? (double)(now - runT0) / frame : 0.0, M2_MemLiveTotal());
+      {
+        /* FRAMET (Build 12, Lane B): per-section ms/frame over this
+         * summary window. wall is the window's own wall average;
+         * resid = wall - sections (RE command plumbing, ClearScene,
+         * AddRefEntityToScene, this logging). See jka_framet.h. */
+        const int wf = (int)(frame - windowStartFrame);
+        if (wf > 0) {
+          const double wallMs = (double)(now - lastSummary) / wf;
+          double sec[JKA_FT_N];
+          double sum = 0;
+          for (int s = 0; s < JKA_FT_N; s++) {
+            sec[s] = (double)jkaFtTicks[s] / 268123.480 / wf;
+            sum += sec[s];
+          }
+          HLog("FRAMET win=%df wall=%.2f front=%.2f world=%.2f ghoul2=%.2f other=%.2f present=%.2f harness=%.2f resid=%.2f surfs(w/g/o)=%.1f/%.1f/%.1f",
+               wf, wallMs, sec[JKA_FT_FRONT], sec[JKA_FT_WORLD], sec[JKA_FT_GHOUL2],
+               sec[JKA_FT_OTHER], sec[JKA_FT_PRESENT], sec[JKA_FT_HARNESS], wallMs - sum,
+               (double)jkaFtSurfs[JKA_FT_WORLD] / wf, (double)jkaFtSurfs[JKA_FT_GHOUL2] / wf,
+               (double)jkaFtSurfs[JKA_FT_OTHER] / wf);
+        }
+        jkaFtReset();
+      }
       G2Chars_LogSummary((int)(frame - windowStartFrame), skinOptMode);
       /* A/B the skinning path: alternate r_g2SkinOpt every window so a
        * single log prices stock vs optimised on identical content. */
@@ -339,6 +417,8 @@ static void RunBuild(void) {
       HLog("NOTE r_g2SkinOpt -> %d for the next window (M3 PATCH 04 A/B)", skinOptMode);
       windowStartFrame = frame;
       lastSummary = now;
+    } else {
+      JKA_FT_ADD(JKA_FT_HARNESS, ftHarness2T0);
     }
   }
 

@@ -25,6 +25,7 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 #include "../server/exe_headers.h"
 
 #include "tr_local.h"
+#include "jka_framet.h" /* Build 12 FRAMET section timing (Lane B) */
 
 int			r_firstSceneDrawSurf;
 
@@ -277,7 +278,14 @@ void RE_RenderScene( const refdef_t *fd ) {
 	}
 	GLimp_LogComment( "====== RE_RenderScene =====\n" );
 
+#ifdef __3DS__
+	const unsigned long long jkaFtFrontT0 = svcGetSystemTick();
+#else
+	const unsigned long long jkaFtFrontT0 = 0;
+#endif
+
 	if ( r_norefresh->integer ) {
+		JKA_FT_ADD(JKA_FT_FRONT, jkaFtFrontT0);
 		return;
 	}
 
@@ -412,4 +420,5 @@ void RE_RenderScene( const refdef_t *fd ) {
 
 	tr.frontEndMsec += ri.Milliseconds() - startTime;
 	RE_RenderWorldEffects();
+	JKA_FT_ADD(JKA_FT_FRONT, jkaFtFrontT0);
 }

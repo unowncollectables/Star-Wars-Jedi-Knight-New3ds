@@ -720,6 +720,45 @@ static void clipLogSubmit(const JkaVertex *verts, int count)
     }
 }
 
+/* --- multitexture state debug arm (Build 12 red-smear ladder) -----
+ * jkaGLDebugArmStateLog() arms a one-shot log: the next Submit prints
+ * the bound texture per unit, per-unit texenv mode/enable, the client
+ * texcoord-array pointers (identical pointers = cross-feed proven in
+ * the log), and the tc0/tc1 value ranges of the submitted vertices
+ * (lightmap sets live in a small atlas subrange; diffuse sets span
+ * [0,1]+ — swapped sets are visible numerically). */
+static int jkaStateLogArm = 0;
+
+void jkaGLDebugArmStateLog(void) { jkaStateLogArm = 1; }
+
+static void stateLogSubmit(const JkaVertex *verts, int count)
+{
+    int u, i;
+    float mn[2][2], mx[2][2];
+    for (u = 0; u < JKA_MAX_UNITS; u++)
+    {
+        mn[u][0] = mn[u][1] = 1e30f; mx[u][0] = mx[u][1] = -1e30f;
+        jkaGL_Log("jkaGL STATELOG unit%d boundTex=%u allocLevels=%d tex2d=%d texEnvMode=0x%x texCoordArray=%d tptr=%p size=%d stride=%d tcSwap=%d",
+                  u, (unsigned)jkaTexDebugBoundName(u), jkaTexDebugBoundLevels(u),
+                  (int)jkaState.tex2d[u], jkaState.texEnvMode[u],
+                  (int)jkaState.texCoordArray[u], (const void*)jkaState.tptr[u].ptr,
+                  (int)jkaState.tptr[u].size, (int)jkaState.tptr[u].stride,
+                  jkaGLDebugTcSwap());
+    }
+    for (i = 0; i < count; i++)
+        for (u = 0; u < JKA_MAX_UNITS; u++)
+        {
+            if (verts[i].tc[u][0] < mn[u][0]) mn[u][0] = verts[i].tc[u][0];
+            if (verts[i].tc[u][0] > mx[u][0]) mx[u][0] = verts[i].tc[u][0];
+            if (verts[i].tc[u][1] < mn[u][1]) mn[u][1] = verts[i].tc[u][1];
+            if (verts[i].tc[u][1] > mx[u][1]) mx[u][1] = verts[i].tc[u][1];
+        }
+    if (count > 0)
+        jkaGL_Log("jkaGL STATELOG submit count=%d tc0 s=[%.4f,%.4f] t=[%.4f,%.4f] | tc1 s=[%.4f,%.4f] t=[%.4f,%.4f]",
+                  count, mn[0][0], mx[0][0], mn[0][1], mx[0][1],
+                  mn[1][0], mx[1][0], mn[1][1], mx[1][1]);
+}
+
 static void drawChunks(const JkaVertex *verts, int count)
 {
     int offset = 0;
@@ -752,6 +791,7 @@ void jkaBackend_Submit(const JkaVertex *verts, int count)
     }
 
     if (jkaClipLogArm) { jkaClipLogArm = 0; clipLogSubmit(verts, count); }
+    if (jkaStateLogArm) { jkaStateLogArm = 0; stateLogSubmit(verts, count); }
 
     stateChanged = !jkaEmittedValid || memcmp(&jkaState, &jkaEmitted, sizeof(JkaState)) != 0;
     split = jkaState.stencilTest && jkaState.stencilSeparate &&
@@ -812,5 +852,6 @@ void jkaBackend_Finish(void) { }
 void jkaBackend_Clear(GLbitfield mask) { (void)mask; }
 void jkaBackend_Submit(const JkaVertex *verts, int count) { (void)verts; (void)count; }
 void jkaGLDebugArmClipLog(void) { }
+void jkaGLDebugArmStateLog(void) { }
 
 #endif /* JKA_HAVE_C3D */

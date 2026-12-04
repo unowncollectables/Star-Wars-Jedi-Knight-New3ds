@@ -200,6 +200,11 @@ static	void R_LoadLightmaps( lump_t *l, const char *psMapName, world_t &worldDat
 	count = len / (LIGHTMAP_SIZE * LIGHTMAP_SIZE * 3);
 	tr.numLightmaps += count;
 
+	// Build 12 red-smear instrumentation (phase2/m3-redsmear-audit.md):
+	// registration-time lightmap facts for host-side comparison.
+	ri.Printf( PRINT_ALL, "LIGHTMAPDUMP map=%s lumpBytes=%d size=%dx%d count=%d startIndex=%d\n",
+		psMapName, len, LIGHTMAP_SIZE, LIGHTMAP_SIZE, count, worldData.startLightMapIndex );
+
 	// if we are in r_vertexLight mode, we don't need the lightmaps at all
 	if ( r_vertexLight->integer ) {
 		return;
@@ -247,6 +252,22 @@ static	void R_LoadLightmaps( lump_t *l, const char *psMapName, world_t &worldDat
 				image[j*4+3] = 255;
 			}
 		}
+		// Build 12 instrumentation: FNV-1a checksum over the expanded
+		// RGBA image + first texels, lightmap 0 in full, all maps summed.
+		if ( i == 0 ) {
+			unsigned int fnv = 2166136261u;
+			for ( j = 0; j < LIGHTMAP_SIZE * LIGHTMAP_SIZE * 4; j++ ) {
+				fnv ^= image[j];
+				fnv *= 16777619u;
+			}
+			ri.Printf( PRINT_ALL, "LIGHTMAPDUMP lm0 fnv1a=0x%08x texel0=(%d,%d,%d,%d) texel1=(%d,%d,%d,%d) texelCenter=(%d,%d,%d,%d)\n",
+				fnv,
+				image[0], image[1], image[2], image[3],
+				image[4], image[5], image[6], image[7],
+				image[(64 * LIGHTMAP_SIZE + 64) * 4 + 0], image[(64 * LIGHTMAP_SIZE + 64) * 4 + 1],
+				image[(64 * LIGHTMAP_SIZE + 64) * 4 + 2], image[(64 * LIGHTMAP_SIZE + 64) * 4 + 3] );
+		}
+
 		tr.lightmaps[worldData.startLightMapIndex+i] = R_CreateImage(
 			va("$%s/lightmap%d", sMapName, worldData.startLightMapIndex+i),
 			image, LIGHTMAP_SIZE, LIGHTMAP_SIZE, GL_RGBA, qfalse, qfalse,

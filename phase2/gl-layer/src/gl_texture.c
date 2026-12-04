@@ -51,6 +51,7 @@ typedef struct
     unsigned char *cpuCopy;
     size_t         cpuCopyBytes;
     int            boundUnit; /* -1 when not bound */
+    int            allocLevels; /* mip levels allocated by texBuild (Build 12 instrumentation) */
 } JkaTex;
 
 static JkaTex  jkaTexTable[JKA_TEX_SLOTS];
@@ -130,6 +131,21 @@ void *jkaTexBoundC3D(int unit)
 int jkaTexBoundHasImage(int unit)
 {
     return jkaTexBoundC3D(unit) != NULL;
+}
+
+GLuint jkaTexDebugBoundName(int unit)
+{
+    if (unit < 0 || unit >= JKA_MAX_UNITS) return 0;
+    return jkaTexBound[unit];
+}
+
+int jkaTexDebugBoundLevels(int unit)
+{
+    JkaTex *t;
+    if (unit < 0 || unit >= JKA_MAX_UNITS) return -1;
+    t = texFind(jkaTexBound[unit], 0);
+    if (!t || !t->hasImage) return -1;
+    return t->allocLevels;
 }
 
 /* ------------------------------------------------------------------ */
@@ -345,6 +361,7 @@ static int texBuild(JkaTex *t, int wantMips)
     }
     t->c3dTex = tex;
     t->mipmapped = wantMips;
+    t->allocLevels = levels;
     jkaGL_Log("jkaGL: texture %u: %dx%d fmt=%s storage=%s data=%p levels=%d",
               t->name, t->w, t->h, t->gpuFmt565 ? "RGB565" : "RGBA8",
               wantMips ? "linear-mipmap" : "VRAM", (void*)tex->data, levels);
@@ -382,10 +399,11 @@ static int texBuild(JkaTex *t, int wantMips)
     t->hasImage = 1;
     return 1;
 #else
-    (void)wantMips;
     if (!t->c3dTex) t->c3dTex = malloc(16);
     if (!t->c3dTex) { jkaSetError(GL_OUT_OF_MEMORY); return 0; }
     t->mipmapped = wantMips;
+    t->allocLevels = 1;
+    if (wantMips) { int lw = t->w, lh = t->h; while (lw > 8 || lh > 8) { lw = lw > 1 ? lw / 2 : 1; lh = lh > 1 ? lh / 2 : 1; t->allocLevels++; } }
     t->hasImage = 1;
     return 1;
 #endif
@@ -437,12 +455,39 @@ void jkaGLTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei w
 
     if (level > 0)
     {
+        /* Build 12 instrumentation (m3-redsmear-audit.md suspect 2):
+         * the renderer uploads its own full mip chain after the
+         * layer already generated one at level 0; levels beyond the
+         * allocated chain are written by C3D_TexLoadImage anyway —
+         * log them, do not change behaviour. */
+        if (t->hasImage && t->allocLevels > 0 && level >= t->allocLevels)
+            jkaGL_Log("jkaGL: texture %u level %d BEYOND allocated chain (levels=%d, %dx%d): caller mip written past the chain",
+                      t->name, level, t->allocLevels, t->w, t->h);
         /* Caller-supplied mip level: write into an existing mip chain. */
 #ifdef JKA_HAVE_C3D
         if (t->hasImage && t->mipmapped && t->c3dTex)
         {
             unsigned char *lin = pixels ? convertPixels(width, height, format, type, pixels, &bpp, &is565, t->name) : NULL;
             C3D_Tex *tex = (C3D_Tex*)t->c3dTex;
+            /* Build 12 fix (Lane B, proven — m3-framecost-audit.md):
+             * rd-vanilla's UploadImage uploads its own mip chain down
+             * to 1x1, but C3D_TexInitMipmap allocates fewer levels
+             * (maxLevel stops at the 8x8 tile floor: a 256x256 texture
+             * gets levels 0..5, a 16x16 gets 0..1). C3D_TexLoadImage
+             * addresses level L at data + totalSize(L-1) with NO bounds
+             * check (citro3d texture.h C3D_TexGetImagePtr), so every
+             * level above maxLevel was a write PAST the texture's
+             * linear allocation — heap corruption at load, plus wasted
+             * uploads (Build 11 log: 122 such uploads, 3,716 bytes).
+             * Levels <= maxLevel are kept: they carry the renderer's
+             * authored R_MipMap chain over our generated one. */
+            if (level > (int)tex->maxLevel)
+            {
+                jkaGL_Log("jkaGL: texture %u level %d: upload dropped — exceeds allocated mip chain (maxLevel %d)",
+                          t->name, level, (int)tex->maxLevel);
+                free(lin);
+                return;
+            }
             if (!lin) { if (pixels) return; }
             if (bpp != t->bpp) { free(lin); jkaSetError(GL_INVALID_OPERATION); jkaGL_Log("jkaGL: texture %u level %d format differs from level 0", t->name, level); return; }
             /* Same rule as texBuild: stage the tiled level on the heap,

@@ -99,6 +99,8 @@ void jkaMtxGetMVP(GLfloat out[16]);                 /* column-major P * MV */
 void  jkaTexReset(void);
 void *jkaTexBoundC3D(int unit);                     /* C3D_Tex* or NULL (opaque) */
 int   jkaTexBoundHasImage(int unit);
+GLuint jkaTexDebugBoundName(int unit);              /* Build 12 state log */
+int    jkaTexDebugBoundLevels(int unit);            /* allocated mip levels, -1 if none */
 
 /* Backend (gl_core.c; citro3d under __3DS__, no-op recording under
  * JKA_GL_NO_BACKEND for host syntax/symbol checks) */

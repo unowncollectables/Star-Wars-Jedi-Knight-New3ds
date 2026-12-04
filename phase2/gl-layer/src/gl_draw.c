@@ -31,6 +31,22 @@
 static GLfloat jkaCurColor[4] = { 1, 1, 1, 1 };
 static GLfloat jkaCurTC[JKA_MAX_UNITS][2] = { {0,0}, {0,0} };
 
+/* Build 12 red-smear ladder phase P-D (instrumentation only): when
+ * set, the two texcoord sets of every vertex are exchanged after
+ * fetch, so the diffuse unit samples with the lightmap set and vice
+ * versa. If the stock image is already effectively cross-fed, P-D
+ * will look CORRECT — that inversion is the discriminator. */
+static int jkaTcSwap = 0;
+void jkaGLDebugSetTcSwap(int swap) { jkaTcSwap = swap ? 1 : 0; }
+int  jkaGLDebugTcSwap(void) { return jkaTcSwap; }
+static void tcMaybeSwap(JkaVertex *v)
+{
+    float s;
+    if (!jkaTcSwap) return;
+    s = v->tc[0][0]; v->tc[0][0] = v->tc[1][0]; v->tc[1][0] = s;
+    s = v->tc[0][1]; v->tc[0][1] = v->tc[1][1]; v->tc[1][1] = s;
+}
+
 static JkaVertex *jkaAcc = NULL;
 static int        jkaAccCount, jkaAccCap;
 static GLboolean  jkaInBegin = GL_FALSE;
@@ -131,6 +147,7 @@ static void fetchVertex(GLint idx, JkaVertex *out)
             out->tc[u][1] = jkaCurTC[u][1];
         }
     }
+    tcMaybeSwap(out);
 }
 
 /* ------------------------------------------------------------------ */
@@ -263,6 +280,7 @@ static void pushCurrent(GLfloat x, GLfloat y, GLfloat z)
     v.col[2] = jkaCurColor[2]; v.col[3] = jkaCurColor[3];
     v.tc[0][0] = jkaCurTC[0][0]; v.tc[0][1] = jkaCurTC[0][1];
     v.tc[1][0] = jkaCurTC[1][0]; v.tc[1][1] = jkaCurTC[1][1];
+    tcMaybeSwap(&v);
     accPush(&v);
 }
 

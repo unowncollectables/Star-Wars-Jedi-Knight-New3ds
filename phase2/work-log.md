@@ -554,3 +554,32 @@ builds/test-card-build11.md. **Hardware verdict pending Nate's
 run** — the log must show `LOAD LoadWorld(...) done` (never yet
 printed), `SPAWN info_player_start at (-1408 272 728) angle 270`,
 `G2CHAR created 3 of 3`, G2COST in both skin modes, clean EXIT.
+
+**Build 11 verdict (Nate + build11.log, Dec 4, 2026):** STACK FIX
+PROVEN — `LOAD LoadWorld(maps/academy5.bsp) done in 14608 ms`,
+G2CHAR 3 of 3, G2COST flowing, 1,609 frames, EXIT CLEAN. But the
+world renders WRONG (Nate: "red smeared texture on a static like
+screen") and SLOW (cumulative 111.75 ms/f; instantaneous ~151 ms/f
+in the NPC view vs ~22 ms/f on the pan). Full verdict:
+hardware-verdict-build7.md (Build 11 addendum).
+
+**Build 12** (tag JKP2-M3LADDER-178, CTR-P-JK12 /
+0004000004A4BB00, verified in-file): two parallel lanes.
+Lane A (m3-redsmear-audit.md) ranked the smear suspects and landed
+a discriminating 4-phase ladder (8 s each: P-A r_lightmap,
+P-B r_fullbright, P-C stock, P-D layer texcoord-set swap) +
+STATELOG + LIGHTMAPDUMP. Lane B (m3-framecost-audit.md) PROVED
+and FIXED the lanes' shared prime suspect: the GL layer passed
+caller mip levels beyond the C3D-allocated chain to
+C3D_TexLoadImage — 122 uploads (3,716 B) written past texture
+allocations in linear heap at load; the layer now drops them
+(gl_texture.c). Lane B also proved the frame is bimodal (22 ms pan
+vs ~151 ms NPC view; skinning only ~15 ms of it, tris/drawsurfs/
+uploads exonerated) and landed FRAMET section timing
+(front/world/ghoul2/other/present/harness) to price the missing
+~129 ms on hardware — prime suspect is GPU-bound overdraw paid as
+a SYNCDRAW wait in `present`. Card: builds/test-card-build12.md.
+**Hardware verdict pending Nate's run** — the log must show
+LADDER/STATELOG lines, LIGHTMAPDUMP, FRAMET windows for both
+camera phases, and the dropped-upload count; Nate's per-phase
+eyes (A/B/C/D) name the smear stage if the fix didn't cure it.
