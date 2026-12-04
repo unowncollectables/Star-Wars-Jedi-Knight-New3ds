@@ -1,0 +1,688 @@
+/*
+ * gl_core.c — log hook, error flag, capability strings, clear/finish,
+ * platform seam, and the citro3d backend (frame management, draw-time
+ * state emission, TEV programming, triangle submission).
+ *
+ * Key backend decisions, all from the scope doc + citro3d docs:
+ *  - Shadow state is diffed against the last-emitted copy at draw time;
+ *    redundant GL state changes cost a struct write only (§2.9).
+ *  - GL clip space is folded into PICA200's conventions on the CPU:
+ *    the MVP uploaded to the shader has its Z row remapped
+ *    (z' = a*z + b*w with a,b from glDepthRange) so GL NDC z in [-1,1]
+ *    lands in PICA's [0,1] with 1.0 at the near plane, and its X/Y rows
+ *    rotated by the fixed framebuffer tilt. Because buffer depth is
+ *    inverted vs GL, depth-test functions are emitted flipped
+ *    (GL_LESS -> GPU_GREATER, etc.). Alpha/stencil compares are
+ *    value-based and are NOT flipped.
+ *  - Stencil wrap ops are REAL: GPU_STENCIL_INCR_WRAP / DECR_WRAP
+ *    exist in the PICA200 stencil-op encoding. Front/back-separate
+ *    stencil ops are NOT in the hardware (a single GPUREG_STENCIL_OP
+ *    register) — when separate ops differ, the draw is split into two
+ *    cull-separated passes at submission time, which reproduces
+ *    two-sided stencil exactly (scope §2.6's "split the pass" route).
+ *    This matters: the renderer's StencilOpSeparate proc probe
+ *    resolves under our static retarget, so the one-drawcall
+ *    Carmack's-reverse path (INCR_WRAP front / DECR_WRAP back) is
+ *    live and depends on this (audit §2b/§2e #12).
+ *  - citro3d exposes no polygon-offset / depth-bias call, so
+ *    PolygonOffset is RECORDED in shadow state and not emitted
+ *    (status doc, M1 open item). DepthRange IS emitted — folded into
+ *    the MVP Z row as described above.
+ */
+#include "jka_gl_internal.h"
+#include "jka_gl_platform.h"
+
+#ifndef JKA_GL_NO_BACKEND
+#include <3ds.h>
+#include <citro3d.h>
+#include "vshader_shbin.h"
+#define JKA_HAVE_C3D 1
+#endif
+
+/* ------------------------------------------------------------------ */
+/* Log hook + sticky error                                             */
+/* ------------------------------------------------------------------ */
+static void jkaDefaultLog(const char *line)
+{
+    fprintf(stderr, "%s\n", line);
+    fflush(stderr);
+}
+
+static jkaGLLogFn jkaLogFn = jkaDefaultLog;
+static GLenum     jkaErrorFlag = GL_NO_ERROR;
+
+void jkaGL_SetLogFn(jkaGLLogFn fn) { jkaLogFn = fn ? fn : jkaDefaultLog; }
+
+void jkaGL_Log(const char *fmt, ...)
+{
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    jkaLogFn(buf);
+}
+
+void jkaSetError(GLenum e)
+{
+    if (jkaErrorFlag == GL_NO_ERROR) jkaErrorFlag = e; /* first error sticks */
+}
+
+GLenum jkaGLGetError(void)
+{
+    GLenum e = jkaErrorFlag;
+    jkaErrorFlag = GL_NO_ERROR;
+    return e;
+}
+
+/* ------------------------------------------------------------------ */
+/* Capability story (§3.1) — verbatim strings.                         */
+/* ------------------------------------------------------------------ */
+const GLubyte *jkaGLGetString(GLenum name)
+{
+    switch (name)
+    {
+    case GL_VERSION:    return (const GLubyte*)"1.1";
+    case GL_VENDOR:     return (const GLubyte*)"Jedi Knight 3DS Project";
+    case GL_RENDERER:   return (const GLubyte*)"DMP PICA200 (clean-room GL subset)";
+    case GL_EXTENSIONS: return (const GLubyte*)"GL_ARB_multitexture GL_EXT_texture_env_add";
+    default:
+        jkaSetError(GL_INVALID_ENUM);
+        return NULL;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Clear family (§2.7)                                                 */
+/* ------------------------------------------------------------------ */
+static GLbitfield jkaPendingClear = 0;
+
+void jkaGLClearColor(GLclampf r, GLclampf g, GLclampf b, GLclampf a)
+{
+    jkaState.clearColor[0] = r; jkaState.clearColor[1] = g;
+    jkaState.clearColor[2] = b; jkaState.clearColor[3] = a;
+}
+void jkaGLClearDepth(GLclampd depth)
+{
+    if (depth < 0.0) depth = 0.0;
+    if (depth > 1.0) depth = 1.0;
+    jkaState.clearDepth = depth;
+}
+void jkaGLClearStencil(GLint s) { jkaState.clearStencil = s; }
+
+void jkaGLClear(GLbitfield mask)
+{
+    if (mask & ~(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT))
+    { jkaSetError(GL_INVALID_VALUE); return; }
+    if (jkaBackend_InFrame())
+        jkaBackend_Clear(mask);
+    else
+        jkaPendingClear |= mask; /* applied at next BeginFrame */
+}
+
+void jkaGLFinish(void)
+{
+    jkaBackend_Finish();
+}
+
+/* ------------------------------------------------------------------ */
+/* Platform seam (jka_gl_platform.h)                                   */
+/* ------------------------------------------------------------------ */
+int jkaGL_PlatformInit(void)
+{
+    jkaStateReset();
+    jkaMtxReset();
+    jkaTexReset();
+    jkaErrorFlag = GL_NO_ERROR;
+    jkaPendingClear = 0;
+    if (!jkaBackend_Init())
+    {
+        jkaGL_Log("jkaGL: platform init FAILED (backend)");
+        return 0;
+    }
+    jkaGL_Log("jkaGL: init ok — GL_VERSION=%s RENDERER=%s EXTENSIONS=%s MAX_TEXTURE_SIZE=256 MAX_TEXTURE_UNITS=2",
+              jkaGLGetString(GL_VERSION), jkaGLGetString(GL_RENDERER), jkaGLGetString(GL_EXTENSIONS));
+    return 1;
+}
+
+void jkaGL_PlatformBeginFrame(void)
+{
+    jkaBackend_BeginFrame();
+    if (jkaPendingClear)
+    {
+        jkaBackend_Clear(jkaPendingClear);
+        jkaPendingClear = 0;
+    }
+}
+
+void jkaGL_PlatformPresent(int eye) { jkaBackend_Present(eye); }
+
+void jkaGL_PlatformShutdown(void)
+{
+    jkaBackend_Shutdown();
+    jkaTexReset();
+}
+
+unsigned jkaGL_PlatformFrameCount(void) { return jkaBackend_FrameCount(); }
+
+/* ================================================================== */
+/* Backend                                                             */
+/* ================================================================== */
+#ifdef JKA_HAVE_C3D
+
+#define JKA_SCREEN_W 400
+#define JKA_SCREEN_H 240
+#define JKA_VBUF_VERTS 65536
+
+#define DISPLAY_TRANSFER_FLAGS \
+    (GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) | \
+     GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) | \
+     GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO))
+
+static C3D_RenderTarget *jkaTarget = NULL;
+static DVLB_s           *jkaDvlb = NULL;
+static shaderProgram_s   jkaProgram;
+static int               jkaULocMvp = -1;
+static JkaVertex        *jkaVBuf = NULL;
+static int               jkaInFrame = 0;
+static unsigned          jkaFrames = 0;
+static C3D_FogLut        jkaFogLut;
+static int               jkaFogLutValid = 0;
+static GLfloat           jkaFogKey[8]; /* fog params + near/far the LUT was built from */
+
+static u32 packRGBA8(float r, float g, float b, float a)
+{
+    if (r < 0) r = 0;
+    if (r > 1) r = 1;
+    if (g < 0) g = 0;
+    if (g > 1) g = 1;
+    if (b < 0) b = 0;
+    if (b > 1) b = 1;
+    if (a < 0) a = 0;
+    if (a > 1) a = 1;
+    return ((u32)(r * 255.0f) << 24) | ((u32)(g * 255.0f) << 16) |
+           ((u32)(b * 255.0f) << 8) | (u32)(a * 255.0f);
+}
+
+int jkaBackend_Init(void)
+{
+    C3D_AttrInfo *attr;
+    if (!C3D_Init(C3D_DEFAULT_CMDBUF_SIZE))
+    { jkaGL_Log("jkaGL: C3D_Init failed"); return 0; }
+
+    jkaTarget = C3D_RenderTargetCreate(JKA_SCREEN_H, JKA_SCREEN_W, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
+    if (!jkaTarget)
+    { jkaGL_Log("jkaGL: C3D_RenderTargetCreate failed"); C3D_Fini(); return 0; }
+    C3D_RenderTargetSetOutput(jkaTarget, GFX_TOP, GFX_LEFT, DISPLAY_TRANSFER_FLAGS);
+
+    jkaDvlb = DVLB_ParseFile((u32*)vshader_shbin, vshader_shbin_size);
+    if (!jkaDvlb)
+    { jkaGL_Log("jkaGL: DVLB_ParseFile failed"); return 0; }
+    shaderProgramInit(&jkaProgram);
+    shaderProgramSetVsh(&jkaProgram, &jkaDvlb->DVLE[0]);
+    C3D_BindProgram(&jkaProgram);
+    jkaULocMvp = shaderInstanceGetUniformLocation(jkaProgram.vertexShader, "mvp");
+    if (jkaULocMvp < 0)
+    { jkaGL_Log("jkaGL: vertex shader has no 'mvp' uniform"); return 0; }
+
+    attr = C3D_GetAttrInfo();
+    AttrInfo_Init(attr);
+    AttrInfo_AddLoader(attr, 0, GPU_FLOAT, 3); /* v0 position */
+    AttrInfo_AddLoader(attr, 1, GPU_FLOAT, 4); /* v1 colour */
+    AttrInfo_AddLoader(attr, 2, GPU_FLOAT, 2); /* v2 texcoord0 */
+    AttrInfo_AddLoader(attr, 3, GPU_FLOAT, 2); /* v3 texcoord1 */
+
+    C3D_FragOpMode(GPU_FRAGOPMODE_GL);
+
+    jkaVBuf = (JkaVertex*)linearAlloc(JKA_VBUF_VERTS * sizeof(JkaVertex));
+    if (!jkaVBuf)
+    { jkaGL_Log("jkaGL: linearAlloc of vertex buffer (%d verts) failed", JKA_VBUF_VERTS); return 0; }
+
+    jkaFogLutValid = 0;
+    jkaInFrame = 0;
+    jkaFrames = 0;
+    return 1;
+}
+
+void jkaBackend_Shutdown(void)
+{
+    if (jkaVBuf) { linearFree(jkaVBuf); jkaVBuf = NULL; }
+    if (jkaTarget) { C3D_RenderTargetDelete(jkaTarget); jkaTarget = NULL; }
+    shaderProgramFree(&jkaProgram);
+    if (jkaDvlb) { DVLB_Free(jkaDvlb); jkaDvlb = NULL; }
+    C3D_Fini();
+    jkaInFrame = 0;
+}
+
+void jkaBackend_BeginFrame(void)
+{
+    if (!jkaTarget) return;
+    C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+    C3D_FrameDrawOn(jkaTarget);
+    jkaInFrame = 1;
+    jkaEmittedValid = GL_FALSE; /* re-emit all state on the frame's first draw */
+}
+
+void jkaBackend_Present(int eye)
+{
+    if (eye != 0)
+        JKA_LOG_ONCE("jkaGL: Present(eye=%d) — Spike A is mono; rendering eye 0 only (scope R6)", eye);
+    if (!jkaInFrame) return;
+    C3D_FrameEnd(0);
+    jkaInFrame = 0;
+    jkaFrames++;
+}
+
+int jkaBackend_InFrame(void) { return jkaInFrame; }
+unsigned jkaBackend_FrameCount(void) { return jkaFrames; }
+
+void jkaBackend_Finish(void)
+{
+    /* Real fence when outside a frame (C3D_FrameSync waits for the GPU
+     * frame-completion signal). Inside a frame citro3d offers no
+     * mid-frame fence; commands flush at FrameEnd — logged once. */
+    if (jkaInFrame)
+        JKA_LOG_ONCE("jkaGL: Finish inside a frame: citro3d has no mid-frame fence; commands flush at FrameEnd (frame-granularity Finish)");
+    else if (jkaTarget)
+        C3D_FrameSync();
+}
+
+void jkaBackend_Clear(GLbitfield mask)
+{
+    C3D_ClearBits bits = 0;
+    u32 depthWord;
+    if (!jkaTarget || !jkaInFrame) return;
+    if (mask & GL_COLOR_BUFFER_BIT) bits |= C3D_CLEAR_COLOR;
+    if (mask & (GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT)) bits |= C3D_CLEAR_DEPTH;
+    if (!bits) return;
+    /* Depth buffer word: inverted depth (1.0 at near) in the top 24 bits,
+     * stencil in the low 8 (PICA200 DEPTH24_STENCIL8 layout). */
+    depthWord = ((u32)((1.0 - jkaState.clearDepth) * 16777215.0) << 8) |
+                (u32)(jkaState.clearStencil & 0xFF);
+    C3D_RenderTargetClear(jkaTarget, bits,
+                          packRGBA8(jkaState.clearColor[0], jkaState.clearColor[1],
+                                    jkaState.clearColor[2], jkaState.clearColor[3]),
+                          depthWord);
+}
+
+/* --- enum mapping ------------------------------------------------- */
+static GPU_TESTFUNC mapTestFunc(GLenum f)
+{
+    switch (f)
+    {
+    case GL_NEVER: return GPU_NEVER;   case GL_LESS: return GPU_LESS;
+    case GL_EQUAL: return GPU_EQUAL;   case GL_LEQUAL: return GPU_LEQUAL;
+    case GL_GREATER: return GPU_GREATER; case GL_NOTEQUAL: return GPU_NOTEQUAL;
+    case GL_GEQUAL: return GPU_GEQUAL; default: return GPU_ALWAYS;
+    }
+}
+/* Depth compares flip: GL z (near=-1) vs buffer depth (near=1). */
+static GPU_TESTFUNC mapDepthFunc(GLenum f)
+{
+    switch (f)
+    {
+    case GL_NEVER: return GPU_NEVER;   case GL_LESS: return GPU_GREATER;
+    case GL_EQUAL: return GPU_EQUAL;   case GL_LEQUAL: return GPU_GEQUAL;
+    case GL_GREATER: return GPU_LESS;  case GL_NOTEQUAL: return GPU_NOTEQUAL;
+    case GL_GEQUAL: return GPU_LEQUAL; default: return GPU_ALWAYS;
+    }
+}
+static GPU_STENCILOP mapStencilOp(GLenum op)
+{
+    switch (op)
+    {
+    case GL_ZERO: return GPU_STENCIL_ZERO;
+    case GL_REPLACE: return GPU_STENCIL_REPLACE;
+    case GL_INCR: return GPU_STENCIL_INCR;         /* saturating, as GL */
+    case GL_DECR: return GPU_STENCIL_DECR;         /* saturating, as GL */
+    case GL_INVERT: return GPU_STENCIL_INVERT;
+    case GL_INCR_WRAP: return GPU_STENCIL_INCR_WRAP; /* REAL wrap op */
+    case GL_DECR_WRAP: return GPU_STENCIL_DECR_WRAP; /* REAL wrap op */
+    default: return GPU_STENCIL_KEEP;
+    }
+}
+static GPU_BLENDFACTOR mapBlendFactor(GLenum f, int isAlpha)
+{
+    switch (f)
+    {
+    case GL_ZERO: return GPU_ZERO;
+    case GL_SRC_COLOR: return GPU_SRC_COLOR;
+    case GL_ONE_MINUS_SRC_COLOR: return GPU_ONE_MINUS_SRC_COLOR;
+    case GL_SRC_ALPHA: return GPU_SRC_ALPHA;
+    case GL_ONE_MINUS_SRC_ALPHA: return GPU_ONE_MINUS_SRC_ALPHA;
+    case GL_DST_ALPHA: return GPU_DST_ALPHA;
+    case GL_ONE_MINUS_DST_ALPHA: return GPU_ONE_MINUS_DST_ALPHA;
+    case GL_DST_COLOR: return GPU_DST_COLOR;
+    case GL_ONE_MINUS_DST_COLOR: return GPU_ONE_MINUS_DST_COLOR;
+    case GL_SRC_ALPHA_SATURATE: return isAlpha ? GPU_ONE : GPU_SRC_ALPHA_SATURATE;
+    default: return GPU_ONE;
+    }
+}
+/* GPU cull mode that culls the given GL face class, honouring FrontFace. */
+static GPU_CULLMODE gpuCullFor(GLenum glFaceToCull, GLenum frontFace)
+{
+    int physicalFront = (glFaceToCull == GL_FRONT) == (frontFace == GL_CCW);
+    return physicalFront ? GPU_CULL_FRONT_CCW : GPU_CULL_BACK_CCW;
+}
+
+/* --- fog LUT -------------------------------------------------------- */
+static void extractNearFar(float *nearOut, float *farOut, int *isPersp)
+{
+    GLfloat p[16];
+    jkaMtxGet(GL_PROJECTION, p);
+    *isPersp = (p[11] == -1.0f);
+    if (*isPersp)
+    {
+        float n = p[14] / (p[10] - 1.0f);
+        float f = p[14] / (p[10] + 1.0f);
+        if (f > n && n > 0.0f) { *nearOut = n; *farOut = f; return; }
+    } else if (p[10] != 0.0f) {
+        /* Ortho: A = m[10] = -2/(f-n), B = m[14] = -(f+n)/(f-n),
+         * so n = (B+1)/A and f = (B-1)/A. */
+        float n = (p[14] + 1.0f) / p[10];
+        float f = (p[14] - 1.0f) / p[10];
+        if (f > n && n >= 0.0f) { *nearOut = n; *farOut = f; return; }
+    }
+    /* Fall back to the fog window itself rather than invented constants. */
+    *nearOut = jkaState.fogStart;
+    *farOut = jkaState.fogEnd > jkaState.fogStart ? jkaState.fogEnd : jkaState.fogStart + 1.0f;
+    *isPersp = 0;
+}
+
+static void fogEmit(void)
+{
+    float nearZ, farZ;
+    int persp, i;
+    float key[8];
+    if (!jkaState.fog)
+    {
+        if (!jkaEmittedValid || jkaEmitted.fog)
+            C3D_FogGasMode(GPU_NO_FOG, GPU_PLAIN_DENSITY, false);
+        return;
+    }
+    extractNearFar(&nearZ, &farZ, &persp);
+    key[0] = (float)jkaState.fogMode; key[1] = jkaState.fogDensity;
+    key[2] = jkaState.fogStart; key[3] = jkaState.fogEnd;
+    key[4] = nearZ; key[5] = farZ;
+    key[6] = jkaState.fogColor[0]; key[7] = jkaState.fogColor[2];
+    if (!jkaFogLutValid || memcmp(key, jkaFogKey, sizeof(key)) != 0)
+    {
+        float data[256];
+        for (i = 0; i < 256; i++)
+        {
+            float d01 = i / 255.0f;
+            float z = persp ? FogLut_CalcZ(d01, nearZ, farZ)
+                            : farZ - d01 * (farZ - nearZ);
+            float f;
+            if (jkaState.fogMode == GL_LINEAR)
+            {
+                float span = jkaState.fogEnd - jkaState.fogStart;
+                f = span > 0.0f ? (z - jkaState.fogStart) / span : 1.0f;
+            } else if (jkaState.fogMode == GL_EXP2) {
+                float e = jkaState.fogDensity * z;
+                f = 1.0f - expf(-e * e);
+            } else { /* GL_EXP */
+                f = 1.0f - expf(-jkaState.fogDensity * z);
+            }
+            if (f < 0.0f) f = 0.0f;
+            if (f > 1.0f) f = 1.0f;
+            data[i] = f;
+        }
+        FogLut_FromArray(&jkaFogLut, data);
+        memcpy(jkaFogKey, key, sizeof(key));
+        jkaFogLutValid = 1;
+    }
+    C3D_FogGasMode(GPU_FOG, GPU_PLAIN_DENSITY, false);
+    C3D_FogColor(packRGBA8(jkaState.fogColor[0], jkaState.fogColor[1],
+                           jkaState.fogColor[2], jkaState.fogColor[3]));
+    C3D_FogLutBind(&jkaFogLut);
+}
+
+/* --- TEV programming -------------------------------------------------- */
+static void tevStage(int stage, int unit)
+{
+    C3D_TexEnv env;
+    GPU_TEVSRC texSrc = unit == 0 ? GPU_TEXTURE0 : GPU_TEXTURE1;
+    GPU_TEVSRC prevSrc = stage == 0 ? GPU_PRIMARY_COLOR : GPU_PREVIOUS;
+    int usable = jkaState.tex2d[unit] && jkaTexBoundHasImage(unit);
+    C3D_TexEnvInit(&env);
+    if (!usable)
+    {
+        /* Passthrough: stage outputs the previous value untouched. */
+        C3D_TexEnvSrc(&env, C3D_Both, prevSrc, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+        C3D_TexEnvFunc(&env, C3D_Both, GPU_REPLACE);
+        C3D_SetTexEnv(stage, &env);
+        return;
+    }
+    switch (jkaState.texEnvMode[unit])
+    {
+    case GL_REPLACE:
+        C3D_TexEnvSrc(&env, C3D_Both, texSrc, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+        C3D_TexEnvFunc(&env, C3D_Both, GPU_REPLACE);
+        break;
+    case GL_ADD:
+        C3D_TexEnvSrc(&env, C3D_RGB, prevSrc, texSrc, GPU_PRIMARY_COLOR);
+        C3D_TexEnvFunc(&env, C3D_RGB, GPU_ADD);
+        C3D_TexEnvSrc(&env, C3D_Alpha, prevSrc, texSrc, GPU_PRIMARY_COLOR);
+        C3D_TexEnvFunc(&env, C3D_Alpha, GPU_MODULATE);
+        break;
+    case GL_DECAL:
+        C3D_TexEnvSrc(&env, C3D_RGB, texSrc, prevSrc, texSrc);
+        C3D_TexEnvOpRgb(&env, GPU_TEVOP_RGB_SRC_COLOR, GPU_TEVOP_RGB_SRC_COLOR, GPU_TEVOP_RGB_SRC_ALPHA);
+        C3D_TexEnvFunc(&env, C3D_RGB, GPU_INTERPOLATE);
+        C3D_TexEnvSrc(&env, C3D_Alpha, prevSrc, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+        C3D_TexEnvFunc(&env, C3D_Alpha, GPU_REPLACE);
+        break;
+    case GL_BLEND:
+        C3D_TexEnvColor(&env, packRGBA8(jkaState.texEnvColor[unit][0], jkaState.texEnvColor[unit][1],
+                                        jkaState.texEnvColor[unit][2], jkaState.texEnvColor[unit][3]));
+        C3D_TexEnvSrc(&env, C3D_RGB, GPU_CONSTANT, prevSrc, texSrc);
+        C3D_TexEnvOpRgb(&env, GPU_TEVOP_RGB_SRC_COLOR, GPU_TEVOP_RGB_SRC_COLOR, GPU_TEVOP_RGB_SRC_ALPHA);
+        C3D_TexEnvFunc(&env, C3D_RGB, GPU_INTERPOLATE);
+        C3D_TexEnvSrc(&env, C3D_Alpha, prevSrc, texSrc, GPU_PRIMARY_COLOR);
+        C3D_TexEnvFunc(&env, C3D_Alpha, GPU_MODULATE);
+        break;
+    case GL_MODULATE:
+    default:
+        C3D_TexEnvSrc(&env, C3D_Both, prevSrc, texSrc, GPU_PRIMARY_COLOR);
+        C3D_TexEnvFunc(&env, C3D_Both, GPU_MODULATE);
+        break;
+    }
+    C3D_SetTexEnv(stage, &env);
+}
+
+/* --- state emission --------------------------------------------------- */
+/* stOps: NULL for the state's front/default ops, else {fail,zfail,zpass}.
+ * cullOverride: -1 for state cull, else a GPU_CULLMODE to force. */
+static void emitState(const GLenum *stOps, int cullOverride)
+{
+    int u;
+    /* viewport: GL (x,y,w,h) bottom-left -> framebuffer coords (axes swapped by the tilt) */
+    C3D_SetViewport((u32)jkaState.viewport[1], (u32)jkaState.viewport[0],
+                    (u32)jkaState.viewport[3], (u32)jkaState.viewport[2]);
+    if (jkaState.scissorTest)
+        C3D_SetScissor(GPU_SCISSOR_NORMAL,
+                       (u32)jkaState.scissor[1], (u32)jkaState.scissor[0],
+                       (u32)(jkaState.scissor[1] + jkaState.scissor[3]),
+                       (u32)(jkaState.scissor[0] + jkaState.scissor[2]));
+    else
+        C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+
+    if (cullOverride >= 0)
+        C3D_CullFace((GPU_CULLMODE)cullOverride);
+    else if (!jkaState.cullFace)
+        C3D_CullFace(GPU_CULL_NONE);
+    else
+        C3D_CullFace(gpuCullFor(jkaState.cullMode == GL_FRONT ? GL_FRONT : GL_BACK, jkaState.frontFace));
+
+    {
+        u32 wm = 0;
+        if (jkaState.colorMask[0]) wm |= GPU_WRITE_RED;
+        if (jkaState.colorMask[1]) wm |= GPU_WRITE_GREEN;
+        if (jkaState.colorMask[2]) wm |= GPU_WRITE_BLUE;
+        if (jkaState.colorMask[3]) wm |= GPU_WRITE_ALPHA;
+        if (jkaState.depthTest && jkaState.depthMask) wm |= GPU_WRITE_DEPTH;
+        C3D_DepthTest(jkaState.depthTest ? true : false, mapDepthFunc(jkaState.depthFunc), (GPU_WRITEMASK)wm);
+    }
+    C3D_AlphaTest(jkaState.alphaTest ? true : false,
+                  mapTestFunc(jkaState.alphaFunc), (int)(jkaState.alphaRef * 255.0f));
+    C3D_StencilTest(jkaState.stencilTest ? true : false,
+                    mapTestFunc(jkaState.stencilFunc),
+                    jkaState.stencilRef & 0xFF,
+                    (int)(jkaState.stencilFuncMask & 0xFF),
+                    (int)(jkaState.stencilWriteMask & 0xFF));
+    {
+        const GLenum *ops = stOps ? stOps : &jkaState.stFail; /* stFail/stZFail/stZPass are contiguous */
+        C3D_StencilOp(mapStencilOp(ops[0]), mapStencilOp(ops[1]), mapStencilOp(ops[2]));
+    }
+    if (jkaState.blend)
+        C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD,
+                       mapBlendFactor(jkaState.blendSrc, 0), mapBlendFactor(jkaState.blendDst, 0),
+                       mapBlendFactor(jkaState.blendSrc, 1), mapBlendFactor(jkaState.blendDst, 1));
+    else
+        C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+
+    fogEmit();
+
+    for (u = 0; u < JKA_MAX_UNITS; u++)
+    {
+        C3D_Tex *tex = (C3D_Tex*)jkaTexBoundC3D(u);
+        if (tex) C3D_TexBind(u, tex);
+    }
+    tevStage(0, 0);
+    tevStage(1, 1);
+    {
+        int s;
+        for (s = 2; s < 6; s++)
+        {
+            C3D_TexEnv env;
+            C3D_TexEnvInit(&env);
+            C3D_TexEnvSrc(&env, C3D_Both, GPU_PREVIOUS, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+            C3D_TexEnvFunc(&env, C3D_Both, GPU_REPLACE);
+            C3D_SetTexEnv(s, &env);
+        }
+    }
+    /* NOTE: PolygonOffset (polyFactor/polyUnits) is recorded in shadow
+     * state but not emitted — citro3d exposes no depth-bias control.
+     * Tracked as an M1 open item in docs/implementation-status.md. */
+}
+
+/* --- submission -------------------------------------------------------- */
+static void uploadMvp(void)
+{
+    GLfloat m[16];
+    C3D_Mtx out;
+    float a, b;
+    int i;
+    jkaMtxGetMVP(m);
+    /* depth-range fold: z' = a*z + b*w, a=-(far-near)/2, b=1-(near+far)/2 */
+    a = (float)(-(jkaState.depthFar - jkaState.depthNear) * 0.5);
+    b = (float)(1.0 - (jkaState.depthNear + jkaState.depthFar) * 0.5);
+    /* C3D_FVec stores components reversed in memory (w,z,y,x — PICA
+     * layout), so components are assigned through the named fields. */
+    for (i = 0; i < 4; i++)
+    {
+        float r0 = m[i], r1 = m[4 + i], r2 = m[8 + i], r3 = m[12 + i];
+        float o0 = r1, o1 = -r0, o2 = a * r2 + b * r3, o3 = r3;
+        switch (i)
+        {
+        case 0: out.r[0].x = o0; out.r[1].x = o1; out.r[2].x = o2; out.r[3].x = o3; break;
+        case 1: out.r[0].y = o0; out.r[1].y = o1; out.r[2].y = o2; out.r[3].y = o3; break;
+        case 2: out.r[0].z = o0; out.r[1].z = o1; out.r[2].z = o2; out.r[3].z = o3; break;
+        default: out.r[0].w = o0; out.r[1].w = o1; out.r[2].w = o2; out.r[3].w = o3; break;
+        }
+    }
+    C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, jkaULocMvp, &out);
+}
+
+static void drawChunks(const JkaVertex *verts, int count)
+{
+    int offset = 0;
+    C3D_BufInfo *buf = C3D_GetBufInfo();
+    while (offset < count)
+    {
+        int chunk = count - offset;
+        if (chunk > JKA_VBUF_VERTS)
+        {
+            chunk = JKA_VBUF_VERTS;
+            JKA_LOG_ONCE("jkaGL: draw of %d verts exceeds the %d-vert vertex buffer; chunked through the single buffer without an inter-chunk fence", count, JKA_VBUF_VERTS);
+        }
+        memcpy(jkaVBuf, verts + offset, (size_t)chunk * sizeof(JkaVertex));
+        BufInfo_Init(buf);
+        BufInfo_Add(buf, jkaVBuf, sizeof(JkaVertex), 4, 0x3210);
+        C3D_DrawArrays(GPU_TRIANGLES, 0, chunk);
+        offset += chunk;
+    }
+}
+
+void jkaBackend_Submit(const JkaVertex *verts, int count)
+{
+    int stateChanged, split;
+    if (!jkaInFrame || !verts || count <= 0) return;
+
+    if (jkaState.cullFace && jkaState.cullMode == GL_FRONT_AND_BACK)
+    {
+        JKA_LOG_ONCE("jkaGL: CullFace(GL_FRONT_AND_BACK): draw suppressed (no GPU cull-both mode)");
+        return;
+    }
+
+    stateChanged = !jkaEmittedValid || memcmp(&jkaState, &jkaEmitted, sizeof(JkaState)) != 0;
+    split = jkaState.stencilTest && jkaState.stencilSeparate &&
+            (jkaState.stFail != jkaState.stFailB || jkaState.stZFail != jkaState.stZFailB ||
+             jkaState.stZPass != jkaState.stZPassB);
+
+    uploadMvp();
+
+    if (!split)
+    {
+        if (stateChanged) { emitState(NULL, -1); jkaEmitted = jkaState; jkaEmittedValid = GL_TRUE; }
+        drawChunks(verts, count);
+        return;
+    }
+
+    /* Two-sided stencil with differing ops: PICA200 has a single
+     * stencil-op register, so split into cull-separated passes. Each
+     * fragment is front- or back-facing, so applying the matching
+     * face's ops to the matching cull pass reproduces two-sided
+     * stencil exactly. This is what makes the renderer's
+     * one-drawcall Carmack's-reverse path (FRONT: INCR_WRAP,
+     * BACK: DECR_WRAP) work on this hardware. */
+    JKA_LOG_ONCE("jkaGL: StencilOpSeparate with differing front/back ops: draw split into two cull-separated passes (single hardware stencil-op register)");
+    if (jkaState.cullFace && jkaState.cullMode == GL_FRONT)
+    {
+        /* Only back faces survive the user's cull: back ops alone. */
+        emitState(&jkaState.stFailB, -1);
+        drawChunks(verts, count);
+    }
+    else if (jkaState.cullFace && jkaState.cullMode == GL_BACK)
+    {
+        emitState(&jkaState.stFail, -1);
+        drawChunks(verts, count);
+    }
+    else
+    {
+        static const GLenum backFirst = 0; (void)backFirst;
+        emitState(&jkaState.stFailB, (int)gpuCullFor(GL_FRONT, jkaState.frontFace)); /* draw back faces, back ops */
+        drawChunks(verts, count);
+        emitState(&jkaState.stFail, (int)gpuCullFor(GL_BACK, jkaState.frontFace));   /* draw front faces, front ops */
+        drawChunks(verts, count);
+    }
+    jkaEmittedValid = GL_FALSE; /* overrides were emitted; force re-emit next draw */
+}
+
+#else /* JKA_GL_NO_BACKEND: host syntax/symbol check build */
+
+static int jkaInFrameHost = 0;
+static unsigned jkaFramesHost = 0;
+
+int jkaBackend_Init(void) { return 1; }
+void jkaBackend_Shutdown(void) { }
+void jkaBackend_BeginFrame(void) { jkaInFrameHost = 1; jkaEmittedValid = GL_FALSE; }
+void jkaBackend_Present(int eye) { (void)eye; jkaInFrameHost = 0; jkaFramesHost++; }
+int jkaBackend_InFrame(void) { return jkaInFrameHost; }
+unsigned jkaBackend_FrameCount(void) { return jkaFramesHost; }
+void jkaBackend_Finish(void) { }
+void jkaBackend_Clear(GLbitfield mask) { (void)mask; }
+void jkaBackend_Submit(const JkaVertex *verts, int count) { (void)verts; (void)count; }
+
+#endif /* JKA_HAVE_C3D */

@@ -404,3 +404,17 @@ Either says the translation tax is structural, and Phase 0 stops and reports at 
 ---
 
 *End of plan. Sources: full plan §2.2 (Spike A definition and bands); phase0/census.md §1 (shader census on Nate's real data); Round 2 task2 (picaGL design study — ideas level only, §1.2) and task3 (ioQuake3DS teardown); the measured 91-function rd-vanilla call inventory and the verified glow gate in `tr_init.cpp`, both gathered this pass.*
+
+---
+
+## Amendments — M0 audits (Phase 2, Lane A; full doc: phase2/gl-layer/docs/m0-audits.md)
+
+Recorded so the plan of record stays true; where these conflict with the body above, these win.
+
+1. **Inventory is 92 link symbols, 91 live-used** (different composition from the raw count): qglArrayElement exists (callback-passed, tr_shade.cpp:197); qglGetDoublev's only site is commented out. §1.3's "373 defines" is 335 defines + 38 extern PFNs.
+2. **§2.2/§2.3 priority swap:** under §3's capability story, R_DrawElements resolves to the strip path (Begin + ArrayElement + End) — immediate mode is the tessellation hot path; DrawElements is normally never called; LockArrays pin semantics are CUT (calls are conditional + NULL-guarded and never execute without the extension advertised).
+3. **§2.8 display-list record/replay is CUT:** the only list ever compiled is the dead NV-combiner glow list; log-once no-ops are the final disposition.
+4. **Stencil wrap ops are live** (tr_shadows.cpp:356–357) via the glStencilOpSeparate proc probe — implementing wrap ops + separate ops is an M1 requirement, not a disposition to close by fallback.
+5. **GL_QUADS via DrawArrays is a live path** (quicksprite flush) — quad→triangle conversion is required in all submission paths, superseding §2.2's assert-and-log for QUADS.
+6. **§5.1 premise flags (from the task2 cross-check):** F1 — task2's "ioQuake proves USHORT indices are compatible" does not transfer to rd-vanilla (it submits GL_UNSIGNED_INT; narrowing is safe only because tess batches cap <1,000 verts). F2 — task2's premise "rd-vanilla uses no display lists" is wrong; the §2.8 conclusion survives via the capability story, not via that premise. All other §5.1 design lessons verified as supported by task2's document. No picaGL source was opened for this check — document only, per §1.2.
+7. **Clip plane** (§2.1/§2.6) is the portal-view clip (tr_backend.cpp:564); no substitute exists. The logged fallback stands for Spike A; a real portal clip is future work tied to the §4.3 portal dispositions.

@@ -1,0 +1,43 @@
+; jka_gl vertex shader — the layer's ONE vertex shader (scope 2.9).
+; outpos = mvp * inpos (MVP pre-combined on CPU, with the layer's
+; depth-range fold and framebuffer tilt already applied); colour and
+; both texcoords pass through untouched — rd-vanilla lights on the CPU
+; into vertex colours, and all fragment-side work is TEV stages.
+
+; Uniforms
+.fvec mvp[4]
+
+; Constants
+.constf jka_const(0.0, 1.0, 0.0, 0.0)
+.alias  ones_y jka_const.yyyy ; 1.0 in every component
+
+; Outputs
+.out outpos position
+.out outclr color
+.out outtc0 texcoord0
+.out outtc1 texcoord1
+
+; Inputs (must match the AttrInfo loaders in gl_core.c)
+.alias inpos v0
+.alias incol v1
+.alias intc0 v2
+.alias intc1 v3
+
+.proc main
+	; r0 = (inpos.xyz, 1.0)
+	mov r0.xyz, inpos
+	mov r0.w,   ones_y
+
+	; outpos = mvp * r0
+	dp4 outpos.x, mvp[0], r0
+	dp4 outpos.y, mvp[1], r0
+	dp4 outpos.z, mvp[2], r0
+	dp4 outpos.w, mvp[3], r0
+
+	; Passthrough attributes
+	mov outclr, incol
+	mov outtc0, intc0
+	mov outtc1, intc1
+
+	end
+.end

@@ -1,0 +1,115 @@
+/*
+ * jka_gl_internal.h — shared internals for the clean-room GL subset layer.
+ * Not part of the public API. Written from the GL 1.x specification and
+ * the layer design in phase1/spike-a-gl-scope.md §2.9.
+ */
+#ifndef JKA_GL_INTERNAL_H
+#define JKA_GL_INTERNAL_H
+
+#include "jka_gl.h"
+#include <string.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <stdarg.h>
+#include <math.h>
+
+#define JKA_MAX_UNITS   2
+#define JKA_TEX_SLOTS   4096   /* open-addressing texture table (names hashed) */
+
+/* Log once per call site (house rule: no silent no-ops; stubs log once). */
+#define JKA_PASTE_(a,b) a##b
+#define JKA_PASTE(a,b)  JKA_PASTE_(a,b)
+#define JKA_LOG_ONCE(...) do { \
+    static int JKA_PASTE(jka_once_, __LINE__); \
+    if (!JKA_PASTE(jka_once_, __LINE__)) { \
+        JKA_PASTE(jka_once_, __LINE__) = 1; \
+        jkaGL_Log(__VA_ARGS__); \
+    } } while (0)
+
+/* One interleaved vertex format for every submission path (§2.9). */
+typedef struct
+{
+    float pos[3];
+    float col[4];
+    float tc[2][2];
+} JkaVertex; /* 44 bytes */
+
+/* Array pointer record (client arrays, §2.3). */
+typedef struct
+{
+    const GLvoid *ptr;
+    GLint   size;
+    GLenum  type;
+    GLsizei stride;
+} JkaArrayPtr;
+
+/* Shadow state (§2.9): every §2.1/2.5/2.6 value lives here. GPU commands
+ * are emitted at draw time by diffing against jkaEmitted. */
+typedef struct
+{
+    /* enables */
+    GLboolean tex2d[JKA_MAX_UNITS];
+    GLboolean depthTest, blend, alphaTest, stencilTest, cullFace;
+    GLboolean scissorTest, fog, polyOffsetFill, polyOffsetLine, clipPlane0;
+    /* fixed-function */
+    GLenum blendSrc, blendDst;
+    GLenum depthFunc; GLboolean depthMask;
+    GLenum alphaFunc; GLfloat alphaRef;
+    GLenum stencilFunc; GLint stencilRef; GLuint stencilFuncMask;
+    GLenum stFail, stZFail, stZPass;                 /* front / default */
+    GLenum stFailB, stZFailB, stZPassB; GLboolean stencilSeparate;
+    GLuint stencilWriteMask;
+    GLenum cullMode, frontFace;
+    GLenum polyMode; GLfloat polyFactor, polyUnits;
+    GLint scissor[4];
+    GLboolean colorMask[4];
+    GLenum shadeModel; GLfloat lineWidth;
+    /* fog */
+    GLenum fogMode; GLfloat fogDensity, fogStart, fogEnd; GLfloat fogColor[4];
+    /* texenv per unit */
+    GLenum texEnvMode[JKA_MAX_UNITS];
+    GLfloat texEnvColor[JKA_MAX_UNITS][4];
+    GLint activeUnit, clientActiveUnit;
+    /* viewport / depth range */
+    GLint viewport[4]; GLdouble depthNear, depthFar;
+    /* clear values */
+    GLfloat clearColor[4]; GLdouble clearDepth; GLint clearStencil;
+    GLenum drawBuffer;
+    /* clip plane 0 (recorded fallback, §2.1) */
+    GLdouble clipPlaneEq[4];
+    /* client arrays */
+    GLboolean vertexArray, colorArray, texCoordArray[JKA_MAX_UNITS];
+    JkaArrayPtr vptr, cptr, tptr[JKA_MAX_UNITS];
+    GLint lockFirst; GLsizei lockCount; GLboolean locked;
+} JkaState;
+
+extern JkaState jkaState;
+extern JkaState jkaEmitted;
+extern GLboolean jkaEmittedValid;
+
+void jkaSetError(GLenum e);
+void jkaStateReset(void);
+
+/* Matrices (gl_matrix.c) */
+void jkaMtxReset(void);
+void jkaMtxGet(GLenum mode, GLfloat out[16]);       /* column-major top of stack */
+void jkaMtxGetMVP(GLfloat out[16]);                 /* column-major P * MV */
+
+/* Textures (gl_texture.c) */
+void  jkaTexReset(void);
+void *jkaTexBoundC3D(int unit);                     /* C3D_Tex* or NULL (opaque) */
+int   jkaTexBoundHasImage(int unit);
+
+/* Backend (gl_core.c; citro3d under __3DS__, no-op recording under
+ * JKA_GL_NO_BACKEND for host syntax/symbol checks) */
+int      jkaBackend_Init(void);
+void     jkaBackend_Shutdown(void);
+void     jkaBackend_BeginFrame(void);
+void     jkaBackend_Present(int eye);
+void     jkaBackend_Clear(GLbitfield mask);
+void     jkaBackend_Finish(void);
+void     jkaBackend_Submit(const JkaVertex *verts, int count); /* triangles only */
+unsigned jkaBackend_FrameCount(void);
+int      jkaBackend_InFrame(void);
+
+#endif /* JKA_GL_INTERNAL_H */
