@@ -32,6 +32,12 @@ void jkaGL_PlatformShutdown(void);
 /* Frame counter / timing for test harnesses. */
 unsigned jkaGL_PlatformFrameCount(void);
 
+/* Debug: arm a one-shot log at the next draw submission — vertex
+ * count, emitted cull/depth state, and the clip coordinates of the
+ * first vertices as the layer's own matrix code computes them.
+ * For "submitted but invisible" diagnosis; see gl_core.c. */
+void jkaGLDebugArmClipLog(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -183,3 +183,45 @@ otherwise; C3D_TexFlush no-ops for VRAM textures.
 ### Next
 Nate's Build 5 run is the M0 exit evidence (first frame through the
 layer on hardware). Then M1 state-scene verification as planned.
+
+## Build 5 verdict + Build 6 — the invisible-geometry bisect
+
+### Build 5 verdict (Nate's hardware, Dec 3, 2026)
+Log flawless (textures DMA-uploaded, 5,284 frames at 16.9 ms, clean
+suspend/exit); eyes: SOLID BLUE — clear + present work, geometry
+never appears. Filed: phase2/hardware-verdict-build5.md.
+
+### Root cause — proven from citro3d's own binaries, no hardware needed
+Disassembled the installed libcitro3d.a: Mtx_PerspTilt/Mtx_OrthoTilt
+map eye z into clip z in [-1, 0] (near = -1, far = 0), and
+C3D_FVUnifMtxNx4 is a verbatim struct copy of the matrix rows.
+Build 5's uploadMvp had three defects:
+1. z fold targeted [0,1] (near at +1) — every fragment z-clipped by
+   the hardware (clip z must be in [-w, 0]). THE kill: both smoke
+   primitives sit at GL z = 0 -> folded +0.5w -> clipped, all frames.
+2. Upload scattered row components across FVecs = transposed matrix.
+3. Tilt permuted components within rows instead of swapping rows
+   (citro3d: clip.x row = GL y-row, clip.y row = -(GL x-row)).
+Full write-up: phase2/clip-space-analysis-build6.md. The depth-func
+flip and clear-depth word were already correct (buffer depth =
+-z/w, 1 at near; citro3d examples test GPU_GREATER).
+
+### Build 6 — fix + confirmation ladder
+- gl_core.c: new jkaClipRows() (row-swap tilt, z fold a=(df-dn)/2,
+  b=-(dn+df)/2 into [-1,0]); uploadMvp assigns rows verbatim. Stale
+  header claim corrected.
+- Layer diagnostic (permanent): jkaGLDebugArmClipLog() arms a
+  one-shot CLIPLOG at the next Submit — count, cull/depth state,
+  first vertices' clip coords + PICA-volume in-range flag.
+- smoke6/ app: 4-phase ladder, ~4 s each — P1 RAW (identity,
+  untextured RGB triangle, no depth), P2 SCENE (exact Build 5
+  scene), P3 NODEPTH (scene, depth off, magenta clear), P4 CULL
+  (scene + GL_CULL_FACE). CLIPLOG armed at each phase start.
+- Packaged: builds/jka3ds-BUILD6-LADDER-178.cia (+ .3dsx), title
+  verified in-file (CTR-P-JK06 / 0004000004A4B500). Host check
+  (JKA_GL_NO_BACKEND) passes. Test card: builds/test-card-build6.md.
+
+### Next
+Nate's Build 6 run confirms the first frame through the layer
+(expected CLIPLOG: P2 triangle v0 clip (-0.733, 0.800, -0.500),
+inrange=1). Then M1 state-scene verification as planned.

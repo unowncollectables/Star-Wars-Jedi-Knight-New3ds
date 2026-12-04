@@ -6,14 +6,20 @@
  * Key backend decisions, all from the scope doc + citro3d docs:
  *  - Shadow state is diffed against the last-emitted copy at draw time;
  *    redundant GL state changes cost a struct write only (§2.9).
- *  - GL clip space is folded into PICA200's conventions on the CPU:
- *    the MVP uploaded to the shader has its Z row remapped
- *    (z' = a*z + b*w with a,b from glDepthRange) so GL NDC z in [-1,1]
- *    lands in PICA's [0,1] with 1.0 at the near plane, and its X/Y rows
- *    rotated by the fixed framebuffer tilt. Because buffer depth is
- *    inverted vs GL, depth-test functions are emitted flipped
- *    (GL_LESS -> GPU_GREATER, etc.). Alpha/stencil compares are
- *    value-based and are NOT flipped.
+ *  - GL clip space is folded into PICA200's conventions on the CPU
+ *    (jkaClipRows): clip.x takes the GL MVP's Y row verbatim and
+ *    clip.y takes the negated X row (the fixed framebuffer tilt —
+ *    the same construction as citro3d's Mtx_OrthoTilt/PerspTilt),
+ *    and the Z row is remapped so GL NDC z in [-1,1] lands in
+ *    PICA200's clip-z range [-1, 0] (near = -1, far = 0; verified
+ *    against citro3d's own tilt matrices — see
+ *    phase2/clip-space-analysis-build6.md). Buffer depth is -z/w
+ *    (1.0 at the near plane), so depth-test functions are emitted
+ *    flipped (GL_LESS -> GPU_GREATER, etc.). Alpha/stencil compares
+ *    are value-based and are NOT flipped. The transformed rows are
+ *    uploaded verbatim as the shader's uniform rows:
+ *    C3D_FVUnifMtxNx4 is a plain struct copy (ptr[i] = mtx->r[i]),
+ *    so no transposition may happen on this side either.
  *  - Stencil wrap ops are REAL: GPU_STENCIL_INCR_WRAP / DECR_WRAP
  *    exist in the PICA200 stencil-op encoding. Front/back-separate
  *    stencil ops are NOT in the hardware (a single GPUREG_STENCIL_OP
@@ -568,31 +574,99 @@ static void emitState(const GLenum *stOps, int cullOverride)
 }
 
 /* --- submission -------------------------------------------------------- */
+/* Build the four clip-space rows the vertex shader consumes, from
+ * the GL MVP (column-major storage: row i = m[i], m[4+i], m[8+i],
+ * m[12+i]). The transform, matching citro3d's Mtx_*Tilt family:
+ *   clip.x row =  GL y row            (framebuffer tilt)
+ *   clip.y row = -(GL x row)          (framebuffer tilt)
+ *   clip.z row = a*(GL z row) + b*(GL w row), mapping GL NDC z
+ *                [-1,1] through glDepthRange into PICA200's clip-z
+ *                range [-1, 0] (near = -1, far = 0):
+ *                a = (depthFar-depthNear)/2, b = -(depthFar+depthNear)/2
+ *   clip.w row =  GL w row
+ * Build 5 shipped three defects here (fold targeted [0,1] instead of
+ * [-1,0], so every fragment was z-clipped; the tilt permuted
+ * components within rows instead of swapping rows; and the upload
+ * scattered components across rows, transposing the matrix) — full
+ * analysis in phase2/clip-space-analysis-build6.md. */
+static void jkaClipRows(const GLfloat m[16], float rows[4][4])
+{
+    float r[4][4];
+    float a, b;
+    int i, j;
+    for (i = 0; i < 4; i++)
+        for (j = 0; j < 4; j++)
+            r[i][j] = m[j * 4 + i];
+    for (j = 0; j < 4; j++)
+    {
+        rows[0][j] = r[1][j];
+        rows[1][j] = -r[0][j];
+    }
+    a = (float)((jkaState.depthFar - jkaState.depthNear) * 0.5);
+    b = (float)(-(jkaState.depthNear + jkaState.depthFar) * 0.5);
+    for (j = 0; j < 4; j++)
+        rows[2][j] = a * r[2][j] + b * r[3][j];
+    for (j = 0; j < 4; j++)
+        rows[3][j] = r[3][j];
+}
+
 static void uploadMvp(void)
 {
     GLfloat m[16];
     C3D_Mtx out;
-    float a, b;
+    float rows[4][4];
     int i;
     jkaMtxGetMVP(m);
-    /* depth-range fold: z' = a*z + b*w, a=-(far-near)/2, b=1-(near+far)/2 */
-    a = (float)(-(jkaState.depthFar - jkaState.depthNear) * 0.5);
-    b = (float)(1.0 - (jkaState.depthNear + jkaState.depthFar) * 0.5);
-    /* C3D_FVec stores components reversed in memory (w,z,y,x — PICA
-     * layout), so components are assigned through the named fields. */
+    jkaClipRows(m, rows);
+    /* C3D_FVUnifMtxNx4 copies mtx->r[i] verbatim into uniform register
+     * (id+i), and the shader's dp4 consumes r[i] as clip row i — so
+     * assign each transformed row to its own FVec through the named
+     * fields (C3D_FVec stores components reversed in memory,
+     * w,z,y,x; the named fields carry the logical x,y,z,w). */
     for (i = 0; i < 4; i++)
     {
-        float r0 = m[i], r1 = m[4 + i], r2 = m[8 + i], r3 = m[12 + i];
-        float o0 = r1, o1 = -r0, o2 = a * r2 + b * r3, o3 = r3;
-        switch (i)
-        {
-        case 0: out.r[0].x = o0; out.r[1].x = o1; out.r[2].x = o2; out.r[3].x = o3; break;
-        case 1: out.r[0].y = o0; out.r[1].y = o1; out.r[2].y = o2; out.r[3].y = o3; break;
-        case 2: out.r[0].z = o0; out.r[1].z = o1; out.r[2].z = o2; out.r[3].z = o3; break;
-        default: out.r[0].w = o0; out.r[1].w = o1; out.r[2].w = o2; out.r[3].w = o3; break;
-        }
+        out.r[i].x = rows[i][0];
+        out.r[i].y = rows[i][1];
+        out.r[i].z = rows[i][2];
+        out.r[i].w = rows[i][3];
     }
     C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, jkaULocMvp, &out);
+}
+
+/* --- clip-space debug arm (Build 6 ladder) -------------------------
+ * jkaGLDebugArmClipLog() arms a one-shot log: the next Submit prints
+ * its vertex count, the cull/depth state it will be emitted with,
+ * and the clip coordinates of its first vertices as computed by
+ * jkaClipRows — the same numbers the shader will produce. Kept in
+ * the layer permanently: it is the cheapest possible discriminator
+ * for "geometry submitted but not visible" reports. */
+static int jkaClipLogArm = 0;
+
+void jkaGLDebugArmClipLog(void) { jkaClipLogArm = 1; }
+
+static void clipLogSubmit(const JkaVertex *verts, int count)
+{
+    GLfloat m[16];
+    float rows[4][4];
+    int i, n = count < 3 ? count : 3;
+    jkaMtxGetMVP(m);
+    jkaClipRows(m, rows);
+    jkaGL_Log("jkaGL CLIPLOG submit count=%d cullFace=%d cullMode=0x%x frontFace=0x%x depthTest=%d depthFunc=0x%x (emitted GPU func %d)",
+              count, (int)jkaState.cullFace, jkaState.cullMode, jkaState.frontFace,
+              (int)jkaState.depthTest, jkaState.depthFunc,
+              jkaState.depthTest ? (int)mapDepthFunc(jkaState.depthFunc) : -1);
+    for (i = 0; i < n; i++)
+    {
+        const float *p = verts[i].pos;
+        float cx = rows[0][0]*p[0] + rows[0][1]*p[1] + rows[0][2]*p[2] + rows[0][3];
+        float cy = rows[1][0]*p[0] + rows[1][1]*p[1] + rows[1][2]*p[2] + rows[1][3];
+        float cz = rows[2][0]*p[0] + rows[2][1]*p[1] + rows[2][2]*p[2] + rows[2][3];
+        float cw = rows[3][0]*p[0] + rows[3][1]*p[1] + rows[3][2]*p[2] + rows[3][3];
+        jkaGL_Log("jkaGL CLIPLOG v%d pos=(%.3f %.3f %.3f) clip=(%.3f %.3f %.3f %.3f) ndc=(%.3f %.3f %.3f) inrange=%d",
+                  i, p[0], p[1], p[2], cx, cy, cz, cw,
+                  cw != 0.0f ? cx / cw : 0.0f, cw != 0.0f ? cy / cw : 0.0f, cw != 0.0f ? cz / cw : 0.0f,
+                  (cw > 0.0f && cx >= -cw && cx <= cw && cy >= -cw && cy <= cw && cz >= -cw && cz <= 0.0f) ? 1 : 0);
+    }
 }
 
 static void drawChunks(const JkaVertex *verts, int count)
@@ -625,6 +699,8 @@ void jkaBackend_Submit(const JkaVertex *verts, int count)
         JKA_LOG_ONCE("jkaGL: CullFace(GL_FRONT_AND_BACK): draw suppressed (no GPU cull-both mode)");
         return;
     }
+
+    if (jkaClipLogArm) { jkaClipLogArm = 0; clipLogSubmit(verts, count); }
 
     stateChanged = !jkaEmittedValid || memcmp(&jkaState, &jkaEmitted, sizeof(JkaState)) != 0;
     split = jkaState.stencilTest && jkaState.stencilSeparate &&
@@ -684,5 +760,6 @@ unsigned jkaBackend_FrameCount(void) { return jkaFramesHost; }
 void jkaBackend_Finish(void) { }
 void jkaBackend_Clear(GLbitfield mask) { (void)mask; }
 void jkaBackend_Submit(const JkaVertex *verts, int count) { (void)verts; (void)count; }
+void jkaGLDebugArmClipLog(void) { }
 
 #endif /* JKA_HAVE_C3D */
