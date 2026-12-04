@@ -633,7 +633,17 @@ static void emitState(const GLenum *stOps, int cullOverride)
 
     for (u = 0; u < JKA_MAX_UNITS; u++)
     {
-        C3D_Tex *tex = (C3D_Tex*)jkaTexBoundC3D(u);
+        C3D_Tex *tex;
+        /* Build 15 (floor hunt): re-assert the bound texture's
+         * GPU-visible C3D_Tex fields (data, fmt, size, dim, lod,
+         * wrap/filter param) from the layer's own records
+         * immediately before the bind, so the register block
+         * citro3d's C3Di_SetTex emits for this draw is built from
+         * authoritative values even if the struct was disturbed
+         * after upload. Pure field writes; cost is noise next to
+         * the rest of emitState. */
+        jkaTexReassert(u);
+        tex = (C3D_Tex*)jkaTexBoundC3D(u);
         if (tex) C3D_TexBind(u, tex);
     }
     tevStage(0, 0);
@@ -809,6 +819,45 @@ static void stateLogSubmit(const JkaVertex *verts, int count)
                   mn[1][0], mx[1][0], mn[1][1], mx[1][1]);
 }
 
+/* --- floor hunt readback arm (Build 15) ---------------------------
+ * jkaGLDebugArmFloorLog() arms the FLOORLOG/TEXLIVE readback: the
+ * next submissions binding a watched texture (2097 = the noisy
+ * floor, 2098 = the known-good walls) print its C3D_Tex fields —
+ * "pre" at submit time (as found) and "post" inside the emit
+ * wrapper (after the bind-time re-assert ran). The arm clears when
+ * both textures have printed both ways; the harness re-arms it at
+ * every ladder phase change, like STATELOG. */
+static int jkaFloorLogArm = 0;
+static int jkaFloorLogPreDone[2];
+static int jkaFloorLogPostDone[2];
+
+void jkaGLDebugArmFloorLog(void)
+{
+    jkaFloorLogArm = 1;
+    jkaFloorLogPreDone[0] = jkaFloorLogPreDone[1] = 0;
+    jkaFloorLogPostDone[0] = jkaFloorLogPostDone[1] = 0;
+}
+
+static int floorWatchIdx(GLuint name) { return name == 2097 ? 0 : name == 2098 ? 1 : -1; }
+
+static void floorLogCheck(int post)
+{
+    int u;
+    if (!jkaFloorLogArm) return;
+    for (u = 0; u < JKA_MAX_UNITS; u++)
+    {
+        int idx = floorWatchIdx(jkaTexDebugBoundName(u));
+        if (idx < 0) continue;
+        if (!post && !jkaFloorLogPreDone[idx])
+        { jkaTexFloorLog(u, "pre"); jkaFloorLogPreDone[idx] = 1; }
+        if (post && jkaFloorLogPostDone[idx] == 0)
+        { jkaTexFloorLog(u, "post"); jkaFloorLogPostDone[idx] = 1; }
+    }
+    if (jkaFloorLogPreDone[0] && jkaFloorLogPreDone[1] &&
+        jkaFloorLogPostDone[0] && jkaFloorLogPostDone[1])
+        jkaFloorLogArm = 0;
+}
+
 static void drawChunks(const JkaVertex *verts, int count)
 {
     int offset = 0;
@@ -848,6 +897,7 @@ static void jkaSubmitEmitTimed(const GLenum *stOps, int cullOverride)
     const u64 t0 = svcGetSystemTick();
     emitState(stOps, cullOverride);
     jkaGlSubmitEmitTicks += svcGetSystemTick() - t0;
+    floorLogCheck(1); /* Build 15: post re-assert FLOORLOG print */
     jkaGlEmitCount[jkaGlSubmitClass]++; /* one count per actual emitState call */
     jkaEmittedTex[0] = jkaTexDebugBoundName(0);
     jkaEmittedTex[1] = jkaTexDebugBoundName(1);
@@ -873,6 +923,7 @@ void jkaBackend_Submit(const JkaVertex *verts, int count)
 
     if (jkaClipLogArm) { jkaClipLogArm = 0; clipLogSubmit(verts, count); }
     if (jkaStateLogArm) { jkaStateLogArm = 0; stateLogSubmit(verts, count); }
+    floorLogCheck(0); /* Build 15: pre-draw FLOORLOG/TEXLIVE print */
 
     /* Build 13: per-class submit census (class hint set by the renderer). */
     jkaGlSubmitCount[jkaGlSubmitClass]++;
@@ -940,5 +991,6 @@ void jkaBackend_Clear(GLbitfield mask) { (void)mask; }
 void jkaBackend_Submit(const JkaVertex *verts, int count) { (void)verts; (void)count; }
 void jkaGLDebugArmClipLog(void) { }
 void jkaGLDebugArmStateLog(void) { }
+void jkaGLDebugArmFloorLog(void) { }
 
 #endif /* JKA_HAVE_C3D */

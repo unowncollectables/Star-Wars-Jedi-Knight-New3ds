@@ -45,6 +45,16 @@ void jkaGLDebugArmClipLog(void);
  * vertices. Discriminates texcoord cross-feeding at draw time. */
 void jkaGLDebugArmStateLog(void);
 
+/* Build 15 floor hunt (phase2/work-log.md Build 15): arm the
+ * FLOORLOG/TEXLIVE readback — the next submissions that bind the
+ * watched textures (2097 = textures/rift/floor1b, the noisy floor;
+ * 2098 = the temple walls, the known-good control) dump their
+ * C3D_Tex GPU-visible fields (pre = as found at submit, post = as
+ * emitted after the bind-time re-assert) and, on the pre print,
+ * checksum the texture memory in place against the upload record.
+ * The arm clears once both textures have printed pre and post. */
+void jkaGLDebugArmFloorLog(void);
+
 /* Build 12 red-smear ladder, phase P-D: while non-zero, the layer
  * exchanges the two texcoord sets of every fetched/immediate vertex
  * (diffuse sampled with the lightmap set and vice versa). Pure

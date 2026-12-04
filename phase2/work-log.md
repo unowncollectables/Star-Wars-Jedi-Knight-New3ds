@@ -652,3 +652,39 @@ Expected: g2flush ~109 -> ~30-40 ms, character wall ~154 ->
 ~80-90 ms. Card: builds/test-card-build14.md. **Hardware verdict
 pending Nate's run** — the floor photo is the experiment's readout;
 FRAMET's lfetchT/shade lines print the true post-fix split.
+
+**Build 15** (tag JKP2-M3FLOOR-178, CTR-P-JK15 /
+0004000004A4BE00, verified in-file: title id + product code in the
+CIA, FLOORLOG/TEXLIVE/LOADSTAGE strings in the ELF, FLOORDIAG
+string absent): the floor hunt's endgame + Nate's load bar. The
+elimination chain is now closed on paper (full table in
+m3-floorhunt-build15.md): TEXSUM proved the staged bytes, the span
+analysis proved the allocation (2097 contiguous, no overlaps; the
+only overlap in the set is the known 2108==2048 reuse), forensics
+confirmed a single creation line and no promote for 2097, and —
+the last fetch suspect — STATELOG's tc ranges are computed from
+the SUBMITTED JkaVertex array (gl_core.c stateLogSubmit), so the
+fetched texcoords for the floor batch are proven exact on device;
+the brief's "walls are in-range" premise was also wrong (296/316
+temple faces have out-of-range st). What no build had ever read
+back: the C3D_Tex STRUCT fields at draw time (citro3d's
+C3Di_SetTex builds the texture register block from exactly those
+fields — data/dim/param/border/fmt) and the texture MEMORY at
+draw time. Build 15 reads both back and ships the fix candidate
+for the struct half: (1) jkaTexReassert — emitState rewrites every
+bound texture's GPU-visible C3D_Tex fields from the layer's own
+records (dataPtr + per-level upload records, new in JkaTex)
+immediately before C3D_TexBind; (2) FLOORLOG pre/post struct dumps
+for tex 2097 + control 2098 at every ladder phase; (3) TEXLIVE
+in-place per-level checksums vs the upload record. FLOORDIAG
+removed (LOD exonerated in Build 14; 2097 back to stock mipmap).
+Plus LOAD PROGRESS (Nate, Dec 4): LoadScreen() draws a stage bar
+through the GL layer at RunBuild's real stage boundaries
+(16/24/32/40/48/88/94/100 — LoadWorld is the 48->88 long pole),
+LOADSTAGE lines in the log; the no-config-swap rule from the same
+feedback already holds for JK (map compiled in, no config file).
+Card: builds/test-card-build15.md. **Hardware verdict pending
+Nate's run** — the floor photo is the verdict; the FLOORLOG
+pre/post pair + TEXLIVE lines name the field or clear the struct
+and memory for Build 16 (decision table in
+m3-floorhunt-build15.md).

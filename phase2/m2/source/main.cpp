@@ -1,6 +1,36 @@
 /*
- * Jedi Knight 3DS — Build 14 (M3 fetch fast path + floor diagnostic)
+ * Jedi Knight 3DS — Build 15 (M3 floor hunt: FLOORLOG/TEXLIVE +
+ * bind-time texture re-assert + load progress bar)
  *
+ * Build 15 changes:
+ *  (1) FLOOR HUNT (the headline): by Build 14's log, everything
+ *      upstream of the GPU is proven for tex 2097
+ *      (textures/rift/floor1b, the floor that still renders as
+ *      static while the walls are perfect): staged bytes bit-exact
+ *      (TEXSUM), allocation clean/contiguous, fetched texcoords in
+ *      the submitted vertex buffer exact (STATELOG ranges are
+ *      computed from the submitted vertices), and FLOORDIAG's
+ *      forced non-mipmap min filter changed nothing (LOD path
+ *      exonerated). The two things never read back were the C3D_Tex
+ *      struct fields at draw time (citro3d builds the texture-unit
+ *      register block from exactly those fields) and the texture
+ *      memory contents at draw time. Build 15 reads both back:
+ *      FLOORLOG dumps the struct for tex 2097 + the known-good
+ *      control 2098 (pre = as found at submit, post = as emitted),
+ *      TEXLIVE checksums every level in place against the layer's
+ *      upload record. And the fix candidate ships in the same
+ *      build: emitState now RE-ASSERTS every bound texture's
+ *      GPU-visible C3D_Tex fields from the layer's own records
+ *      immediately before C3D_TexBind, so the emitted register
+ *      block is authoritative even if the struct was disturbed
+ *      after upload. FLOORDIAG is removed (experiment concluded).
+ *  (2) LOAD PROGRESS (Nate, Dec 4: no black screens during long
+ *      loads): LoadScreen() draws a stage bar through the GL layer
+ *      at RunBuild's real stage boundaries; the LoadWorld stage is
+ *      the long pole (48% -> 88% across it). Stage labels are in
+ *      the log as LOADSTAGE lines and on the bottom console.
+ *
+ * Build 14 changes (m3-flush2-lane-b.md, m3-noise2-lane-a.md):
  * Build 14 changes (m3-flush2-lane-b.md, m3-noise2-lane-a.md):
  * Build 13 was a PARTIAL fix: the byte-order fix cleaned the walls
  * (no red wash in Nate's photo) but the lower floor still renders
@@ -103,7 +133,7 @@
  * House style: build number on log line 1, flush-per-line SD log,
  * HOME suspend survival, START to exit, clean-exit line.
  *
- * Log: sdmc:/jka/build14.log
+ * Log: sdmc:/jka/build15.log
  */
 #include <3ds.h>
 #include <stdio.h>
@@ -127,9 +157,9 @@
 
 extern "C" refexport_t *QDECL GetRefAPI(int apiVersion, refimport_t *refimp);
 
-#define BUILD_NUMBER 14
-#define BUILD_TAG "JKP2-M3FETCH-178"
-#define LOG_PATH "sdmc:/jka/build14.log"
+#define BUILD_NUMBER 15
+#define BUILD_TAG "JKP2-M3FLOOR-178"
+#define LOG_PATH "sdmc:/jka/build15.log"
 #define PORT_DIR "sdmc:/jka"
 #define BASE_DIR "sdmc:/jka/base"
 #define EXPECTED_COMMIT_178 (186646528LL)
@@ -218,6 +248,60 @@ static byte *ExtractVis(const byte *bsp, int bspLen, int *numClusters, int *clus
 
 /* ------------------------------------------------------------------ */
 
+/* Build 15 load progress (Nate, Dec 4: no black screens during long
+ * loads): a stage bar drawn through the GL layer itself at RunBuild's
+ * real stage boundaries. The percentage is the weighted stage
+ * position — LoadWorld is ~85% of the load wall time, hence the
+ * 48 -> 88 step across it — not an animation: the bar moves when a
+ * stage completes. Stage labels land in the log as LOADSTAGE lines
+ * and on the bottom-screen console. Runs on the worker thread, which
+ * owns the citro3d context; the renderer's first frame re-emits all
+ * state (jkaEmittedValid is reset at BeginFrame), so the load
+ * screen's disables/matrices cannot leak into the render. */
+static void LoadScreen(int pct, const char *stage) {
+  HLog("LOADSTAGE %d%% %s", pct, stage);
+  jkaGL_PlatformBeginFrame();
+  jkaGLViewport(0, 0, 400, 240);
+  jkaGLDisable(GL_DEPTH_TEST);
+  jkaGLDisable(GL_BLEND);
+  jkaGLDisable(GL_ALPHA_TEST);
+  jkaGLDisable(GL_STENCIL_TEST);
+  jkaGLDisable(GL_FOG);
+  jkaGLDisable(GL_CULL_FACE);
+  jkaGLActiveTextureARB(GL_TEXTURE0_ARB);
+  jkaGLDisable(GL_TEXTURE_2D);
+  jkaGLActiveTextureARB(GL_TEXTURE1_ARB);
+  jkaGLDisable(GL_TEXTURE_2D);
+  jkaGLActiveTextureARB(GL_TEXTURE0_ARB);
+  jkaGLMatrixMode(GL_PROJECTION);
+  jkaGLLoadIdentity();
+  jkaGLOrtho(0.0, 400.0, 240.0, 0.0, -1.0, 1.0);
+  jkaGLMatrixMode(GL_MODELVIEW);
+  jkaGLLoadIdentity();
+  /* background */
+  jkaGLBegin(GL_QUADS);
+  jkaGLColor4f(0.05f, 0.06f, 0.09f, 1.0f);
+  jkaGLVertex2f(0.0f, 0.0f); jkaGLVertex2f(400.0f, 0.0f);
+  jkaGLVertex2f(400.0f, 240.0f); jkaGLVertex2f(0.0f, 240.0f);
+  jkaGLEnd();
+  /* bar track */
+  jkaGLBegin(GL_QUADS);
+  jkaGLColor4f(0.22f, 0.24f, 0.30f, 1.0f);
+  jkaGLVertex2f(40.0f, 148.0f); jkaGLVertex2f(360.0f, 148.0f);
+  jkaGLVertex2f(360.0f, 164.0f); jkaGLVertex2f(40.0f, 164.0f);
+  jkaGLEnd();
+  /* bar fill */
+  if (pct > 0) {
+    float x1 = 40.0f + 320.0f * (pct / 100.0f);
+    jkaGLBegin(GL_QUADS);
+    jkaGLColor4f(0.95f, 0.75f, 0.20f, 1.0f);
+    jkaGLVertex2f(40.0f, 148.0f); jkaGLVertex2f(x1, 148.0f);
+    jkaGLVertex2f(x1, 164.0f); jkaGLVertex2f(40.0f, 164.0f);
+    jkaGLEnd();
+  }
+  jkaGL_PlatformPresent(0);
+}
+
 static void RunBuild(void) {
   /* --- filesystem over the retail archives --- */
   if (!pk3fs::Init(BASE_DIR)) {
@@ -234,6 +318,7 @@ static void RunBuild(void) {
   HLog("CAPABILITY VERSION = %s", (const char *)jkaGLGetString(GL_VERSION));
   HLog("CAPABILITY RENDERER = %s", (const char *)jkaGLGetString(GL_RENDERER));
   HLog("CAPABILITY EXTENSIONS = %s", (const char *)jkaGLGetString(GL_EXTENSIONS));
+  LoadScreen(16, "archives open, graphics initialised");
 
   /* --- refimport + renderer entry --- */
   M2_FillRefImport(&g_ri);
@@ -246,6 +331,7 @@ static void RunBuild(void) {
     return;
   }
   HLog("RE GetRefAPI ok (api %d)", REF_API_VERSION);
+  LoadScreen(24, "renderer initialised");
 
   glconfig_t glConfig;
   memset(&glConfig, 0, sizeof(glConfig));
@@ -253,6 +339,7 @@ static void RunBuild(void) {
   HLog("RE BeginRegistration: %dx%d color=%d depth=%d stencil=%d maxTexSize=%d maxActiveTex=%d texEnvAdd=%d",
        glConfig.vidWidth, glConfig.vidHeight, glConfig.colorBits, glConfig.depthBits, glConfig.stencilBits,
        glConfig.maxTextureSize, glConfig.maxActiveTextures, (int)glConfig.textureEnvAddAvailable);
+  LoadScreen(32, "media registration open");
 
   /* --- read the BSP once ourselves: spawn anchor + CM vis data --- */
   vec3_t spawn = {0, 0, 0};
@@ -273,6 +360,7 @@ static void RunBuild(void) {
     }
   }
   if (!haveSpawn) HLog("SPAWN none found — camera at origin (0 0 64), expect a poor view");
+  LoadScreen(40, "spawn + visibility data read");
 
   /* --- load the world with the engine's own loader --- */
   {
@@ -282,13 +370,16 @@ static void RunBuild(void) {
   }
   HLog("LOAD RegisterMedia_LevelLoadBegin(%s)", M2_MAP_NAME);
   re->RegisterMedia_LevelLoadBegin(M2_MAP_NAME, eForceReload_NOTHING, qfalse);
+  LoadScreen(48, "loading world academy5 — the long stage");
   u64 loadT0 = osGetTime();
   re->LoadWorld(M2_MAP_BSP);
   HLog("LOAD LoadWorld(%s) done in %llu ms, ri mem live = %lld bytes", M2_MAP_BSP,
        (unsigned long long)(osGetTime() - loadT0), M2_MemLiveTotal());
+  LoadScreen(88, "world loaded");
   re->RegisterMedia_LevelLoadEnd();
   re->EndRegistration();
   HLog("LOAD registration complete — rendering");
+  LoadScreen(94, "registration complete");
 
   /* --- M3: Ghoul2 characters (census: phase2/m3-model-census.md) ---
    * Kyle and Luke stand at their real academy5 NPC entity origins
@@ -305,6 +396,7 @@ static void RunBuild(void) {
   };
   int nChars = G2Chars_Create(re, kChars, 3, 0);
   HLog("G2CHAR created %d of 3 characters", nChars);
+  LoadScreen(100, "characters placed — starting");
 
   /* --- scripted camera ---
    * Phase A (t < 20 s): Build 8's spawn-point slow pan, unchanged
@@ -363,6 +455,7 @@ static void RunBuild(void) {
         M2_SetCvar("r_fullbright", ph == 1 ? "1" : "0");
         jkaGLDebugSetTcSwap(ph == 3 ? 1 : 0);
         jkaGLDebugArmStateLog();
+        jkaGLDebugArmFloorLog(); /* Build 15: FLOORLOG/TEXLIVE readback for tex 2097/2098 this phase */
         HLog("LADDER %s begin t=%.1fs frame=%u state: r_lightmap=%d r_fullbright=%d tcSwap=%d (STATELOG armed for next draw; bound images/texenv in the STATELOG lines)",
              kLadderName[ph], tSec, frame, ph == 0 ? 1 : 0, ph == 1 ? 1 : 0, ph == 3 ? 1 : 0);
       }

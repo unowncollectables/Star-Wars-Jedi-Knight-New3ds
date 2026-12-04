@@ -102,6 +102,8 @@ void *jkaTexBoundC3D(int unit);                     /* C3D_Tex* or NULL (opaque)
 int   jkaTexBoundHasImage(int unit);
 GLuint jkaTexDebugBoundName(int unit);              /* Build 12 state log */
 int    jkaTexDebugBoundLevels(int unit);            /* allocated mip levels, -1 if none */
+void   jkaTexReassert(int unit);                    /* Build 15: rewrite the bound texture's C3D_Tex GPU-visible fields from layer records (bind-time, in emitState) */
+void   jkaTexFloorLog(int unit, const char *when);  /* Build 15 FLOORLOG/TEXLIVE readback for watched textures 2097/2098 */
 
 /* Backend (gl_core.c; citro3d under __3DS__, no-op recording under
  * JKA_GL_NO_BACKEND for host syntax/symbol checks) */

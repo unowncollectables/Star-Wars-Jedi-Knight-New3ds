@@ -53,6 +53,18 @@ typedef struct
     int            boundUnit; /* -1 when not bound */
     int            allocLevels; /* mip levels allocated by texBuild (Build 12 instrumentation) */
     int            texsum; /* Build 13: this texture is in the TEXSUM gate (content checksums logged) */
+    /* Build 15 (floor hunt): the layer's own upload record. dataPtr is
+     * tex->data captured at texBuild; lvlFnv/lvlBytes are the FNV-1a
+     * and byte count of the staged (GPU-layout) buffer for each level
+     * as uploaded, from texBuild AND from caller-level uploads. The
+     * bind-time re-assert (jkaTexReassert) rewrites the C3D_Tex's
+     * GPU-visible fields from these records before every bind, and
+     * FLOORLOG/TEXLIVE read the live struct + memory back against
+     * them — TEXSUM never read either back, which is the blind spot
+     * Builds 13/14 hunted around. */
+    void          *dataPtr;
+    unsigned       lvlFnv[9];
+    size_t         lvlBytes[9];
 } JkaTex;
 
 /* Build 13 TEXSUM (m3 noise hunt): FNV-1a 32 over a byte buffer — the
@@ -160,6 +172,123 @@ int jkaTexDebugBoundLevels(int unit)
     t = texFind(jkaTexBound[unit], 0);
     if (!t || !t->hasImage) return -1;
     return t->allocLevels;
+}
+
+/* ------------------------------------------------------------------ */
+/* Build 15 floor hunt: bind-time re-assert + FLOORLOG/TEXLIVE.       */
+/*                                                                    */
+/* By Build 14's log, everything upstream of the GPU is proven for    */
+/* tex 2097 (textures/rift/floor1b): converted + staged bytes match   */
+/* host bit-exact (TEXSUM), the allocation is clean and contiguous,   */
+/* the fetched texcoords in the submitted vertex buffer are exact     */
+/* (STATELOG ranges are computed from the submitted JkaVertex array), */
+/* and forcing the min filter non-mipmap changed nothing (LOD path    */
+/* exonerated). The two things no build had ever read back are the    */
+/* C3D_Tex STRUCT fields at draw time (citro3d's C3Di_SetTex builds   */
+/* the texture-unit register block from exactly these fields: data,   */
+/* dim, param, border, fmt) and the texture MEMORY contents at draw   */
+/* time. jkaTexReassert rewrites the struct's GPU-visible fields      */
+/* from the layer's own records before every bind, so whatever the    */
+/* struct holds at draw time is what the layer intends;               */
+/* jkaTexFloorLog dumps the struct (pre = as found at submit, post =  */
+/* as emitted after the re-assert) and TEXLIVE checksums the level    */
+/* bytes in place against the upload record. Watched textures: 2097   */
+/* (the floor) and 2098 (the walls — the known-good control).         */
+/* ------------------------------------------------------------------ */
+#ifdef JKA_HAVE_C3D
+static void texApplyParams(JkaTex *t); /* defined below; re-assert reuses it */
+#endif
+
+void jkaTexReassert(int unit)
+{
+#ifdef JKA_HAVE_C3D
+    JkaTex *t;
+    C3D_Tex *tex;
+    if (unit < 0 || unit >= JKA_MAX_UNITS) return;
+    t = texFind(jkaTexBound[unit], 0);
+    if (!t || !t->hasImage || !t->c3dTex) return;
+    tex = (C3D_Tex*)t->c3dTex;
+    if (t->dataPtr) tex->data = t->dataPtr;
+    tex->fmt = t->gpuFmt565 ? GPU_RGB565 : GPU_RGBA8;
+    tex->size = (size_t)((size_t)t->w * (size_t)t->h * (size_t)t->bpp);
+    tex->width = (u16)t->w;
+    tex->height = (u16)t->h;
+    tex->maxLevel = (u8)(t->allocLevels > 0 ? t->allocLevels - 1 : 0);
+    tex->minLevel = 0;
+    tex->lodBias = 0;
+    texApplyParams(t); /* wrap + filters + border, from the same records */
+#else
+    (void)unit;
+#endif
+}
+
+#ifdef JKA_HAVE_C3D
+static const char *jkaWrapName(unsigned v)
+{
+    switch (v)
+    {
+    case GPU_CLAMP_TO_EDGE:    return "CLAMP_TO_EDGE";
+    case GPU_CLAMP_TO_BORDER:  return "CLAMP_TO_BORDER";
+    case GPU_REPEAT:           return "REPEAT";
+    case GPU_MIRRORED_REPEAT:  return "MIRRORED_REPEAT";
+    default:                   return "?";
+    }
+}
+#endif
+
+void jkaTexFloorLog(int unit, const char *when)
+{
+#ifdef JKA_HAVE_C3D
+    JkaTex *t;
+    C3D_Tex *tex;
+    unsigned param;
+    if (unit < 0 || unit >= JKA_MAX_UNITS) return;
+    t = texFind(jkaTexBound[unit], 0);
+    if (!t || !t->hasImage || !t->c3dTex) return;
+    if (t->name != 2097 && t->name != 2098) return;
+    tex = (C3D_Tex*)t->c3dTex;
+    param = (unsigned)tex->param;
+    jkaGL_Log("jkaGL FLOORLOG %s unit%d tex=%u c3dTex=%p data(struct)=%p data(record)=%p %s fmt=%d size(struct)=%u size(record)=%u dim(struct)=%ux%u dim(record)=%dx%d param=0x%08x wrapS=%s wrapT=%s mag=%d min=%d mip=%d type=%d border=0x%08x lodBias=%d maxLevel=%d minLevel=%d allocLevels=%d",
+              when, unit, t->name, (void*)tex,
+              tex->data, t->dataPtr, tex->data == t->dataPtr ? "DATA-MATCH" : "DATA-DIFF",
+              (int)tex->fmt, (unsigned)tex->size,
+              (unsigned)((size_t)t->w * (size_t)t->h * (size_t)t->bpp),
+              (unsigned)tex->width, (unsigned)tex->height, t->w, t->h,
+              param,
+              jkaWrapName((param >> 12) & 3), jkaWrapName((param >> 8) & 3),
+              (int)((param >> 1) & 1), (int)((param >> 2) & 1), (int)((param >> 24) & 1),
+              (int)((param >> 28) & 7),
+              (unsigned)tex->border, (int)tex->lodBias,
+              (int)tex->maxLevel, (int)tex->minLevel, t->allocLevels);
+    /* TEXLIVE (pre print only): checksum the level bytes where they
+     * live, via the RECORDED base pointer — the memory that was
+     * actually uploaded — against the upload record. Linear (mipmap)
+     * storage is CPU-readable; VRAM textures are skipped by design. */
+    if (when[0] == 'p' && when[1] == 'r' && t->mipmapped && t->dataPtr)
+    {
+        const unsigned char *base = (const unsigned char*)t->dataPtr;
+        size_t off = 0;
+        int lvl;
+        for (lvl = 0; lvl < t->allocLevels && lvl < 9; lvl++)
+        {
+            unsigned live = texFnv1a(base + off, t->lvlBytes[lvl]);
+            jkaGL_Log("jkaGL TEXLIVE tex=%u L%d live=%08x recorded=%08x %s bytes=%u",
+                      t->name, lvl, live, t->lvlFnv[lvl],
+                      live == t->lvlFnv[lvl] ? "MATCH" : "DIFF",
+                      (unsigned)t->lvlBytes[lvl]);
+            off += t->lvlBytes[lvl];
+        }
+        if (tex->data && tex->data != t->dataPtr && t->lvlBytes[0])
+        {
+            unsigned live0 = texFnv1a((const unsigned char*)tex->data, t->lvlBytes[0]);
+            jkaGL_Log("jkaGL TEXLIVE tex=%u L0-via-structptr live=%08x recorded=%08x %s",
+                      t->name, live0, t->lvlFnv[0],
+                      live0 == t->lvlFnv[0] ? "MATCH" : "DIFF");
+        }
+    }
+#else
+    (void)unit; (void)when;
+#endif
 }
 
 /* ------------------------------------------------------------------ */
@@ -326,17 +455,11 @@ static int filterIsMipmap(GLenum f)
            f == GL_NEAREST_MIPMAP_LINEAR  || f == GL_LINEAR_MIPMAP_LINEAR;
 }
 
-/* Build 14 FLOORDIAG (m3-noise2-lane-a.md sec. iii): decisive
- * experiment for the surviving floor noise. Tex 2097 is
- * textures/rift/floor1b; its content, layout, allocation and mip
- * chain are host-proven bit-exact, so the corruption is introduced
- * at sampling time. Forcing this one texture to the layer's own
- * non-mipmap configuration (min=LINEAR, mip=NEAREST — exactly what
- * a GL_LINEAR texture gets below) splits the two surviving
- * hypotheses in one hardware run: floor clean or changed => the
- * LOD/mip addressing path; floor identical => the tc-fetch/TEV
- * path. Diagnostic only; remove once the mechanism is convicted. */
-#define JKA_FLOORDIAG_TEX 2097
+/* Build 14's FLOORDIAG (force tex 2097 non-mipmap for one run) is
+ * REMOVED in Build 15: Nate's Build 14 run kept the floor at full
+ * static with the min filter forced LINEAR, which exonerated the
+ * LOD/mip path; the force would only mask the sampling-path fault
+ * Build 15 hunts with FLOORLOG/TEXLIVE + the bind-time re-assert. */
 
 #ifdef JKA_HAVE_C3D
 static void texApplyParams(JkaTex *t)
@@ -361,11 +484,6 @@ static void texApplyParams(JkaTex *t)
     case GL_LINEAR_MIPMAP_NEAREST:  min = GPU_LINEAR;  mip = GPU_NEAREST; break;
     case GL_NEAREST_MIPMAP_LINEAR:  min = GPU_NEAREST; mip = GPU_LINEAR;  break;
     default:                        min = GPU_LINEAR;  mip = GPU_LINEAR;  break;
-    }
-    if (t->name == JKA_FLOORDIAG_TEX)
-    {
-        min = GPU_LINEAR; mip = GPU_NEAREST;
-        JKA_LOG_ONCE("jkaGL FLOORDIAG tex=%u min filter forced non-mipmap (LINEAR) — Build 14 LOD-vs-tc experiment", t->name);
     }
     C3D_TexSetFilter(tex, mag, min);
     C3D_TexSetFilterMipmap(tex, mip);
@@ -402,6 +520,9 @@ static int texBuild(JkaTex *t, int wantMips)
     t->c3dTex = tex;
     t->mipmapped = wantMips;
     t->allocLevels = levels;
+    t->dataPtr = tex->data; /* Build 15: upload record for re-assert/FLOORLOG */
+    memset(t->lvlFnv, 0, sizeof(t->lvlFnv));
+    memset(t->lvlBytes, 0, sizeof(t->lvlBytes));
     jkaGL_Log("jkaGL: texture %u: %dx%d fmt=%s storage=%s data=%p levels=%d",
               t->name, t->w, t->h, t->gpuFmt565 ? "RGB565" : "RGBA8",
               wantMips ? "linear-mipmap" : "VRAM", (void*)tex->data, levels);
@@ -420,6 +541,7 @@ static int texBuild(JkaTex *t, int wantMips)
             swizzleLevel(stage, levelSrc, lw, lh, t->bpp);
         else
             memcpy(stage, levelSrc, bytes); /* sub-tile level: raw copy, see status doc */
+        if (lvl < 9) { t->lvlFnv[lvl] = texFnv1a(stage, bytes); t->lvlBytes[lvl] = bytes; } /* Build 15 TEXLIVE record */
         if (t->texsum && lvl == 0)
             jkaGL_Log("jkaGL TEXSUM tex=%u staged0=%08x bytes=%u",
                       t->name, texFnv1a(stage, bytes), (unsigned)bytes);
@@ -551,6 +673,7 @@ void jkaGLTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei w
                 if (!stage) { free(lin); jkaSetError(GL_OUT_OF_MEMORY); return; }
                 if (width >= 8 && height >= 8) swizzleLevel(stage, lin, width, height, bpp);
                 else memcpy(stage, lin, bytes);
+                if (level < 9) { t->lvlFnv[level] = texFnv1a(stage, bytes); t->lvlBytes[level] = bytes; } /* Build 15 TEXLIVE record: caller levels overwrite the layer-generated ones */
                 jkaGL_Log("jkaGL: texture %u level %d: upload %u bytes (staged -> C3D_TexLoadImage)",
                           t->name, level, (unsigned)bytes);
                 C3D_TexLoadImage(tex, stage, GPU_TEXFACE_2D, level);
