@@ -27,6 +27,7 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 #include "../server/exe_headers.h"
 
 #include "tr_local.h"
+#include "jka_framet.h" /* Build 14 FRAMET: shade-calc brackets (Lane B) */
 
 /*
 
@@ -1942,11 +1943,17 @@ static void RB_IterateStagesGeneric( shaderCommands_t *input )
 		}
 #endif
 
+#ifdef __3DS__
+		{ const unsigned long long jkaShadeT0 = svcGetSystemTick();
+#endif
 		if (!input->fading)
 		{ //this means ignore this, while we do a fade-out
 			ComputeColors( pStage, forceAlphaGen, forceRGBGen );
 		}
 		ComputeTexCoords( pStage );
+#ifdef __3DS__
+		JKA_FT_ADD( JKA_FT_SHADE, jkaShadeT0 ); } /* Build 14 FRAMET */
+#endif
 
 		if ( !setArraysOnce )
 		{
@@ -2054,7 +2061,13 @@ void RB_StageIteratorGeneric( void )
 
 	input = &tess;
 
+#ifdef __3DS__
+	{ const unsigned long long jkaShadeT0 = svcGetSystemTick();
 	RB_DeformTessGeometry();
+	JKA_FT_ADD( JKA_FT_SHADE, jkaShadeT0 ); } /* Build 14 FRAMET */
+#else
+	RB_DeformTessGeometry();
+#endif
 
 	//
 	// log this call

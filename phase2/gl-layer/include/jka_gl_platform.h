@@ -64,6 +64,16 @@ typedef struct
     unsigned int submits[2];
     unsigned int emits[2];
     unsigned int verts[2];
+    /* Build 14 (Lane B, m3-flush2-lane-b.md): fetch/convert time in
+     * gl_draw.c's DrawElements/DrawArrays loops (index decode +
+     * per-index vertex fetch), which runs before jkaBackend_Submit
+     * and was therefore outside the emit/draw brackets above.
+     * fetchVerts counts fetched vertices (all classes);
+     * fetchFastVerts counts those taken by the direct-copy fast
+     * path, so fast-path coverage is visible in the same line. */
+    unsigned long long fetchTicks;
+    unsigned int fetchVerts;
+    unsigned int fetchFastVerts;
 } JkaGlSubmitStats;
 
 void jkaGLDebugSetSubmitClass(int cls);

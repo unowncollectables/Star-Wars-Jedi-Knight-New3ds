@@ -10,6 +10,16 @@
  * single growable buffer, ArrayElement snapshots straight from the
  * client arrays with no allocation and no logging on the fast path.
  *
+ * Build 13 AMENDMENT (m3-ghoul2-flush-audit.md §5): the layer now DOES
+ * advertise GL_EXT_compiled_vertex_array, so tessellation reaches us
+ * as one jkaGLDrawElements per stage and the fetch loop below is the
+ * hot path. Build 14 (m3-flush2-lane-b.md): that loop was convicted
+ * of ≈90 ms/frame on hardware — fetchVertex dispatches 9 non-inlined
+ * fetchComp calls per index — so DrawElements/DrawArrays gained a
+ * direct-copy fast path for the layout the renderer actually uses
+ * (see fetchFastLayout), with the generic path retained as fallback,
+ * plus a fetch tick accumulator exported via jkaGLDebugGetSubmitStats.
+ *
  * All paths converge on one triangle-list submission
  * (jkaBackend_Submit) in the layer's single interleaved format.
  * QUADS are explicitly converted to two triangles everywhere
@@ -17,6 +27,23 @@
  * POINTS / POLYGON are dropped with a log line, never reinterpreted.
  */
 #include "jka_gl_internal.h"
+
+#ifdef __3DS__
+#include <3ds.h> /* svcGetSystemTick for the fetch accumulator */
+#define JKA_FETCH_TICK() ((unsigned long long)svcGetSystemTick())
+#else
+#define JKA_FETCH_TICK() (0ULL)
+#endif
+
+/* Build 14 fetch instrumentation (m3-flush2-lane-b.md §3): ticks and
+ * vertex counts for the DrawElements/DrawArrays fetch loops (index
+ * decode included), split generic vs fast path. Read/reset through
+ * jkaGLDebugGetSubmitStats / jkaGLDebugResetSubmitStats (gl_core.c).
+ * On host builds the tick source is 0, so the counters stay 0 — same
+ * pattern as the submit accumulators. */
+volatile unsigned long long jkaGlFetchTicks = 0;
+volatile unsigned int jkaGlFetchVerts = 0;
+volatile unsigned int jkaGlFetchFastVerts = 0;
 
 /* GL spec type constants not carried by jka_gl.h (values are the
  * published GL constants; used only for client-array type decoding). */
@@ -143,6 +170,102 @@ static void fetchVertex(GLint idx, JkaVertex *out)
             out->tc[u][0] = fetchComp(&jkaState.tptr[u], idx, 0, 0);
             out->tc[u][1] = jkaState.tptr[u].size >= 2 ? fetchComp(&jkaState.tptr[u], idx, 1, 0) : 0.0f;
         } else {
+            out->tc[u][0] = jkaCurTC[u][0];
+            out->tc[u][1] = jkaCurTC[u][1];
+        }
+    }
+    tcMaybeSwap(out);
+}
+
+/* ------------------------------------------------------------------ */
+/* Fast fetch (Build 14, m3-flush2-lane-b.md §4)                       */
+/*                                                                     */
+/* The generic fetchVertex above dispatches up to 11 fetchComp calls */
+/* per vertex (verified non-inlined in the Build 13 ELF: 9 real      */
+/* calls for the Ghoul2 layout, each re-deriving type size, stride   */
+/* and component address, with a VFP divide per colour component).   */
+/* On hardware that path costs ~3.8 µs per submitted index.          */
+/*                                                                     */
+/* The renderer (RB_StageIteratorGeneric) only ever points the       */
+/* layer at ONE layout for tess batches, verified against            */
+/* tr_shade.cpp + the tess struct in tr_local.h:                     */
+/*   positions: VertexPointer(3, GL_FLOAT, 16, tess.xyz)             */
+/*              — vec4_t array, components at idx*16 + 0/4/8         */
+/*   colours:   ColorPointer(4, GL_UNSIGNED_BYTE, 0, svars.colors)  */
+/*              — color4ub_t array, tight stride 4                   */
+/*   texcoords: TexCoordPointer(2, GL_FLOAT, 0, svars.texcoords[b]) */
+/*              — vec2_t array, tight stride 8, per unit             */
+/* When every enabled array matches that shape exactly, components   */
+/* are copied directly (colour normalisation via a table built with  */
+/* the identical i/255.0f division, so results are bit-identical to  */
+/* the generic path). Any other layout — different type, size or     */
+/* stride, on any enabled array — falls back to fetchVertex for the  */
+/* whole draw call. Disabled arrays keep the generic semantics       */
+/* (current colour / current texcoord), as in fetchVertex.           */
+/* ------------------------------------------------------------------ */
+static float jkaUbyteNorm[256];
+static int   jkaUbyteNormInit = 0;
+
+typedef struct
+{
+    const unsigned char *posBase;              /* float x3, stride 16 */
+    const unsigned char *colBase;              /* ubyte x4, stride 4; NULL = current colour */
+    const unsigned char *tcBase[JKA_MAX_UNITS];/* float x2, stride 8; NULL = current texcoord */
+} JkaFastLayout;
+
+static int fetchFastLayout(JkaFastLayout *fl)
+{
+    int u;
+    if (!jkaUbyteNormInit)
+    {
+        int i;
+        for (i = 0; i < 256; i++) jkaUbyteNorm[i] = (float)i / 255.0f;
+        jkaUbyteNormInit = 1;
+    }
+    if (!jkaState.vertexArray || !jkaState.vptr.ptr) return 0;
+    if (jkaState.vptr.type != GL_FLOAT || jkaState.vptr.size != 3 ||
+        jkaState.vptr.stride != 16) return 0;
+    fl->posBase = (const unsigned char*)jkaState.vptr.ptr;
+
+    if (jkaState.colorArray && jkaState.cptr.ptr)
+    {
+        if (jkaState.cptr.type != GL_UNSIGNED_BYTE || jkaState.cptr.size != 4 ||
+            (jkaState.cptr.stride != 0 && jkaState.cptr.stride != 4)) return 0;
+        fl->colBase = (const unsigned char*)jkaState.cptr.ptr;
+    } else fl->colBase = NULL;
+
+    for (u = 0; u < JKA_MAX_UNITS; u++)
+    {
+        if (jkaState.texCoordArray[u] && jkaState.tptr[u].ptr)
+        {
+            if (jkaState.tptr[u].type != GL_FLOAT || jkaState.tptr[u].size != 2 ||
+                (jkaState.tptr[u].stride != 0 && jkaState.tptr[u].stride != 8)) return 0;
+            fl->tcBase[u] = (const unsigned char*)jkaState.tptr[u].ptr;
+        } else fl->tcBase[u] = NULL;
+    }
+    return 1;
+}
+
+static void fetchVertexFast(GLint idx, JkaVertex *out, const JkaFastLayout *fl)
+{
+    int u;
+    memcpy(out->pos, fl->posBase + (size_t)idx * 16, 3 * sizeof(float));
+    if (fl->colBase)
+    {
+        const unsigned char *c = fl->colBase + (size_t)idx * 4;
+        out->col[0] = jkaUbyteNorm[c[0]];
+        out->col[1] = jkaUbyteNorm[c[1]];
+        out->col[2] = jkaUbyteNorm[c[2]];
+        out->col[3] = jkaUbyteNorm[c[3]];
+    } else {
+        out->col[0] = jkaCurColor[0]; out->col[1] = jkaCurColor[1];
+        out->col[2] = jkaCurColor[2]; out->col[3] = jkaCurColor[3];
+    }
+    for (u = 0; u < JKA_MAX_UNITS; u++)
+    {
+        if (fl->tcBase[u])
+            memcpy(out->tc[u], fl->tcBase[u] + (size_t)idx * 8, 2 * sizeof(float));
+        else {
             out->tc[u][0] = jkaCurTC[u][0];
             out->tc[u][1] = jkaCurTC[u][1];
         }
@@ -412,8 +535,20 @@ void jkaGLDrawArrays(GLenum mode, GLint first, GLsizei count)
      * own buffer), then restore the count — Begin/End state is untouched
      * because DrawArrays is only legal outside Begin/End. */
     if (!accReserve(count)) return;
-    for (i = 0; i < count; i++)
-        fetchVertex(first + i, &jkaAcc[jkaAccCount + i]);
+    {
+        JkaFastLayout fl;
+        const int fast = fetchFastLayout(&fl);
+        const unsigned long long ft0 = JKA_FETCH_TICK();
+        if (fast)
+            for (i = 0; i < count; i++)
+                fetchVertexFast(first + i, &jkaAcc[jkaAccCount + i], &fl);
+        else
+            for (i = 0; i < count; i++)
+                fetchVertex(first + i, &jkaAcc[jkaAccCount + i]);
+        jkaGlFetchTicks += JKA_FETCH_TICK() - ft0;
+        jkaGlFetchVerts += (unsigned int)count;
+        if (fast) jkaGlFetchFastVerts += (unsigned int)count;
+    }
     {
         int base = jkaAccCount;
         jkaAccCount += count;
@@ -450,14 +585,21 @@ void jkaGLDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid *in
     {
         int base = jkaAccCount;
         const unsigned char *ib = (const unsigned char*)indices;
+        JkaFastLayout fl;
+        const int fast = fetchFastLayout(&fl);
+        const unsigned long long ft0 = JKA_FETCH_TICK();
         for (i = 0; i < count; i++)
         {
             GLint idx;
             if (type == GL_UNSIGNED_INT)        { unsigned int v; memcpy(&v, ib + (size_t)i * 4, 4); idx = (GLint)v; }
             else if (type == GL_UNSIGNED_SHORT) { unsigned short v; memcpy(&v, ib + (size_t)i * 2, 2); idx = v; }
             else                                { idx = ib[i]; }
-            fetchVertex(idx, &jkaAcc[jkaAccCount + i]);
+            if (fast) fetchVertexFast(idx, &jkaAcc[jkaAccCount + i], &fl);
+            else      fetchVertex(idx, &jkaAcc[jkaAccCount + i]);
         }
+        jkaGlFetchTicks += JKA_FETCH_TICK() - ft0;
+        jkaGlFetchVerts += (unsigned int)count;
+        if (fast) jkaGlFetchFastVerts += (unsigned int)count;
         jkaAccCount += count;
         submitConverted(jkaAcc + base, count, mode);
         jkaAccCount = base;
@@ -465,16 +607,18 @@ void jkaGLDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid *in
 }
 
 /* LockArraysEXT — bookkeeping only, and that is CORRECT (audit §2c):
- * the calls are fully conditional + NULL-guarded in rd-vanilla, and
- * since GL_EXT_compiled_vertex_array is not advertised the pointers
- * stay NULL and these are never executed under our capability story.
- * No pin semantics are built. */
+ * the calls are fully conditional + NULL-guarded in rd-vanilla.
+ * Since Build 13 the extension IS advertised (m3-ghoul2-flush-audit.md
+ * §5), so these now execute once per stage iteration — the extension
+ * contract permits a no-op lock (it is an optimisation hint; the
+ * arrays stay client-owned and readable either way). No pin
+ * semantics are built. */
 void jkaGLLockArraysEXT(GLint first, GLsizei count)
 {
     jkaState.lockFirst = first;
     jkaState.lockCount = count;
     jkaState.locked = GL_TRUE;
-    JKA_LOG_ONCE("jkaGL: LockArraysEXT called (bookkeeping only; audit 2c: calls are NULL-guarded and the extension is not advertised)");
+    JKA_LOG_ONCE("jkaGL: LockArraysEXT called (bookkeeping only; audit 2c + Build 13: advertised since Build 13, lock is a permitted no-op hint)");
 }
 
 void jkaGLUnlockArraysEXT(void)

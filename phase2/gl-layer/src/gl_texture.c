@@ -66,7 +66,7 @@ static unsigned texFnv1a(const unsigned char *p, size_t n)
     for (i = 0; i < n; i++) { h ^= p[i]; h *= 16777619u; }
     return h;
 }
-static int jkaTexsumGate = 0; /* textures admitted so far (cap 20) */
+static int jkaTexsumGate = 0; /* textures admitted so far (cap 64 — Build 14: the old cap of 20 was exhausted by the 22 lightmaps before the world diffuses were reached, leaving tex 2097 (floor1b) with no coverage; 64 covers defaults + all lightmaps + the first ~40 diffuses) */
 
 static JkaTex  jkaTexTable[JKA_TEX_SLOTS];
 static GLuint  jkaTexBound[JKA_MAX_UNITS];
@@ -326,6 +326,18 @@ static int filterIsMipmap(GLenum f)
            f == GL_NEAREST_MIPMAP_LINEAR  || f == GL_LINEAR_MIPMAP_LINEAR;
 }
 
+/* Build 14 FLOORDIAG (m3-noise2-lane-a.md sec. iii): decisive
+ * experiment for the surviving floor noise. Tex 2097 is
+ * textures/rift/floor1b; its content, layout, allocation and mip
+ * chain are host-proven bit-exact, so the corruption is introduced
+ * at sampling time. Forcing this one texture to the layer's own
+ * non-mipmap configuration (min=LINEAR, mip=NEAREST — exactly what
+ * a GL_LINEAR texture gets below) splits the two surviving
+ * hypotheses in one hardware run: floor clean or changed => the
+ * LOD/mip addressing path; floor identical => the tc-fetch/TEV
+ * path. Diagnostic only; remove once the mechanism is convicted. */
+#define JKA_FLOORDIAG_TEX 2097
+
 #ifdef JKA_HAVE_C3D
 static void texApplyParams(JkaTex *t)
 {
@@ -349,6 +361,11 @@ static void texApplyParams(JkaTex *t)
     case GL_LINEAR_MIPMAP_NEAREST:  min = GPU_LINEAR;  mip = GPU_NEAREST; break;
     case GL_NEAREST_MIPMAP_LINEAR:  min = GPU_NEAREST; mip = GPU_LINEAR;  break;
     default:                        min = GPU_LINEAR;  mip = GPU_LINEAR;  break;
+    }
+    if (t->name == JKA_FLOORDIAG_TEX)
+    {
+        min = GPU_LINEAR; mip = GPU_NEAREST;
+        JKA_LOG_ONCE("jkaGL FLOORDIAG tex=%u min filter forced non-mipmap (LINEAR) — Build 14 LOD-vs-tc experiment", t->name);
     }
     C3D_TexSetFilter(tex, mag, min);
     C3D_TexSetFilterMipmap(tex, mip);
@@ -518,10 +535,13 @@ void jkaGLTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei w
             if (bpp != t->bpp) { free(lin); jkaSetError(GL_INVALID_OPERATION); jkaGL_Log("jkaGL: texture %u level %d format differs from level 0", t->name, level); return; }
             /* Build 13 TEXSUM: the renderer's own level-1 buffer for a
              * gated texture — separates "renderer chain content" from
-             * the layer-generated chain that texBuild uploaded first. */
-            if (t->texsum && level == 1 && lin)
-                jkaGL_Log("jkaGL TEXSUM tex=%u caller1=%08x bytes=%u",
-                          t->name, texFnv1a(lin, (size_t)width * (size_t)height * (size_t)bpp),
+             * the layer-generated chain that texBuild uploaded first.
+             * Build 14: extended to EVERY caller level (callerN) — the
+             * floor noise is a grazing-angle surface, so the deep
+             * levels are exactly what must be checksummed on device. */
+            if (t->texsum && lin)
+                jkaGL_Log("jkaGL TEXSUM tex=%u caller%d=%08x bytes=%u",
+                          t->name, level, texFnv1a(lin, (size_t)width * (size_t)height * (size_t)bpp),
                           (unsigned)((size_t)width * (size_t)height * (size_t)bpp));
             /* Same rule as texBuild: stage the tiled level on the heap,
              * upload via C3D_TexLoadImage — never write tex memory. */
@@ -564,7 +584,7 @@ void jkaGLTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei w
      * conv = checksum of the converted linear buffer (post-convertPixels,
      * pre-pad) — comparable against a host decode of the same image run
      * through the same conversion (phase2/m3-noise-hostcheck.md). */
-    if (pixels && width >= 128 && height >= 128 && jkaTexsumGate < 20)
+    if (pixels && width >= 128 && height >= 128 && jkaTexsumGate < 64)
     {
         t->texsum = 1;
         jkaTexsumGate++;

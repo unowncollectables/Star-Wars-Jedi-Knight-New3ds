@@ -1,15 +1,31 @@
 /*
- * Jedi Knight 3DS — Build 13 (M3 noise + flush fixes)
+ * Jedi Knight 3DS — Build 14 (M3 fetch fast path + floor diagnostic)
  *
- * Build 13 changes (m3-noise-hostcheck.md, m3-ghoul2-flush-audit.md):
- * Build 12's ladder ran and the mip fix did NOT cure the picture
- * (geometry right, surfaces sampling as static noise; FRAMET priced
- * the NPC-view frame's missing ~110 ms inside the Ghoul2 section).
- * Four parallel lanes produced THREE proven fixes, all in this build:
- *  (1) TEXTURE BYTE ORDER (Lane A, host-proven against the Azahar
- *      spec): PICA200 GPU_RGBA8 texels are [A,B,G,R] in memory; the
- *      layer fed GL [R,G,B,A] — every texel read R=255 (the red
- *      smear), G/B swapped, A=red channel. convertPixels now emits
+ * Build 14 changes (m3-flush2-lane-b.md, m3-noise2-lane-a.md):
+ * Build 13 was a PARTIAL fix: the byte-order fix cleaned the walls
+ * (no red wash in Nate's photo) but the lower floor still renders
+ * as multicolour static, and FRAMET showed the Ghoul2 section still
+ * at ~126 ms/f with g2flush ~109 ms despite submits collapsing to
+ * 23/f as designed. Two lanes:
+ *  (1) FETCH FAST PATH (Lane B, convicted by bracket arithmetic +
+ *      Build 13 ELF disassembly): ~90 ms of g2flush was the
+ *      per-index fetchVertex loop in gl_draw.c — 9 non-inlined
+ *      fetchComp calls per vertex, a vdiv per colour component,
+ *      sitting OUTSIDE both layer accumulators (lemitT/ldrawT).
+ *      gl_draw.c now detects the tess client-array layout per call
+ *      and copies components directly (colour via a 256-entry
+ *      i/255 table); output host-verified bit-identical, host
+ *      timing 152->29 ns/index. New FRAMET counters lfetchT /
+ *      lfetchFast% and a SHADE section print the true split.
+ *  (2) FLOOR DIAGNOSTIC (Lane A): the noisy floor is tex 2097 =
+ *      textures/rift/floor1b, and its content/layout/mip chain are
+ *      host-proven bit-exact — the fault is at GPU sampling time.
+ *      FLOORDIAG forces tex 2097 to a non-mipmap min filter for
+ *      this run: floor clean/changed => LOD-past-chain sampling;
+ *      floor identical => tc-fetch/TEV. TEXSUM coverage widened
+ *      (gate 20->64, caller checksums for every level) so this
+ *      log checksums 2097 on device (host-expected conv L0
+ *      74e640da, staged0 68edf9ce — see m3-noise2-lane-a.md).
  *      the reversed order (gl_texture.c).
  *  (2) STALE TEXTURE BINDS (Lane B side finding, source-proven):
  *      bound-texture names live outside JkaState, so the submit
@@ -87,7 +103,7 @@
  * House style: build number on log line 1, flush-per-line SD log,
  * HOME suspend survival, START to exit, clean-exit line.
  *
- * Log: sdmc:/jka/build13.log
+ * Log: sdmc:/jka/build14.log
  */
 #include <3ds.h>
 #include <stdio.h>
@@ -111,9 +127,9 @@
 
 extern "C" refexport_t *QDECL GetRefAPI(int apiVersion, refimport_t *refimp);
 
-#define BUILD_NUMBER 13
-#define BUILD_TAG "JKP2-M3DIAG-178"
-#define LOG_PATH "sdmc:/jka/build13.log"
+#define BUILD_NUMBER 14
+#define BUILD_TAG "JKP2-M3FETCH-178"
+#define LOG_PATH "sdmc:/jka/build14.log"
 #define PORT_DIR "sdmc:/jka"
 #define BASE_DIR "sdmc:/jka/base"
 #define EXPECTED_COMMIT_178 (186646528LL)
@@ -440,11 +456,14 @@ static void RunBuild(void) {
            * totals by batch class; lsub/lemit/lvert = layer submits,
            * emitState calls and submitted verts per frame by class
            * (w/g); lemitT/ldrawT = layer ms/frame inside emitState
-           * vs drawChunks. Snapshot BEFORE jkaFtReset() (it resets
+           * vs drawChunks. Build 14 (Lane B, m3-flush2-lane-b.md):
+           * lfetchT/lfetchFast = gl_draw.c fetch/convert ms/frame
+           * and fast-path coverage; shade = shade-calc ms/frame.
+           * Snapshot BEFORE jkaFtReset() (it resets
            * the layer counters too). */
           JkaGlSubmitStats ls;
           jkaGLDebugGetSubmitStats(&ls);
-          HLog("FRAMET win=%df wall=%.2f front=%.2f world=%.2f ghoul2=%.2f other=%.2f present=%.2f harness=%.2f resid=%.2f surfs(w/g/o)=%.1f/%.1f/%.1f g2surf=%.2f g2flush=%.2f wflush=%.2f lsub(w/g)=%.1f/%.1f lemit(w/g)=%.1f/%.1f lvert(w/g)=%.0f/%.0f lemitT=%.2f ldrawT=%.2f",
+          HLog("FRAMET win=%df wall=%.2f front=%.2f world=%.2f ghoul2=%.2f other=%.2f present=%.2f harness=%.2f resid=%.2f surfs(w/g/o)=%.1f/%.1f/%.1f g2surf=%.2f g2flush=%.2f wflush=%.2f lsub(w/g)=%.1f/%.1f lemit(w/g)=%.1f/%.1f lvert(w/g)=%.0f/%.0f lemitT=%.2f ldrawT=%.2f lfetchT=%.2f lfetchFast=%.0f%% shade=%.2f",
                wf, wallMs, sec[JKA_FT_FRONT], sec[JKA_FT_WORLD], sec[JKA_FT_GHOUL2],
                sec[JKA_FT_OTHER], sec[JKA_FT_PRESENT], sec[JKA_FT_HARNESS], wallMs - sum,
                (double)jkaFtSurfs[JKA_FT_WORLD] / wf, (double)jkaFtSurfs[JKA_FT_GHOUL2] / wf,
@@ -453,7 +472,15 @@ static void RunBuild(void) {
                (double)ls.submits[0] / wf, (double)ls.submits[1] / wf,
                (double)ls.emits[0] / wf, (double)ls.emits[1] / wf,
                (double)ls.verts[0] / wf, (double)ls.verts[1] / wf,
-               (double)ls.emitTicks / 268123.480 / wf, (double)ls.drawTicks / 268123.480 / wf);
+               (double)ls.emitTicks / 268123.480 / wf, (double)ls.drawTicks / 268123.480 / wf,
+               /* Build 14 (Lane B): lfetchT = gl_draw.c fetch/convert
+                * ms/frame (all classes); lfetchFast = % of fetched
+                * verts taken by the direct-copy fast path; shade =
+                * tr_shade.cpp shade-calc ms/frame (Deform +
+                * ComputeColors + ComputeTexCoords, both classes). */
+               (double)ls.fetchTicks / 268123.480 / wf,
+               ls.fetchVerts ? (double)ls.fetchFastVerts * 100.0 / (double)ls.fetchVerts : 0.0,
+               sec[JKA_FT_SHADE]);
         }
         jkaFtReset();
       }

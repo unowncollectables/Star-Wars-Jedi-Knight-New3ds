@@ -61,7 +61,14 @@ enum {
 	JKA_FT_G2SURF = 6,
 	JKA_FT_G2FLUSH = 7,
 	JKA_FT_WFLUSH = 8,
-	JKA_FT_N = 9
+	/* Build 14 (Lane B, m3-flush2-lane-b.md): shade-calc sub-section
+	 * of the flush — RB_DeformTessGeometry + ComputeColors +
+	 * ComputeTexCoords, bracketed in tr_shade.cpp. A sub-section of
+	 * the G2FLUSH/WFLUSH intervals (both classes accumulate here;
+	 * the FRAMET print excludes it from the resid sum like the
+	 * other sub-sections). */
+	JKA_FT_SHADE = 9,
+	JKA_FT_N = 10
 };
 
 extern volatile unsigned long long jkaFtTicks[JKA_FT_N];
@@ -94,6 +101,7 @@ void jkaGLDebugSetSubmitClass(int cls);
 #define JKA_FT_G2SURF 6
 #define JKA_FT_G2FLUSH 7
 #define JKA_FT_WFLUSH 8
-#define JKA_FT_N 9
+#define JKA_FT_SHADE 9
+#define JKA_FT_N 10
 #define JKA_FT_ADD(idx_, t0_) do { } while (0)
 #endif

@@ -132,6 +132,15 @@ extern volatile unsigned int jkaGlEmitCount[2];
 extern volatile unsigned int jkaGlSubmitVerts[2];
 extern volatile int jkaGlSubmitClass;
 
+/* Build 14 fetch instrumentation (gl_draw.c, m3-flush2-lane-b.md):
+ * ticks + vertex counts for the DrawElements/DrawArrays fetch loops
+ * (the per-index vertex fetch/conversion that runs BEFORE
+ * jkaBackend_Submit, hence outside the emit/draw brackets above),
+ * split generic vs fast path. */
+extern volatile unsigned long long jkaGlFetchTicks;
+extern volatile unsigned int jkaGlFetchVerts;
+extern volatile unsigned int jkaGlFetchFastVerts;
+
 void jkaGLDebugSetSubmitClass(int cls);
 void jkaGLDebugGetSubmitStats(JkaGlSubmitStats *out);
 void jkaGLDebugResetSubmitStats(void);

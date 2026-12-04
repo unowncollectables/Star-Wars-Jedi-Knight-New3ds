@@ -120,3 +120,18 @@ ranges sane. FRAMET VERDICT: the frame cost is the GHOUL2 section —
 ~126 ms in character windows (wall ~153 ms) while world is ~7-9 ms
 and present ~13-16 ms; the earlier "present/SYNCDRAW ~100 ms"
 hypothesis is DEAD. Perf and picture are now separate bugs.
+
+# JK Build 13 verdict — Nate's photo + log, Dec 4, 2026
+PARTIAL FIX. Photo (character view): upper wall/floor surfaces now
+render smooth clean pale-grey/cream — NO red wash; the byte-order
+fix visibly worked. The LOWER FLOOR is still multicolour static.
+Log: submits collapsed as designed (lsub(g)=23), TEXSUM pairs
+present, clean exit — but ghoul2 still ~126 ms/f, g2flush ~109 ms.
+Build 14 lanes: Lane A (m3-noise2-lane-a.md) identified the floor
+texture as tex 2097 = textures/rift/floor1b and host-proved its
+content/layout/all 6 mip levels BIT-EXACT — the layer is exonerated;
+the fault is at GPU sampling time (LOD past the chain vs tc fetch).
+Lane B (m3-flush2-lane-b.md) convicted the fetch/convert loop in
+gl_draw.c (~90 ms of g2flush, outside both old accumulators) and
+shipped a bit-identical fast path. Build 14 carries both: fast
+fetch + FLOORDIAG (tex 2097 forced non-mipmap for one run).

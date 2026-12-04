@@ -621,3 +621,34 @@ builds/test-card-build13.md. **Hardware verdict pending Nate's
 run** — P-B colours are the money check; FRAMET's lsub(g) should
 read ~54 (was ~7–8k submits) and the character windows should
 collapse toward the pan's ~22 ms.
+
+**Build 14** (tag JKP2-M3FETCH-178, CTR-P-JK14 /
+0004000004A4BD00, verified in-file): two lanes off Build 13's
+partial fix. Lane A (m3-noise2-lane-a.md): the surviving floor
+noise is tex 2097 = textures/rift/floor1b (BSP face->shader trace
++ STATELOG tc-range union + creation order, three-way proof);
+host reproduction through the current layer code recovers every
+level L0-L5 at 100.00% — texture layer EXONERATED, fault is at
+GPU sampling time. Flagged anomalies resolved: 2052-2054 are the
+never-bound RECTANGLE_ARB images (dead), 2133 never bound by the
+floor batch, the 2108==2048 pointer alias is real but its victim
+is *default (freed-block reuse), not the floor — logged as a live
+hazard for a future lane. Lane A also widened TEXSUM (gate 20->64,
+caller checksums for every level) so 2097 is covered on device;
+host-expected conv L0 74e640da / staged0 68edf9ce. Lane B
+(m3-flush2-lane-b.md): g2flush's missing ~90 ms is the per-index
+fetchVertex loop in gl_draw.c — 9 non-inlined fetchComp calls per
+vertex + a vdiv per colour component, OUTSIDE lemitT/ldrawT
+(source + Build 13 ELF disassembly); fast path detects the tess
+layout per call and copies directly (colour via 256-entry i/255
+table), generic path retained; host timing 152->29 ns/index,
+output bit-identical in 4 layout cases; new FRAMET counters
+lfetchT/lfetchFast% + a SHADE section. Zero-copy submission
+evaluated and BLOCKED (tess lives in .bss, not GPU-mappable;
+documented). Coordinator: FLOORDIAG in texApplyParams forces tex
+2097 to the layer's non-mipmap configuration for this run only —
+floor clean/changed => LOD-past-chain; floor identical => tc/TEV.
+Expected: g2flush ~109 -> ~30-40 ms, character wall ~154 ->
+~80-90 ms. Card: builds/test-card-build14.md. **Hardware verdict
+pending Nate's run** — the floor photo is the experiment's readout;
+FRAMET's lfetchT/shade lines print the true post-fix split.

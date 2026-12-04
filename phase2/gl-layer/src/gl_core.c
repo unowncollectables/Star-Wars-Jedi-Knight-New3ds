@@ -180,7 +180,9 @@ unsigned jkaGL_PlatformFrameCount(void) { return jkaBackend_FrameCount(); }
 /* ------------------------------------------------------------------ */
 /* Submit instrumentation (Build 13, Lane B — pure accumulators;     */
 /* see jka_gl_internal.h. Incremented only in the citro3d backend's  */
-/* jkaBackend_Submit; the NO_BACKEND host stub leaves them zero.)    */
+/* jkaBackend_Submit; the NO_BACKEND host stub leaves them zero.     */
+/* Build 14: the fetch accumulators (jkaGlFetch*, defined in         */
+/* gl_draw.c) are read/reset here through the same getter/reset.)    */
 /* ------------------------------------------------------------------ */
 volatile unsigned long long jkaGlSubmitEmitTicks = 0;
 volatile unsigned long long jkaGlSubmitDrawTicks = 0;
@@ -202,6 +204,9 @@ void jkaGLDebugGetSubmitStats(JkaGlSubmitStats *out)
     out->emits[1] = jkaGlEmitCount[1];
     out->verts[0] = jkaGlSubmitVerts[0];
     out->verts[1] = jkaGlSubmitVerts[1];
+    out->fetchTicks = jkaGlFetchTicks;
+    out->fetchVerts = jkaGlFetchVerts;
+    out->fetchFastVerts = jkaGlFetchFastVerts;
 }
 
 void jkaGLDebugResetSubmitStats(void)
@@ -211,6 +216,9 @@ void jkaGLDebugResetSubmitStats(void)
     jkaGlSubmitCount[0] = jkaGlSubmitCount[1] = 0;
     jkaGlEmitCount[0] = jkaGlEmitCount[1] = 0;
     jkaGlSubmitVerts[0] = jkaGlSubmitVerts[1] = 0;
+    jkaGlFetchTicks = 0;
+    jkaGlFetchVerts = 0;
+    jkaGlFetchFastVerts = 0;
 }
 
 /* ================================================================== */
