@@ -1,29 +1,30 @@
 /*
- * Jedi Knight 3DS — Build 8 (M2: BSP world rendering, glow-gate fix)
+ * Jedi Knight 3DS — Build 10 (M3: Ghoul2 characters in the world)
  *
- * The first build that runs the actual engine renderer: OpenJK's
- * rd-vanilla, compiled for ARM11 against our clean-room GL layer
- * (the qgl.h retarget from Spike A), hosted by a small harness that
- * provides refimport_t (see ri.cpp) instead of the full engine.
+ * Build 8's harness (OpenJK rd-vanilla on our clean-room GL layer,
+ * retail academy5 loaded by the engine's own BSP loader) plus real
+ * Ghoul2 character models standing in the world, created through the
+ * engine's own G2 API (source/g2chars.cpp):
  *
- * The harness opens Nate's retail archives in sdmc:/jka/base/ through
- * pk3fs, calls GetRefAPI + BeginRegistration (which runs the
- * renderer's own R_Init against the layer), loads a real retail map
- * with the engine's own BSP loader (RE_LoadWorldMap), then renders
- * the world from the map's own spawn point with a slow scripted pan.
- * No game logic, no entities — world surfaces, lightmaps and sky
- * through rd-vanilla + our layer.
+ *   Kyle  — at his real academy5 NPC_Kyle spawn (-1372 -1112 672, yaw 90)
+ *   Luke  — at his real academy5 NPC_Luke spawn (-1392 -1104 673, yaw 270)
+ *   Reborn — staged beside Kyle (academy5 has no Reborn spawn; he
+ *            appears only in the intro dialogue — census, phase2/
+ *            m3-model-census.md)
+ *
+ * All three play the retail BOTH_STAND1 idle from _humanoid's
+ * animation.cfg. The camera runs Build 8's spawn pan for 20 s
+ * (regression continuity), then cuts to the NPC group for the rest of
+ * the run. rd-vanilla M3 PATCH 04 (tr_ghoul2.cpp) brackets skeleton
+ * evaluation and vertex skinning per character (G2COST lines in the
+ * log) and adds the optimised CPU skinning path (EvalRender hoist);
+ * the 10 s summaries alternate r_g2SkinOpt 1/0 so one log A/Bs
+ * optimised vs stock skinning on identical content.
  *
  * House style: build number on log line 1, flush-per-line SD log,
  * HOME suspend survival, START to exit, clean-exit line.
  *
- * Build 8 vs 7: M2 PATCH 03 (rd-vanilla/tr_arb.cpp) — ARB_InitGlowShaders
- * now honours g_bDynamicGlowSupported instead of the macro-retargeted
- * qglGenProgramsARB address test, which could never fail and led to the
- * assert(iErrPos == -1) abort that silently killed Build 7 during
- * R_InitShaders. See phase2/hardware-verdict-build7.md.
- *
- * Log: sdmc:/jka/build8.log
+ * Log: sdmc:/jka/build10.log
  */
 #include <3ds.h>
 #include <stdio.h>
@@ -36,6 +37,7 @@
 #include "harness_log.h"
 #include "pk3fs.h"
 #include "ri.h"
+#include "g2chars.h"
 #include "qcommon/q_math.h" /* AnglesToAxis */
 
 #include "jka_gl.h"
@@ -45,9 +47,9 @@
 
 extern "C" refexport_t *QDECL GetRefAPI(int apiVersion, refimport_t *refimp);
 
-#define BUILD_NUMBER 8
-#define BUILD_TAG "JKP2-M2WORLD-178"
-#define LOG_PATH "sdmc:/jka/build8.log"
+#define BUILD_NUMBER 10
+#define BUILD_TAG "JKP2-M3GHOUL2-178"
+#define LOG_PATH "sdmc:/jka/build10.log"
 #define PORT_DIR "sdmc:/jka"
 #define BASE_DIR "sdmc:/jka/base"
 #define EXPECTED_COMMIT_178 (186646528LL)
@@ -143,6 +145,7 @@ static void RunBuild(void) {
   M2_FillRefImport(&g_ri);
   M2_PreseedCvar("r_picmip", "1");   /* halve texture dimensions at load: 256-unit layer, VRAM budget */
   M2_PreseedCvar("r_speeds", "1");   /* renderer's own per-frame counters into the log for the first seconds */
+  M2_PreseedCvar("r_g2SkinOpt", "1"); /* M3 PATCH 04: optimised Ghoul2 skinning on; summaries A/B it */
   re = GetRefAPI(REF_API_VERSION, &g_ri);
   if (!re) {
     HLog("FATAL: GetRefAPI returned NULL (REF_API_VERSION=%d)", REF_API_VERSION);
@@ -188,10 +191,34 @@ static void RunBuild(void) {
   re->EndRegistration();
   HLog("LOAD registration complete — rendering");
 
-  /* --- scripted camera: spawn point, slow full pan --- */
+  /* --- M3: Ghoul2 characters (census: phase2/m3-model-census.md) ---
+   * Kyle and Luke stand at their real academy5 NPC entity origins
+   * (entity lump of the retail BSP). The Reborn has no academy5 spawn
+   * (intro dialogue only), so he is staged beside Kyle, toward the
+   * phase-B camera. NPC entity origins are at the feet. */
+  static const G2CharDef kChars[] = {
+      {"kyle", "models/players/kyle/model.glm", "models/players/kyle/model_default.skin",
+       {-1372.0f, -1112.0f, 672.0f}, 90.0f},
+      {"luke", "models/players/luke/model.glm", "models/players/luke/model_default.skin",
+       {-1392.0f, -1104.0f, 673.0f}, 270.0f},
+      {"reborn", "models/players/reborn/model.glm", "models/players/reborn/model_default.skin",
+       {-1314.0f, -1086.0f, 672.0f}, 90.0f},
+  };
+  int nChars = G2Chars_Create(re, kChars, 3, 0);
+  HLog("G2CHAR created %d of 3 characters", nChars);
+
+  /* --- scripted camera ---
+   * Phase A (t < 20 s): Build 8's spawn-point slow pan, unchanged
+   * (regression continuity). Phase B (t >= 20 s): the NPC group —
+   * camera offset +(0,175,58) from the pair's midpoint, looking back
+   * at them (yaw 270 = facing -Y toward Kyle's front; positive pitch
+   * looks down in Q3 axes), with a slow sway so all three models
+   * cross the frame. */
   vec3_t vieworg;
   VectorCopy(spawn, vieworg);
   vieworg[2] += haveSpawn ? 40.0f : 64.0f;
+  const vec3_t kNpcCam = {-1382.0f, -933.0f, 730.0f}; /* midpoint of the pair + (0,175,58) */
+  bool phaseB = false;
 
   const float aspect = 400.0f / 240.0f;
   const float fovX = 90.0f;
@@ -200,6 +227,8 @@ static void RunBuild(void) {
   u64 runT0 = osGetTime();
   u64 lastSummary = runT0;
   unsigned frame = 0;
+  unsigned windowStartFrame = 0;
+  int skinOptMode = 1; /* r_g2SkinOpt value active during the current summary window */
   bool speedsOn = true;
 
   while (aptMainLoop()) {
@@ -218,8 +247,21 @@ static void RunBuild(void) {
     }
 
     vec3_t angles;
-    angles[PITCH] = 6.0f * sinf(tSec * 0.23f);
-    angles[YAW] = spawnYaw + tSec * 6.0f; /* one full pan per minute */
+    vec3_t frameOrg;
+    if (tSec < 20.0f) {
+      angles[PITCH] = 6.0f * sinf(tSec * 0.23f);
+      angles[YAW] = spawnYaw + tSec * 6.0f; /* one full pan per minute */
+      VectorCopy(vieworg, frameOrg);
+    } else {
+      if (!phaseB) {
+        phaseB = true;
+        HLog("CAMERA phase B: NPC group (Kyle/Luke at their academy5 spawns, Reborn staged)");
+      }
+      float tB = tSec - 20.0f;
+      angles[PITCH] = 16.0f + 3.0f * sinf(tB * 0.07f + 1.3f);
+      angles[YAW] = 270.0f + 13.0f * sinf(tB * 0.10f);
+      VectorCopy(kNpcCam, frameOrg);
+    }
     angles[ROLL] = 0;
 
     refdef_t refdef;
@@ -230,7 +272,7 @@ static void RunBuild(void) {
     refdef.height = 240;
     refdef.fov_x = fovX;
     refdef.fov_y = fovY;
-    VectorCopy(vieworg, refdef.vieworg);
+    VectorCopy(frameOrg, refdef.vieworg);
     AnglesToAxis(angles, refdef.viewaxis);
     refdef.time = (int)(now - runT0);
     refdef.rdflags = 0;
@@ -240,6 +282,8 @@ static void RunBuild(void) {
     M2_MarkFrameBegun();
     re->BeginFrame(STEREO_CENTER);
     re->ClearScene();
+    G2Chars_CrowdLOD_Stub(); /* Phase-1 A2/A4 hook: named no-op in M3 (see g2chars.h) */
+    G2Chars_AddToScene(re);
     re->RenderScene(&refdef);
     int frontMs = 0, backMs = 0;
     re->EndFrame(&frontMs, &backMs);
@@ -249,6 +293,13 @@ static void RunBuild(void) {
     if (now - lastSummary >= 10000) {
       HLog("FRAME %u t=%.1fs avg=%.2f ms/frame over the run so far, ri mem live = %lld bytes",
            frame, tSec, frame ? (double)(now - runT0) / frame : 0.0, M2_MemLiveTotal());
+      G2Chars_LogSummary((int)(frame - windowStartFrame), skinOptMode);
+      /* A/B the skinning path: alternate r_g2SkinOpt every window so a
+       * single log prices stock vs optimised on identical content. */
+      skinOptMode = skinOptMode ? 0 : 1;
+      M2_SetCvar("r_g2SkinOpt", skinOptMode ? "1" : "0");
+      HLog("NOTE r_g2SkinOpt -> %d for the next window (M3 PATCH 04 A/B)", skinOptMode);
+      windowStartFrame = frame;
       lastSummary = now;
     }
   }
@@ -267,7 +318,7 @@ int main(int argc, char **argv) {
 
   gfxInitDefault();
   consoleInit(GFX_BOTTOM, NULL);
-  printf("JEDI KNIGHT 3DS - BUILD %d\n%s M2 BSP world rendering (glow-gate fix)\n", BUILD_NUMBER, BUILD_TAG);
+  printf("JEDI KNIGHT 3DS - BUILD %d\n%s M3 Ghoul2 characters in the world\n", BUILD_NUMBER, BUILD_TAG);
 
   mkdir(PORT_DIR, 0777);
   HLogOpen(LOG_PATH);

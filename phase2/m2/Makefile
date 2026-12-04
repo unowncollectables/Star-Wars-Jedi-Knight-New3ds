@@ -12,12 +12,12 @@ include $(DEVKITARM)/3ds_rules
 # upstream by build-build7.sh) + the harness in source/.
 OJ		:=	$(HOME)/workspace/research_notes/jedi-knight-deep/round2/downloads/OpenJK
 GLDIR		:=	$(TOPDIR)/../gl-layer
-TARGET		:=	jka3ds_build8
+TARGET		:=	jka3ds_build10
 BUILD		:=	build
 SOURCES		:=	source rd-vanilla rd-common qdeps
 INCLUDES	:=	include $(GLDIR)/include $(TOPDIR)/rd-vanilla $(TOPDIR) $(OJ)/shared $(OJ)/code $(OJ)/code/qcommon $(OJ)/shared/qcommon $(OJ)/code/rd-common $(OJ)/lib/gsl-lite/include $(OJ)/lib/minizip/include $(OJ)/lib
-APP_TITLE	:= Jedi Knight 3DS Build 7
-APP_DESCRIPTION	:= M2: BSP world rendering (rd-vanilla + clean-room GL)
+APP_TITLE	:= Jedi Knight 3DS Build 10
+APP_DESCRIPTION	:= M3: Ghoul2 characters in the world (rd-vanilla + clean-room GL)
 APP_AUTHOR	:= Ghost (for Nate)
 
 ARCH	:=	-march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft

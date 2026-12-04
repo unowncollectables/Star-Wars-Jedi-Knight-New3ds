@@ -457,3 +457,57 @@ the layer's FOGLUT and split-pass lines corroborate. Card:
 builds/test-card-build9.md. Hardware verdict is Nate's run — the
 four scene-verifiable dispositions (fog, stencil, clear word,
 env colour) close when his eyes confirm them.
+
+---
+
+## M3 — Ghoul2 characters in the world → Build 10 (Dec 4, 2026)
+
+**Lane A census** (`phase2/m3-model-census.md`, parsed from Nate's
+retail pk3s, no game data copied): Kyle GLM = 53 bones / 4 LODs /
+82 surfaces, LOD0 2,920 verts / 2,948 tris, bone refs 1–10 per surface;
+Reborn = 53 / 4 / 81, LOD0 2,318 / 2,878, refs 1–10. `_humanoid.gla`
+21,376 frames shared by both. academy5's entity lump has exactly 3 NPC
+entities and no Reborn: NPC_Kyle (-1372 -1112 672, yaw 90), NPC_Luke
+(-1392 -1104 673, yaw 270), NPC_Player (custom-Jaden stand-in, no GLM —
+not used). Idle = BOTH_STAND1 from `models/players/_humanoid/
+animation.cfg`: first 14651, 2 frames, 20 fps.
+
+**Lane A bring-up** (`m2/source/g2chars.{h,cpp}`): instances created
+with the game's own idiom (G2API_InitGhoul2Model →
+RegisterModel/RegisterSkin → G2API_SetGhoul2ModelIndexes →
+G2API_GetBoneIndex("model_root") → G2API_SetBoneAnimIndex with
+BONE_ANIM_OVERRIDE_LOOP, animSpeed = fps/20); the frame range is
+parsed from the retail animation.cfg at runtime, not hardcoded
+(compiled-in fallback = the verified retail values). Characters are
+added as RT_MODEL ref entities every frame; Kyle/Luke stand at their
+real BSP spawns, Reborn is staged beside Kyle (no spawn exists).
+`ri.GetG2VertSpaceServer()` is NULL in the harness — render path
+never touches it (collision/gore only); no collision APIs called.
+
+**Lane B skinning** (rd-vanilla `tr_ghoul2.cpp`, **M3 PATCH 04**):
+Phase-1 architecture tier 1 landed — optimised CPU path in
+RB_SurfaceGhoul: per-surface bone matrices evaluated once
+(EvalRender hoist; census says ≤12 refs/surface) instead of once per
+vertex-weight; blend math copied line-for-line from stock (same
+helpers, same 1-/2-/n-weight forms, normals from bone 0 as stock), so
+output is identical by construction. Toggle cvar `r_g2SkinOpt`
+(default 1); the harness alternates it every 10 s summary window so a
+single log A/Bs stock vs optimised. Per-instance timing exported to
+the harness (svcGetSystemTick brackets around G2_TransformGhoulBones
+and the RB_SurfaceGhoul transform section; slots keyed by instance,
+model filename exported per slot for attribution) → `G2COST` lines in
+build10.log. LOD: retail G2_ComputeLOD (projected-radius distance
+LOD) already active and untouched; the Phase-1 crowd-ranking (A2) and
+half-rate far-skeleton (A4) layers are **stubbed-by-design** —
+`G2Chars_CrowdLOD_Stub()` is called per frame and documented in
+g2chars.h. Collide cache (A3) not applicable to a render-only harness.
+
+**Build 10** (tag JKP2-M3GHOUL2-178, CTR-P-JK10 /
+0004000004A4B900, verified in the CIA): Build 8's academy5 harness,
+camera phase A = spawn pan 20 s (regression continuity), phase B =
+NPC group (camera +(0,175,58) off the pair's midpoint, yaw 270 sway
+±13°, pitch ~16° down). Builds clean first pass. Card:
+builds/test-card-build10.md. **Hardware verdict pending Nate's run** —
+eyes: trio visible/recognisable, feet planted, model textures sane;
+log: G2CHAR created ×3, G2ANIM line, G2COST per character in both
+skinopt modes, clean exit.

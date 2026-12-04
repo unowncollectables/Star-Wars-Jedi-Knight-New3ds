@@ -31,6 +31,94 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 
 #include "tr_common.h"
 
+// ==== JK3DS M3 PATCH 04 (per-instance Ghoul2 timing + optimised CPU skinning) ====
+// Phase-1 skinbench architecture, tier 1 (see phase2/m3-model-census.md):
+//   * RB_SurfaceGhoul: the stock loop calls CBoneCache::EvalRender() once per
+//     vertex-weight; EvalRender does a lazy-eval touch-check per call. A
+//     surface references only 1..12 bones (census-verified), so the optimised
+//     path evaluates each referenced bone ONCE per surface and reuses the
+//     matrix pointers. Blend math is copied line-for-line from the stock
+//     loop (same helpers, same 1-/2-/n-weight forms) so output is identical.
+//     Toggle: cvar r_g2SkinOpt (default 1 = optimised, 0 = stock) so one
+//     hardware log A/Bs both paths on identical content.
+//   * Timing: skeleton evaluation (R_AddGhoulSurfaces) and vertex skinning
+//     (RB_SurfaceGhoul) are bracketed with svcGetSystemTick and accumulated
+//     per Ghoul2 instance in the extern block below (raw ticks @268123480 Hz;
+//     the harness converts and logs per-character ms). Slots are keyed by the
+//     instance pointer; the instance's boneCache pointer is recorded after
+//     skeleton evaluation so the backend pass attributes to the same slot.
+//     Single-model instances only (all M3 harness characters are).
+//   * LOD: retail G2_ComputeLOD already does projected-radius distance LOD
+//     and stays untouched. The Phase-1 crowd-ranking layer (A2 ranking / A4
+//     half-rate far skeletons) is stubbed-by-design in the harness
+//     (g2chars.cpp: G2Chars_CrowdLOD_Stub) — hooks named, not implemented.
+#ifdef __3DS__
+#include <3ds.h>
+#define JKA_G2_MAX_SLOTS 8
+extern "C" {
+	volatile unsigned long long jkaG2SkelTicks[JKA_G2_MAX_SLOTS];
+	volatile unsigned long long jkaG2SkinTicks[JKA_G2_MAX_SLOTS];
+	volatile unsigned int jkaG2SkinVerts[JKA_G2_MAX_SLOTS];
+	volatile unsigned int jkaG2SkelCalls[JKA_G2_MAX_SLOTS];
+	void jkaG2TimReset(void)
+	{
+		for (int i = 0; i < JKA_G2_MAX_SLOTS; i++)
+		{
+			jkaG2SkelTicks[i] = 0; jkaG2SkinTicks[i] = 0;
+			jkaG2SkinVerts[i] = 0; jkaG2SkelCalls[i] = 0;
+		}
+	}
+}
+static const void *jkaG2SlotKey[JKA_G2_MAX_SLOTS];
+static const void *jkaG2SlotCache[JKA_G2_MAX_SLOTS];
+static int jkaG2SlotFor(const void *key, const void *cache)
+{
+	int i;
+	for (i = 0; i < JKA_G2_MAX_SLOTS; i++)
+	{
+		if (jkaG2SlotKey[i] == key)
+		{
+			if (cache) jkaG2SlotCache[i] = cache;
+			return i;
+		}
+	}
+	for (i = 0; i < JKA_G2_MAX_SLOTS; i++)
+	{
+		if (!jkaG2SlotKey[i])
+		{
+			jkaG2SlotKey[i] = key;
+			jkaG2SlotCache[i] = cache;
+			return i;
+		}
+	}
+	return -1;
+}
+static int jkaG2SlotForCache(const void *cache)
+{
+	for (int i = 0; i < JKA_G2_MAX_SLOTS; i++)
+	{
+		if (jkaG2SlotCache[i] == cache) return i;
+	}
+	return -1;
+}
+static cvar_t *jka_r_g2SkinOpt = NULL;
+static int JKA_G2SkinOptEnabled(void)
+{
+	if (!jka_r_g2SkinOpt) jka_r_g2SkinOpt = ri.Cvar_Get("r_g2SkinOpt", "1", 0);
+	return jka_r_g2SkinOpt->integer;
+}
+// Model filename for a timing slot, so the harness log can prove which
+// character each slot's numbers belong to ("" when the slot is unused).
+extern "C" const char *jkaG2SlotModel(int slot)
+{
+	if (slot < 0 || slot >= JKA_G2_MAX_SLOTS || !jkaG2SlotKey[slot]) return "";
+	CGhoul2Info_v *v = (CGhoul2Info_v *)jkaG2SlotKey[slot];
+	if (v->size() < 1) return "";
+	return (*v)[0].mFileName;
+}
+#endif // __3DS__
+// ==== end M3 PATCH 04 (timing/opt infrastructure) ====
+
 #include "qcommon/matcomp.h"
 #if !defined(_QCOMMON_H_)
 	#include "../qcommon/qcommon.h"
@@ -2593,6 +2681,12 @@ void R_AddGhoulSurfaces( trRefEntity_t *ent ) {
 		return;
 	}
 	HackadelicOnClient=true;
+#ifdef __3DS__
+	// ==== JK3DS M3 PATCH 04 (skeleton timing, frontend half) ====
+	const int jkaSlot = jkaG2SlotFor(ent->e.ghoul2, NULL);
+	unsigned long long jkaSkelAccum = 0;
+	// ==== end M3 PATCH 04 (skeleton timing decl) ====
+#endif
 	// are any of these models setting a new origin?
 	RootMatrix(ghoul2,currentTime, ent->e.modelScale,rootMatrix);
 
@@ -2653,6 +2747,9 @@ void R_AddGhoulSurfaces( trRefEntity_t *ent ) {
 				}
 			}
 
+#ifdef __3DS__
+			const unsigned long long jkaT0 = svcGetSystemTick();
+#endif
 			if (j&&ghoul2[i].mModelBoltLink != -1)
 			{
 				int	boltMod = (ghoul2[i].mModelBoltLink >> MODEL_SHIFT) & MODEL_AND;
@@ -2665,6 +2762,9 @@ void R_AddGhoulSurfaces( trRefEntity_t *ent ) {
 			{
 				G2_TransformGhoulBones(ghoul2[i].mBlist, rootMatrix, ghoul2[i],currentTime);
 			}
+#ifdef __3DS__
+			jkaSkelAccum += svcGetSystemTick() - jkaT0;
+#endif
 			if ( ent->e.renderfx & RF_G2MINLOD )
 			{
 				whichLod = G2_ComputeLOD( ent, ghoul2[i].currentModel, 10 );
@@ -2695,6 +2795,19 @@ void R_AddGhoulSurfaces( trRefEntity_t *ent ) {
 			RenderSurfaces(RS);
 		}
 	}
+#ifdef __3DS__
+	// ==== JK3DS M3 PATCH 04 (skeleton timing commit) ====
+	if (jkaSlot >= 0)
+	{
+		jkaG2SkelTicks[jkaSlot] += jkaSkelAccum;
+		jkaG2SkelCalls[jkaSlot]++;
+		if (ghoul2.size() > 0)
+		{
+			jkaG2SlotFor(ent->e.ghoul2, ghoul2[0].mBoneCache);
+		}
+	}
+	// ==== end M3 PATCH 04 (skeleton timing commit) ====
+#endif
 	HackadelicOnClient=false;
 }
 
@@ -2983,6 +3096,85 @@ void RB_SurfaceGhoul( CRenderableSurface *surf )
 	else
 	{
 #endif
+#ifdef __3DS__
+	// ==== JK3DS M3 PATCH 04 (skin timing + optimised path) ====
+	// Optimised path: identical blend math to the stock loop below, but the
+	// per-surface bone matrices are evaluated once (EvalRender hoist) instead
+	// of once per vertex-weight. Falls back to the stock loop when the cvar
+	// is off or a surface references more bones than the pointer cache holds.
+	const int jkaSkinSlot = jkaG2SlotForCache(surf->boneCache);
+	const unsigned long long jkaSkinT0 = svcGetSystemTick();
+	if (JKA_G2SkinOptEnabled() && surface->numBoneReferences > 0 && surface->numBoneReferences <= 64)
+	{
+		const mdxaBone_t *jkaBonePtrs[64];
+		for (k = 0; k < surface->numBoneReferences; k++)
+		{
+			jkaBonePtrs[k] = &bones->EvalRender(piBoneReferences[k]);
+		}
+		for ( j = 0; j < numVerts; j++, baseVertex++, v++ )
+		{
+			const int iNumWeights = G2_GetVertWeights( v );
+			const mdxaBone_t *jkaBone = jkaBonePtrs[G2_GetVertBoneIndex( v, 0 )];
+
+			tess.normal[baseVertex][0] = DotProduct( jkaBone->matrix[0], v->normal );
+			tess.normal[baseVertex][1] = DotProduct( jkaBone->matrix[1], v->normal );
+			tess.normal[baseVertex][2] = DotProduct( jkaBone->matrix[2], v->normal );
+
+			if (iNumWeights == 1)
+			{
+				tess.xyz[baseVertex][0] = ( DotProduct( jkaBone->matrix[0], v->vertCoords ) + jkaBone->matrix[0][3] );
+				tess.xyz[baseVertex][1] = ( DotProduct( jkaBone->matrix[1], v->vertCoords ) + jkaBone->matrix[1][3] );
+				tess.xyz[baseVertex][2] = ( DotProduct( jkaBone->matrix[2], v->vertCoords ) + jkaBone->matrix[2][3] );
+			}
+			else
+			{
+				float jkaW = G2_GetVertBoneWeightNotSlow( v, 0 );
+				if (iNumWeights == 2)
+				{
+					const mdxaBone_t *jkaBone2 = jkaBonePtrs[G2_GetVertBoneIndex( v, 1 )];
+					float jkaT1, jkaT2;
+					jkaT1 = ( DotProduct( jkaBone->matrix[0], v->vertCoords ) + jkaBone->matrix[0][3] );
+					jkaT2 = ( DotProduct( jkaBone2->matrix[0], v->vertCoords ) + jkaBone2->matrix[0][3] );
+					tess.xyz[baseVertex][0] = jkaW * (jkaT1 - jkaT2) + jkaT2;
+					jkaT1 = ( DotProduct( jkaBone->matrix[1], v->vertCoords ) + jkaBone->matrix[1][3] );
+					jkaT2 = ( DotProduct( jkaBone2->matrix[1], v->vertCoords ) + jkaBone2->matrix[1][3] );
+					tess.xyz[baseVertex][1] = jkaW * (jkaT1 - jkaT2) + jkaT2;
+					jkaT1 = ( DotProduct( jkaBone->matrix[2], v->vertCoords ) + jkaBone->matrix[2][3] );
+					jkaT2 = ( DotProduct( jkaBone2->matrix[2], v->vertCoords ) + jkaBone2->matrix[2][3] );
+					tess.xyz[baseVertex][2] = jkaW * (jkaT1 - jkaT2) + jkaT2;
+				}
+				else
+				{
+					float jkaTot;
+					const mdxaBone_t *jkaB = jkaBone;
+					tess.xyz[baseVertex][0] = jkaW * ( DotProduct( jkaB->matrix[0], v->vertCoords ) + jkaB->matrix[0][3] );
+					tess.xyz[baseVertex][1] = jkaW * ( DotProduct( jkaB->matrix[1], v->vertCoords ) + jkaB->matrix[1][3] );
+					tess.xyz[baseVertex][2] = jkaW * ( DotProduct( jkaB->matrix[2], v->vertCoords ) + jkaB->matrix[2][3] );
+					jkaTot = jkaW;
+					for (k = 1; k < iNumWeights - 1; k++)
+					{
+						jkaB = jkaBonePtrs[G2_GetVertBoneIndex( v, k )];
+						jkaW = G2_GetVertBoneWeightNotSlow( v, k );
+						jkaTot += jkaW;
+						tess.xyz[baseVertex][0] += jkaW * ( DotProduct( jkaB->matrix[0], v->vertCoords ) + jkaB->matrix[0][3] );
+						tess.xyz[baseVertex][1] += jkaW * ( DotProduct( jkaB->matrix[1], v->vertCoords ) + jkaB->matrix[1][3] );
+						tess.xyz[baseVertex][2] += jkaW * ( DotProduct( jkaB->matrix[2], v->vertCoords ) + jkaB->matrix[2][3] );
+					}
+					jkaB = jkaBonePtrs[G2_GetVertBoneIndex( v, k )];
+					jkaW = 1.0f - jkaTot;
+					tess.xyz[baseVertex][0] += jkaW * ( DotProduct( jkaB->matrix[0], v->vertCoords ) + jkaB->matrix[0][3] );
+					tess.xyz[baseVertex][1] += jkaW * ( DotProduct( jkaB->matrix[1], v->vertCoords ) + jkaB->matrix[1][3] );
+					tess.xyz[baseVertex][2] += jkaW * ( DotProduct( jkaB->matrix[2], v->vertCoords ) + jkaB->matrix[2][3] );
+				}
+			}
+
+			tess.texCoords[baseVertex][0][0] = pTexCoords[j].texCoords[0];
+			tess.texCoords[baseVertex][0][1] = pTexCoords[j].texCoords[1];
+		}
+	}
+	else
+	{
+#endif
 		float fTotalWeight;
 		float fBoneWeight;
 		float t1;
@@ -3075,6 +3267,15 @@ void RB_SurfaceGhoul( CRenderableSurface *surf )
 			tess.texCoords[baseVertex][0][0] = pTexCoords[j].texCoords[0];
 			tess.texCoords[baseVertex][0][1] = pTexCoords[j].texCoords[1];
 		}
+#ifdef __3DS__
+	}
+	if (jkaSkinSlot >= 0)
+	{
+		jkaG2SkinTicks[jkaSkinSlot] += svcGetSystemTick() - jkaSkinT0;
+		jkaG2SkinVerts[jkaSkinSlot] += numVerts;
+	}
+	// ==== end M3 PATCH 04 (skin timing + optimised path) ====
+#endif
 #if 0
 	}
 #endif
