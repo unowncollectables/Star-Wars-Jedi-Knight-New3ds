@@ -182,7 +182,7 @@ void jkaGLGetFloatv(GLenum pname, GLfloat *params)
     if (queryMatrix(pname, params, NULL, NULL)) return;
     switch (pname)
     {
-    case GL_MAX_TEXTURE_SIZE: params[0] = 256.0f; return;
+    case GL_MAX_TEXTURE_SIZE: params[0] = 512.0f; return; /* M4-5: was 256 — a layer policy cap, not a PICA limit; raised to 512, not the full 1024: the Azahar gate killed cap 1024 (menu path registered ~40 MB of level-0 pixels, mip chains exhausted the 48 MB linear heap, zone died pre-menu). See m4-5-impl.md §5. */
     case GL_MAX_ANISO_LIT: params[0] = 0.0f; return; /* anisotropy not advertised (audit 2e #3): honest 0 */
     default:
         jkaSetError(GL_INVALID_ENUM);
@@ -197,7 +197,7 @@ void jkaGLGetDoublev(GLenum pname, GLdouble *params)
     if (queryMatrix(pname, NULL, params, NULL)) return;
     switch (pname)
     {
-    case GL_MAX_TEXTURE_SIZE: params[0] = 256.0; return;
+    case GL_MAX_TEXTURE_SIZE: params[0] = 512.0; return; /* M4-5: raised 256 -> 512 (1024 gate-killed, see GetFloatv note) */
     default:
         jkaSetError(GL_INVALID_ENUM);
         JKA_LOG_ONCE("jkaGL: GetDoublev unsupported pname 0x%x", pname);
@@ -211,7 +211,7 @@ void jkaGLGetIntegerv(GLenum pname, GLint *params)
     if (queryMatrix(pname, NULL, NULL, params)) return;
     switch (pname)
     {
-    case GL_MAX_TEXTURE_SIZE:      params[0] = 256; return;
+    case GL_MAX_TEXTURE_SIZE:      params[0] = 512; return; /* M4-5: raised 256 -> 512 (1024 gate-killed, see GetFloatv note) */
     case GL_MAX_TEXTURE_UNITS_ARB: params[0] = JKA_MAX_UNITS; return;
     case GL_PACK_ALIGNMENT_LIT:    params[0] = 4; return; /* GL default; RB_ReadPixels depends on it (audit 2e #15) */
     case GL_ACTIVE_TEXTURE_ARB:    params[0] = (GLint)(GL_TEXTURE0_ARB + jkaState.activeUnit); return;
