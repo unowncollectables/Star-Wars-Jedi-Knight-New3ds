@@ -75,6 +75,18 @@ void M4_RunClient(void) {
 				HLog("M4 MENU REACHED state=CA_DISCONNECTED frames=%u fps=%.1f keyCatchers=0x%x",
 					 frames, ms ? (double)frames * 1000.0 / (double)ms : 0.0, catchers);
 				menuLogged = true;
+				/* M4-2 labels instrumentation (labels are OPEN — the
+				 * font path is exonerated; this is capture, not a fix):
+				 * arm the layer's one-shot CLIPLOG + STATELOG debug
+				 * arms exactly once, here at MENU REACHED, so the next
+				 * frames' submits — including any glyph StretchPic
+				 * submits — land in m4boot.log with clip coords and
+				 * the bound texture per unit. The arms are one-shot
+				 * by design (each clears on its first submit), which
+				 * is the disarm. */
+				jkaGLDebugArmClipLog();
+				jkaGLDebugArmStateLog();
+				HLog("M4 LABELS-PROBE ARMED: CLIPLOG+STATELOG one-shot armed at MENU REACHED — next submits (incl. any glyph StretchPic) captured with clip coords + bound texture");
 			} else if ((frames % 300) == 0) {
 				HLog("M4 watchdog: frames=%u state=%d keyCatchers=0x%x (menu condition not met yet)",
 					 frames, state, catchers);
@@ -96,11 +108,12 @@ void M4_RunClient(void) {
 			JkaGlSubmitStats ls;
 			jkaGLDebugGetSubmitStats(&ls);
 			jkaGLDebugResetSubmitStats();
-			HLog("M4 frames=%u elapsed=%llu ms fps=%.1f state=%d draws(submits w/g=%u/%u verts=%u fetchVerts=%u) layerFrames=%u", frames,
+			HLog("M4 frames=%u elapsed=%llu ms fps=%.1f state=%d draws(submits w/g=%u/%u verts=%u fetchVerts=%u) layerFrames=%u texSubApplied=%u texSubDropped=%u", frames,
 				 (unsigned long long)ms, ms ? (double)frames * 1000.0 / (double)ms : 0.0,
 				 M4_CLSState(), ls.submits[0], ls.submits[1],
 				 ls.verts[0] + ls.verts[1], ls.fetchVerts,
-				 jkaGL_PlatformFrameCount());
+				 jkaGL_PlatformFrameCount(),
+				 jkaGLDebugTexSubApplied(), jkaGLDebugTexSubDropped());
 		}
 	}
 

@@ -109,6 +109,12 @@ void jkaGLDebugSetSubmitClass(int cls);
 void jkaGLDebugGetSubmitStats(JkaGlSubmitStats *out);
 void jkaGLDebugResetSubmitStats(void);
 
+/* M4-2: TexSubImage2D counters for host frame reports — applied
+ * sub-uploads (merged + re-uploaded) and dropped ones (level != 0 /
+ * no retained CPU copy / bad format; each class log-once). */
+unsigned jkaGLDebugTexSubApplied(void);
+unsigned jkaGLDebugTexSubDropped(void);
+
 #ifdef __cplusplus
 }
 #endif

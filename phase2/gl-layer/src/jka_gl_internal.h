@@ -17,6 +17,20 @@
 #define JKA_MAX_UNITS   2
 #define JKA_TEX_SLOTS   4096   /* open-addressing texture table (names hashed) */
 
+/* M4-2 texture row flip (phase2/m4-2-impl.md): GL texture data is
+ * row 0 = top; the PICA sampler in this layer's present path reads
+ * it back vertically inverted, so when this macro is 1 the staging
+ * path in gl_texture.c reverses row order as data is staged for
+ * C3D_TexLoadImage (retained CPU copies stay in caller order).
+ * DEFAULT OFF: only the M4 build defines it (m4/Makefile +
+ * build-m4-2.sh pass -DJKA_GL_FLIP_UPLOAD_ROWS=1 to the layer);
+ * every harness build is bit-unaffected. The flip's scope
+ * (global vs cinematic-only) is NOT yet proven for the harness
+ * world — M4-2's hardware run is the discriminator. */
+#ifndef JKA_GL_FLIP_UPLOAD_ROWS
+#define JKA_GL_FLIP_UPLOAD_ROWS 0
+#endif
+
 /* Log once per call site (house rule: no silent no-ops; stubs log once). */
 #define JKA_PASTE_(a,b) a##b
 #define JKA_PASTE(a,b)  JKA_PASTE_(a,b)
@@ -102,6 +116,11 @@ void *jkaTexBoundC3D(int unit);                     /* C3D_Tex* or NULL (opaque)
 int   jkaTexBoundHasImage(int unit);
 GLuint jkaTexDebugBoundName(int unit);              /* Build 12 state log */
 int    jkaTexDebugBoundLevels(int unit);            /* allocated mip levels, -1 if none */
+/* M4-2: TexSubImage2D counters (gl_texture.c) — applied = merged
+ * into the retained CPU copy + full level-0 re-upload staged;
+ * dropped = level != 0, no CPU copy, or bad format (logged). */
+extern volatile unsigned int jkaGlTexSubApplied;
+extern volatile unsigned int jkaGlTexSubDropped;
 void   jkaTexReassert(int unit);                    /* Build 15: rewrite the bound texture's C3D_Tex GPU-visible fields from layer records (bind-time, in emitState) */
 void   jkaTexFloorLog(int unit, const char *when);  /* Build 15 FLOORLOG/TEXLIVE readback for watched textures 2097/2098 */
 

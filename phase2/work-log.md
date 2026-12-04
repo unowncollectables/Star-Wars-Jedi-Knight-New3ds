@@ -749,3 +749,79 @@ guest error). **Hardware verdict pending Nate's run** — P-B
 (≈40–48 s, diffuse-only) floor photo is the first honest floor
 test; FRAMET's indexedOpt on/off windows price the perf
 candidate.
+
+**Build 16 verdict (Nate's build16.log, Dec 4, 2026):** CLEAN
+RUN — LoadWorld done (17,540 ms), G2CHAR 3 of 3, LOADSTAGE
+16→100%, 1,463 frames, EXIT CLEAN, no FATAL/LEAK/DIFF in 1,707
+lines. NO floor photo this round — the eyes verdict is still
+open. Full verdict: hardware-verdict-build16.md. FLOOR
+(log-side): FLOORLOG pre == post == record for tex 2097 AND
+control 2098 at all 10 STATELOG sample points (P-A ×3, P-B ×3,
+P-C ×2, P-D ×2) — the Build 15 bind-time re-assert is a proven
+NO-OP on hardware (nothing disturbs the struct between upload
+and draw); TEXLIVE MATCH on all levels L0–L5 for both textures
+(2097 checksums identical to Build 15's run); STATELOG unit0
+tex2d=1 + texCoordArray=1 in 10/10 samples, ZERO tex2d=0 lines
+in the whole log — the LoadScreen tex2d regression is fixed on
+hardware, not just Azahar. Unit1 in P-B binds tex 2050 (the
+*whiteImage record-only item, not a suspect). STATELOG tptrs
+distinct in every sample (0x33a870 / 0x33c7b0) — the F3
+identical-tptr anomaly does not recur. Hunt state: every
+layer-controlled input (struct, memory, binds, enables, fetched
+tc ranges) verified correct at submit time on hardware; the
+sampled picture itself is undecided until Nate's photo — if it
+still shows static, m3-floorhunt-build15.md's decision-table
+row three fires (register-level / GPU-side sampling state
+beyond the C3D_Tex struct). PERF: the indexed candidate is
+PROVEN on hardware. Clean character windows (lvert(g)=23,925
+unchanged in all): indexedOpt ON (n=3) vs OFF (n=2) — wall
+61.07 vs 82.01 (−20.94), ghoul2 32.05 vs 55.55, g2flush 15.05
+vs 36.17 (−21.13), ldrawT 2.20 vs 14.75 (−12.55, beat the
+plan's price), lfetchT 9.03 vs 17.79 (−8.76; plan priced
+≈4.6–6 — per-unique cost ≈1.29 µs is the residual), lfetchUniq
+6,981 vs 24,899 at lfetchFast=100%. Vs Build 14 clean mean:
+wall 74.07 → 61.07 (−12.99; character view ≈16.4 fps vs ≈13.5).
+CONFOUND on record: r_g2SkinOpt flips in lockstep with
+indexedOpt, so the g2surf delta (−2.36) belongs to the skin
+A/B, not the indexed path — attribution is by section, not by
+window. UNEXPLAINED: present rose in ON windows (18.81 vs
+13.46, +5.35) — SYNCDRAW/GPU meter, view-dependent or real,
+this log cannot say; it clawed back ~a quarter of the CPU win.
+Pan floor unchanged (20.88 vs Build 14's 20.31).
+
+**M4-2 (tag M4BOOT2, UniqueId 0x4A4C1) — Dec 4, 2026:** the four
+convicted items from the M4-1 hardware-verdict investigation,
+nothing speculative. Full record: phase2/m4-2-impl.md. (1) Texture
+row flip implemented ONCE in the layer's staging path — new shared
+`uploadStagedLevel()` helper in gl_texture.c serves texBuild, the
+TexImage2D caller-mip path, and the TexSub re-upload; rows reversed
+at staging time only, CPU copies stay in caller order. Gated by
+`JKA_GL_FLIP_UPLOAD_ROWS` (default 0 in jka_gl_internal.h), defined
+ONLY by the M4 build (build-m4-2.sh passes it to the gl-layer make
+via the new empty-by-default `JKA_GL_EXTRA_CFLAGS`; m4/Makefile
+M4DEFS carries it too) — harness builds bit-unaffected; one init
+log line when compiled in. jkaClipRows/viewport/client code
+untouched. (2) TexSubImage2D implemented for real in gl_texture.c
+(stub removed from gl_stubs.c): merge into the retained level-0 CPU
+copy (partial rects OK), full level-0 re-upload through the staged
+C3D_TexLoadImage path; level != 0 / no copy = log-once + count +
+drop. Counters in the M4 frame report (`texSubApplied=`).
+(3) HLog serialised through a std::mutex (console + SD atomic per
+line). (4) Labels instrumentation ONLY (labels still open, font
+path exonerated): client_boot arms CLIPLOG+STATELOG one-shot at
+MENU REACHED with a `M4 LABELS-PROBE ARMED` marker.
+**Azahar verification (plain Azahar, CIA-install route, isolated
+scratch/azahar-m4, display :96): PASS all five gate criteria.**
+Run 1 (evidence-20261204-145702): Com_Init complete, MENU REACHED
+(frames=300), flip line at log line 6, probe captured a 4-vert
+full-screen quad (unit0 boundTex=2050, tc [0,1]²), ZERO stub
+lines, TexSubImage2D applied climbing to 4,920 / dropped=0 (frame
+reports 4575→4738→4902); START key missed (known focus quirk).
+Run 2 (evidence-20261204-150429): MENU REACHED again,
+texSubApplied=9367 dropped=0 at frame 9,485, START landed —
+`M4 EXIT requested frames=9493`, `GL layer shutdown done`,
+`JKA3DS tag=M4BOOT2 EXIT clean`. NO orientation verdict from
+Azahar (present path unreliable for orientation, per M4-1) —
+hardware decides via builds/test-card-m4-2.md: splash upright?
+video animating? yellow bar tracks video or frozen? labels
+visible? button text upright?

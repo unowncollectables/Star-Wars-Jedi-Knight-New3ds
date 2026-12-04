@@ -154,6 +154,9 @@ int jkaGL_PlatformInit(void)
     }
     jkaGL_Log("jkaGL: init ok — GL_VERSION=%s RENDERER=%s EXTENSIONS=%s MAX_TEXTURE_SIZE=256 MAX_TEXTURE_UNITS=2",
               jkaGLGetString(GL_VERSION), jkaGLGetString(GL_RENDERER), jkaGLGetString(GL_EXTENSIONS));
+#if JKA_GL_FLIP_UPLOAD_ROWS
+    jkaGL_Log("jkaGL: JKA_GL_FLIP_UPLOAD_ROWS=1 compiled in (M4-2): texture rows reversed at upload staging; CPU copies stay in caller order");
+#endif
     return 1;
 }
 

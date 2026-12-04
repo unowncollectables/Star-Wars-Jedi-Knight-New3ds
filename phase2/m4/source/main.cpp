@@ -19,7 +19,7 @@
 #include "jka_gl.h"
 #include "jka_gl_platform.h"
 
-#define BUILD_TAG "M4BOOT"
+#define BUILD_TAG "M4BOOT2"
 #define LOG_PATH "sdmc:/jka/m4boot.log"
 #define PORT_DIR "sdmc:/jka"
 #define EXPECTED_COMMIT_178 (186646528LL)
@@ -82,11 +82,11 @@ int main(int argc, char **argv) {
 
 	gfxInitDefault();
 	consoleInit(GFX_BOTTOM, NULL);
-	printf("JEDI KNIGHT 3DS - %s\nM4-1: real OpenJK client boot\n", BUILD_TAG);
+	printf("JEDI KNIGHT 3DS - %s\nM4-2: row flip + real TexSubImage2D\n", BUILD_TAG);
 
 	mkdir(PORT_DIR, 0777);
 	HLogOpen(LOG_PATH);
-	HLog("JKA3DS tag=%s rsf-SystemModeExt=178MB (M4-1 real client)", BUILD_TAG);
+	HLog("JKA3DS tag=%s rsf-SystemModeExt=178MB (M4-2 real client)", BUILD_TAG);
 
 	s32 mainPrio = 0x30;
 	svcGetThreadPriority(&mainPrio, CUR_THREAD_HANDLE);

@@ -412,6 +412,57 @@ static void swizzleLevel(unsigned char *dst, const unsigned char *src, int w, in
         }
 }
 
+/* M4-2: the ONE staging route every upload path shares (texBuild,
+ * TexImage2D caller levels, TexSubImage2D re-upload). Stages the
+ * finished level on the heap — swizzled into Morton layout when the
+ * level is at least one full tile — and hands it to
+ * C3D_TexLoadImage; texture memory is never written directly (file
+ * header rule). Records the staged FNV/bytes in the Build 15
+ * TEXLIVE record. When JKA_GL_FLIP_UPLOAD_ROWS is compiled in, the
+ * level's rows are reversed HERE, at staging time only: the source
+ * (the retained CPU copy / caller's converted buffer) stays in
+ * caller order, so every path that stages through this helper
+ * agrees on orientation. Returns 1 on success. */
+static int uploadStagedLevel(JkaTex *t, int level, const unsigned char *src, int w, int h)
+{
+    size_t bytes = (size_t)w * (size_t)h * (size_t)t->bpp;
+#ifdef JKA_HAVE_C3D
+    C3D_Tex *tex = (C3D_Tex*)t->c3dTex;
+    unsigned char *stage;
+    const unsigned char *eff = src;
+    unsigned char *flipped = NULL;
+    if (!tex) return 0;
+    stage = (unsigned char*)malloc(bytes ? bytes : 1);
+    if (!stage) { jkaSetError(GL_OUT_OF_MEMORY); jkaGL_Log("jkaGL: texture %u level %d: staging alloc failed", t->name, level); return 0; }
+#if JKA_GL_FLIP_UPLOAD_ROWS
+    if (h > 1 && bytes)
+    {
+        size_t row = (size_t)w * (size_t)t->bpp;
+        int y;
+        flipped = (unsigned char*)malloc(bytes);
+        if (flipped)
+        {
+            for (y = 0; y < h; y++)
+                memcpy(flipped + (size_t)y * row, src + (size_t)(h - 1 - y) * row, row);
+            eff = flipped;
+        }
+    }
+#endif
+    if (w >= 8 && h >= 8)
+        swizzleLevel(stage, eff, w, h, t->bpp);
+    else
+        memcpy(stage, eff, bytes); /* sub-tile level: raw copy, see status doc */
+    free(flipped);
+    if (level < 9) { t->lvlFnv[level] = texFnv1a(stage, bytes); t->lvlBytes[level] = bytes; } /* Build 15 TEXLIVE record */
+    C3D_TexLoadImage(tex, stage, GPU_TEXFACE_2D, level);
+    free(stage);
+    return 1;
+#else
+    (void)t; (void)level; (void)src; (void)w; (void)h; (void)bytes;
+    return 1;
+#endif
+}
+
 /* Box-downsample one level (RGBA8 or RGB565 linear) into malloc'd buffer. */
 static unsigned char *downsample(const unsigned char *src, int w, int h, int bpp)
 {
@@ -535,20 +586,12 @@ static int texBuild(JkaTex *t, int wantMips)
          * file header). TexLoadImage DMA-copies for VRAM textures and
          * memcpys for linear ones, so this is correct for both. */
         size_t bytes = (size_t)lw * lh * t->bpp;
-        unsigned char *stage = (unsigned char*)malloc(bytes ? bytes : 1);
-        if (!stage) { jkaSetError(GL_OUT_OF_MEMORY); jkaGL_Log("jkaGL: texture %u level %d: staging alloc failed", t->name, lvl); break; }
-        if (lw >= 8 && lh >= 8)
-            swizzleLevel(stage, levelSrc, lw, lh, t->bpp);
-        else
-            memcpy(stage, levelSrc, bytes); /* sub-tile level: raw copy, see status doc */
-        if (lvl < 9) { t->lvlFnv[lvl] = texFnv1a(stage, bytes); t->lvlBytes[lvl] = bytes; } /* Build 15 TEXLIVE record */
+        if (!uploadStagedLevel(t, lvl, levelSrc, lw, lh)) break;
         if (t->texsum && lvl == 0)
             jkaGL_Log("jkaGL TEXSUM tex=%u staged0=%08x bytes=%u",
-                      t->name, texFnv1a(stage, bytes), (unsigned)bytes);
+                      t->name, t->lvlFnv[0], (unsigned)bytes);
         jkaGL_Log("jkaGL: texture %u level %d: upload %u bytes (staged -> C3D_TexLoadImage)",
                   t->name, lvl, (unsigned)bytes);
-        C3D_TexLoadImage(tex, stage, GPU_TEXFACE_2D, lvl);
-        free(stage);
         if (lvl + 1 < levels)
         {
             owned = downsample(levelSrc, lw, lh, t->bpp);
@@ -665,19 +708,16 @@ void jkaGLTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei w
                 jkaGL_Log("jkaGL TEXSUM tex=%u caller%d=%08x bytes=%u",
                           t->name, level, texFnv1a(lin, (size_t)width * (size_t)height * (size_t)bpp),
                           (unsigned)((size_t)width * (size_t)height * (size_t)bpp));
-            /* Same rule as texBuild: stage the tiled level on the heap,
-             * upload via C3D_TexLoadImage — never write tex memory. */
+            /* Same rule as texBuild: stage the tiled level on the heap
+             * via the shared helper, upload via C3D_TexLoadImage —
+             * never write tex memory. (Build 15 TEXLIVE record:
+             * caller levels overwrite the layer-generated ones —
+             * uploadStagedLevel records them.) */
             {
                 size_t bytes = (size_t)width * height * bpp;
-                unsigned char *stage = (unsigned char*)malloc(bytes ? bytes : 1);
-                if (!stage) { free(lin); jkaSetError(GL_OUT_OF_MEMORY); return; }
-                if (width >= 8 && height >= 8) swizzleLevel(stage, lin, width, height, bpp);
-                else memcpy(stage, lin, bytes);
-                if (level < 9) { t->lvlFnv[level] = texFnv1a(stage, bytes); t->lvlBytes[level] = bytes; } /* Build 15 TEXLIVE record: caller levels overwrite the layer-generated ones */
+                if (!uploadStagedLevel(t, level, lin, width, height)) { free(lin); return; }
                 jkaGL_Log("jkaGL: texture %u level %d: upload %u bytes (staged -> C3D_TexLoadImage)",
                           t->name, level, (unsigned)bytes);
-                C3D_TexLoadImage(tex, stage, GPU_TEXFACE_2D, level);
-                free(stage);
             }
             C3D_TexFlush(tex);
             free(lin);
@@ -795,6 +835,93 @@ void jkaGLTexParameterfv(GLenum target, GLenum pname, const GLfloat *params)
 {
     if (!params) { jkaSetError(GL_INVALID_VALUE); return; }
     texParamCommon(target, pname, (GLint)params[0], params[0], 1);
+}
+
+/* ------------------------------------------------------------------ */
+/* TexSubImage2D (M4-2, real implementation — replaces the M4-1 stub  */
+/* in gl_stubs.c). Convicted caller class: the RoQ cinematic upload   */
+/* in rd-vanilla's tr_draw.cpp (RE_UploadCinematic / DrawCinematic),  */
+/* which re-uploads a full frame at level 0, same size, every frame;  */
+/* the stub dropped every frame after the first, freezing the menu    */
+/* background video on frame 1.                                       */
+/*                                                                    */
+/* Route: merge the incoming rect into the retained level-0 CPU copy  */
+/* (kept in caller order, GPU pixel format, padded POT dims), then    */
+/* re-upload the FULL level 0 through uploadStagedLevel — the shared  */
+/* staged C3D_TexLoadImage path. A sub-rect cannot be memcpy'd into   */
+/* texture memory: Morton tiling interleaves texels, and VRAM         */
+/* texture memory is CPU-read-only under the CIA RSF (file header).   */
+/* Full-level re-upload is the correct route and covers partial       */
+/* rects for free via the merge. Only level 0 is retained, so         */
+/* level != 0 (or no CPU copy / mismatched format) is log + count +   */
+/* drop, exactly as the stub behaved.                                 */
+/* ------------------------------------------------------------------ */
+volatile unsigned int jkaGlTexSubApplied = 0;
+volatile unsigned int jkaGlTexSubDropped = 0;
+
+unsigned jkaGLDebugTexSubApplied(void) { return jkaGlTexSubApplied; }
+unsigned jkaGLDebugTexSubDropped(void) { return jkaGlTexSubDropped; }
+
+void jkaGLTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
+                        GLsizei width, GLsizei height, GLenum format, GLenum type, const GLvoid *pixels)
+{
+    JkaTex *t;
+    unsigned char *conv;
+    int bpp = 4, is565 = 0, y;
+
+    if (target != GL_TEXTURE_2D)
+    { jkaSetError(GL_INVALID_ENUM); jkaGlTexSubDropped++; return; }
+    if (level != 0)
+    {
+        jkaGlTexSubDropped++;
+        JKA_LOG_ONCE("jkaGL: TexSubImage2D level %d dropped — only level 0 has a retained CPU copy (counted in jkaGlTexSubDropped)", (int)level);
+        return;
+    }
+    t = texFind(jkaTexBound[jkaState.activeUnit], 0);
+    if (!t || !t->hasImage || !t->cpuCopy)
+    {
+        jkaGlTexSubDropped++;
+        JKA_LOG_ONCE("jkaGL: TexSubImage2D dropped — bound texture has no retained CPU copy to merge into (counted)");
+        return;
+    }
+    if (!pixels || width <= 0 || height <= 0)
+    { jkaGlTexSubDropped++; return; }
+    if (xoffset < 0 || yoffset < 0 || xoffset + width > t->w || yoffset + height > t->h)
+    {
+        jkaGlTexSubDropped++;
+        jkaSetError(GL_INVALID_VALUE);
+        JKA_LOG_ONCE("jkaGL: TexSubImage2D rect (%d,%d %dx%d) outside texture %u level 0 (%dx%d); dropped (counted)",
+                     (int)xoffset, (int)yoffset, (int)width, (int)height, t->name, t->w, t->h);
+        return;
+    }
+    conv = convertPixels(width, height, format, type, pixels, &bpp, &is565, t->name);
+    if (!conv) { jkaGlTexSubDropped++; return; }
+    if (bpp != t->bpp)
+    {
+        free(conv);
+        jkaGlTexSubDropped++;
+        jkaSetError(GL_INVALID_OPERATION);
+        JKA_LOG_ONCE("jkaGL: TexSubImage2D format differs from texture %u level 0; dropped (counted)", t->name);
+        return;
+    }
+    /* Merge the rect into the retained CPU copy (caller order). */
+    for (y = 0; y < height; y++)
+        memcpy(t->cpuCopy + ((size_t)(yoffset + y) * (size_t)t->w + (size_t)xoffset) * (size_t)t->bpp,
+               conv + (size_t)y * (size_t)width * (size_t)t->bpp,
+               (size_t)width * (size_t)t->bpp);
+    free(conv);
+    /* Re-upload the full level 0 through the shared staged path
+     * (row flip, when compiled in, applies here exactly as on every
+     * other upload — the CPU copy above stays in caller order). */
+    if (!uploadStagedLevel(t, 0, t->cpuCopy, t->w, t->h))
+    { jkaGlTexSubDropped++; return; }
+#ifdef JKA_HAVE_C3D
+    if (t->c3dTex) C3D_TexFlush((C3D_Tex*)t->c3dTex);
+#endif
+    jkaGlTexSubApplied++;
+    if ((jkaGlTexSubApplied % 120) == 0)
+        jkaGL_Log("jkaGL: TexSubImage2D applied=%u dropped=%u (level-0 merge + full-level re-upload)",
+                  jkaGlTexSubApplied, jkaGlTexSubDropped);
 }
 
 void jkaGLDeleteTextures(GLsizei n, const GLuint *textures)

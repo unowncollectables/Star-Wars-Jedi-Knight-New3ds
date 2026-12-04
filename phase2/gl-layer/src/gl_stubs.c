@@ -78,19 +78,11 @@ void jkaGLReadPixels(GLint x, GLint y, GLsizei width, GLsizei height,
 
 /* ------------------------------------------------------------------ */
 /* CopyTex* (§2.5): framebuffer-to-texture copies are M4 work.         */
-/* TexSubImage2D (§2.5): tiled sub-uploads are M4 (videomap hookup).   */
-/* All stub-logged with call counters.                                 */
+/* TexSubImage2D is NO LONGER here: M4-2 implemented it for real in   */
+/* gl_texture.c (merge into the retained CPU copy + full level-0      */
+/* re-upload through the staged C3D_TexLoadImage path).               */
 /* ------------------------------------------------------------------ */
-static unsigned jkaTexSubCount, jkaCopyTexCount, jkaCopyTexSubCount;
-
-void jkaGLTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
-                        GLsizei width, GLsizei height, GLenum format, GLenum type, const GLvoid *pixels)
-{
-    (void)target; (void)level; (void)xoffset; (void)yoffset;
-    (void)width; (void)height; (void)format; (void)type; (void)pixels;
-    jkaTexSubCount++;
-    JKA_LOG_ONCE("jkaGL: TexSubImage2D: STUB-LOGGED (M4, videomap/RoQ hookup); sub-upload dropped, counted");
-}
+static unsigned jkaCopyTexCount, jkaCopyTexSubCount;
 
 void jkaGLCopyTexImage2D(GLenum target, GLint level, GLenum internalformat,
                          GLint x, GLint y, GLsizei width, GLsizei height, GLint border)

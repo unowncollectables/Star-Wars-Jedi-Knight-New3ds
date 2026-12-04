@@ -17,8 +17,11 @@ PICASSO := $(DEVKITPRO)/tools/bin/picasso
 BIN2S   := $(DEVKITPRO)/tools/bin/bin2s
 
 ARCH    := -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
+# JKA_GL_EXTRA_CFLAGS: opt-in defines from the consuming build
+# (e.g. build-m4-2.sh passes -DJKA_GL_FLIP_UPLOAD_ROWS=1). Empty by
+# default — harness builds are bit-unaffected.
 CFLAGS  := -O2 -Wall -Wextra -mword-relocations -ffunction-sections \
-           $(ARCH) -D__3DS__ \
+           $(ARCH) -D__3DS__ $(JKA_GL_EXTRA_CFLAGS) \
            -Iinclude -Isrc -Ibuild -I$(DEVKITPRO)/libctru/include
 
 BUILD   := build

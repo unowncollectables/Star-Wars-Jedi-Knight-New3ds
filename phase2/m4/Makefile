@@ -15,17 +15,21 @@ include $(DEVKITARM)/3ds_rules
 # patched) on the clean-room GL layer + platform3ds/ (the 11 seams).
 OJ		:=	$(HOME)/workspace/research_notes/jedi-knight-deep/round2/downloads/OpenJK
 GLDIR		:=	$(TOPDIR)/../gl-layer
-TARGET		:=	jka3ds_m4boot
+TARGET		:=	jka3ds_m4boot2
 BUILD		:=	build
 SOURCES		:=	source platform3ds code/client code/qcommon code/server code/ui code/game code/mp3code sharedsys sharedq safeq minizip rd-vanilla rd-common
 INCLUDES	:=	$(TOPDIR)/platform3ds/include $(GLDIR)/include $(TOPDIR)/rd-vanilla $(TOPDIR) $(TOPDIR)/code $(TOPDIR)/generated $(OJ)/shared $(OJ)/shared/sys $(OJ)/code $(OJ)/code/qcommon $(OJ)/shared/qcommon $(OJ)/code/rd-common $(OJ)/lib/gsl-lite/include $(OJ)/lib/minizip/include $(OJ)/lib/minizip/include/minizip $(OJ)/lib
-APP_TITLE	:= Jedi Knight 3DS M4BOOT
-APP_DESCRIPTION	:= M4-1: real OpenJK client boot to main menu (rd-vanilla + clean-room GL)
+APP_TITLE	:= Jedi Knight 3DS M4BOOT2
+APP_DESCRIPTION	:= M4-2: texture row flip + real TexSubImage2D (cinematics animate) on the real OpenJK client
 APP_AUTHOR	:= Ghost (for Nate)
 
 ARCH	:=	-march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
 # -fpermissive: pre-existing MSVC-isms in upstream (see m2/Makefile).
-M4DEFS	:=	-D__3DS__ -DFINAL_BUILD -DRENDERER -D_JK2EXE -include $(TOPDIR)/source/m4_prefix.h
+# M4-2: JKA_GL_FLIP_UPLOAD_ROWS=1 is defined ONLY by this M4 build
+# (build-m4-2.sh passes the same define to the gl-layer make, which
+# is where the macro is consumed). Harness builds never define it,
+# so the layer's default (0) keeps them bit-unaffected.
+M4DEFS	:=	-D__3DS__ -DFINAL_BUILD -DRENDERER -D_JK2EXE -DJKA_GL_FLIP_UPLOAD_ROWS=1 -include $(TOPDIR)/source/m4_prefix.h
 CFLAGS	:=	-g -Wall -O2 -mword-relocations -ffunction-sections $(ARCH) $(INCLUDE) $(M4DEFS)
 # Engine TUs build WITH exceptions (stock Com_Error throws int through
 # Com_Init/Com_Frame). Renderer TUs (rd-vanilla/rd-common) and the
