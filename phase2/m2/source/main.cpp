@@ -1,10 +1,10 @@
 /*
- * Jedi Knight 3DS — Build 10 (M3: Ghoul2 characters in the world)
+ * Jedi Knight 3DS — Build 11 (M3 + the world-load stack fix)
  *
- * Build 8's harness (OpenJK rd-vanilla on our clean-room GL layer,
- * retail academy5 loaded by the engine's own BSP loader) plus real
+ * Build 10's M3 harness (OpenJK rd-vanilla on our clean-room GL
+ * layer, retail academy5 loaded by the engine's own BSP loader, real
  * Ghoul2 character models standing in the world, created through the
- * engine's own G2 API (source/g2chars.cpp):
+ * engine's own G2 API — source/g2chars.cpp):
  *
  *   Kyle  — at his real academy5 NPC_Kyle spawn (-1372 -1112 672, yaw 90)
  *   Luke  — at his real academy5 NPC_Luke spawn (-1392 -1104 673, yaw 270)
@@ -21,10 +21,29 @@
  * the 10 s summaries alternate r_g2SkinOpt 1/0 so one log A/Bs
  * optimised vs stock skinning on identical content.
  *
+ * Build 11 changes (crash-analysis-build10.md): Builds 8 AND 10 died
+ * at the identical instruction — the prologue push of
+ * RB_ExecuteRenderCommands, called from R_LoadLightmaps
+ * (tr_bsp.cpp:200) during LoadWorld — a main-thread STACK OVERFLOW:
+ * R_LoadLightmaps alone carries a 65,636-byte frame (its
+ * image[LIGHTMAP_SIZE*LIGHTMAP_SIZE*4] local), and the load/render
+ * path nests worse (ParseMesh 81,920 B; R_SubdividePatchToGrid
+ * ~339 KB). The RSF's StackSize 0x40000 does not govern the stack
+ * these runs actually got. Fix: the whole engine run (RunBuild)
+ * executes on a dedicated worker thread with a 1 MiB stack
+ * (threadCreate allocates it from the heap — honoured identically
+ * for CIA and .3dsx); the main thread only pumps aptMainLoop and
+ * forwards an exit request. STACK log lines record the worker's SP
+ * at entry and around LoadWorld so the next log states the stack
+ * facts empirically. Also fixed: FindSpawn now scans the whole
+ * enclosing entity block — academy5's info_player_start lists
+ * "classname" LAST, so the old classname→'}' scan could never see
+ * its "origin" key (hence Build 10's "SPAWN none found").
+ *
  * House style: build number on log line 1, flush-per-line SD log,
  * HOME suspend survival, START to exit, clean-exit line.
  *
- * Log: sdmc:/jka/build10.log
+ * Log: sdmc:/jka/build11.log
  */
 #include <3ds.h>
 #include <stdio.h>
@@ -47,9 +66,9 @@
 
 extern "C" refexport_t *QDECL GetRefAPI(int apiVersion, refimport_t *refimp);
 
-#define BUILD_NUMBER 10
-#define BUILD_TAG "JKP2-M3GHOUL2-178"
-#define LOG_PATH "sdmc:/jka/build10.log"
+#define BUILD_NUMBER 11
+#define BUILD_TAG "JKP2-M3STACKFIX-178"
+#define LOG_PATH "sdmc:/jka/build11.log"
 #define PORT_DIR "sdmc:/jka"
 #define BASE_DIR "sdmc:/jka/base"
 #define EXPECTED_COMMIT_178 (186646528LL)
@@ -72,6 +91,13 @@ u32 __ctru_linear_heap_size = 48 * 1024 * 1024;
 static refexport_t *re = NULL;
 static refimport_t g_ri; /* the renderer's own global `ri` gets a copy of this in GetRefAPI */
 
+/* Build 11 worker-thread plumbing: the engine runs on a dedicated
+ * 1 MiB-stack thread (see the header comment); the main thread pumps
+ * aptMainLoop and sets g_exitRequested when the system asks the app
+ * to quit (HOME-menu close). The worker polls it once per frame. */
+static volatile bool g_exitRequested = false;
+static volatile bool g_workerDone = false;
+
 /* ------------------------------------------------------------------ */
 /* BSP spawn / vis extraction (harness camera scripting only — the    */
 /* engine's own loader does the real work in RE_LoadWorldMap)         */
@@ -83,13 +109,20 @@ static bool FindSpawn(const byte *bsp, int bspLen, vec3_t origin, float *yaw) {
   int len = (int)hdr->lumps[LUMP_ENTITIES].filelen;
   if (ofs <= 0 || len <= 0 || ofs + len > bspLen) return false;
   std::string ents((const char *)bsp + ofs, (size_t)len);
-  /* find a spawn entity block, then its origin/angle keys */
+  /* find a spawn entity block, then its origin/angle keys. The block
+   * is the WHOLE enclosing { ... }: key order in retail entity text
+   * is arbitrary — academy5's info_player_start lists "classname"
+   * LAST (after target/angle/origin), so scanning classname→'}'
+   * (Build 10) structurally cannot see the "origin" key. Scan back
+   * to the '{' that opens the block and forward to its '}'. */
   const char *classes[] = {"info_player_deathmatch", "info_player_start", "info_player_coop", NULL};
   for (int c = 0; classes[c]; c++) {
     size_t pos = ents.find(classes[c]);
     if (pos == std::string::npos) continue;
+    size_t blockStart = ents.rfind('{', pos);
     size_t blockEnd = ents.find('}', pos);
-    std::string block = ents.substr(pos, blockEnd == std::string::npos ? std::string::npos : blockEnd - pos);
+    if (blockStart == std::string::npos || blockEnd == std::string::npos) continue;
+    std::string block = ents.substr(blockStart, blockEnd - blockStart);
     float ox = 0, oy = 0, oz = 0, ang = 0;
     bool haveOrigin = false;
     size_t op = block.find("\"origin\"");
@@ -181,6 +214,11 @@ static void RunBuild(void) {
   if (!haveSpawn) HLog("SPAWN none found — camera at origin (0 0 64), expect a poor view");
 
   /* --- load the world with the engine's own loader --- */
+  {
+    volatile char spMark;
+    HLog("STACK sp before LoadWorld ~0x%08x (worker thread, 1 MiB stack)",
+         (unsigned)(uintptr_t)&spMark);
+  }
   HLog("LOAD RegisterMedia_LevelLoadBegin(%s)", M2_MAP_NAME);
   re->RegisterMedia_LevelLoadBegin(M2_MAP_NAME, eForceReload_NOTHING, qfalse);
   u64 loadT0 = osGetTime();
@@ -231,7 +269,7 @@ static void RunBuild(void) {
   int skinOptMode = 1; /* r_g2SkinOpt value active during the current summary window */
   bool speedsOn = true;
 
-  while (aptMainLoop()) {
+  while (!g_exitRequested) { /* main thread pumps aptMainLoop (see main) */
     hidScanInput();
     if (hidKeysDown() & KEY_START) break;
 
@@ -313,16 +351,16 @@ static void RunBuild(void) {
   jkaGL_PlatformShutdown();
 }
 
-int main(int argc, char **argv) {
-  (void)argc; (void)argv;
-
-  gfxInitDefault();
-  consoleInit(GFX_BOTTOM, NULL);
-  printf("JEDI KNIGHT 3DS - BUILD %d\n%s M3 Ghoul2 characters in the world\n", BUILD_NUMBER, BUILD_TAG);
-
-  mkdir(PORT_DIR, 0777);
-  HLogOpen(LOG_PATH);
-  HLog("JKA3DS BUILD %d tag=%s rsf-SystemModeExt=178MB", BUILD_NUMBER, BUILD_TAG);
+/* The whole engine run, on the worker thread (Build 11). The
+ * setjmp recovery stays in this function so a renderer longjmp
+ * lands in the thread that armed it. */
+static void WorkerMain(void *arg) {
+  (void)arg;
+  {
+    volatile char spMark;
+    HLog("STACK worker entry sp ~0x%08x, stack size = 1 MiB (threadCreate)",
+         (unsigned)(uintptr_t)&spMark);
+  }
 
   bool isN3DS = false;
   APT_CheckNew3DS(&isN3DS);
@@ -346,6 +384,38 @@ int main(int argc, char **argv) {
   } else {
     g_riJumpArmed = false;
     HLog("FATAL (renderer error, recovered): the run ended on a renderer error, not a crash — see the RI-ERROR / COM-ERROR line above for the cause.");
+  }
+
+  g_workerDone = true;
+}
+
+int main(int argc, char **argv) {
+  (void)argc; (void)argv;
+
+  gfxInitDefault();
+  consoleInit(GFX_BOTTOM, NULL);
+  printf("JEDI KNIGHT 3DS - BUILD %d\n%s M3 Ghoul2 characters in the world\n", BUILD_NUMBER, BUILD_TAG);
+
+  mkdir(PORT_DIR, 0777);
+  HLogOpen(LOG_PATH);
+  HLog("JKA3DS BUILD %d tag=%s rsf-SystemModeExt=178MB", BUILD_NUMBER, BUILD_TAG);
+
+  /* Build 11: engine on a 1 MiB-stack worker thread (the main-thread
+   * stack overflowed in the world load path — crash-analysis-
+   * build10.md). Main thread only pumps APT and forwards quit. */
+  s32 mainPrio = 0x30;
+  svcGetThreadPriority(&mainPrio, CUR_THREAD_HANDLE);
+  Thread worker = threadCreate(WorkerMain, NULL, 1024 * 1024, mainPrio, -2, false);
+  if (!worker) {
+    HLog("FATAL: threadCreate(1 MiB stack) failed — running on the main thread as a last resort (load path may overflow again)");
+    WorkerMain(NULL);
+  } else {
+    while (!g_workerDone) {
+      if (!aptMainLoop()) g_exitRequested = true;
+      svcSleepThread(10000000ULL); /* 10 ms */
+    }
+    threadJoin(worker, U64_MAX);
+    threadFree(worker);
   }
 
   HLog("JKA3DS BUILD %d tag=%s EXIT clean", BUILD_NUMBER, BUILD_TAG);

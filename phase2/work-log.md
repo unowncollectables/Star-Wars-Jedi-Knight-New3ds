@@ -511,3 +511,46 @@ builds/test-card-build10.md. **Hardware verdict pending Nate's run** —
 eyes: trio visible/recognisable, feet planted, model textures sane;
 log: G2CHAR created ×3, G2ANIM line, G2COST per character in both
 skinopt modes, clean exit.
+
+---
+
+## Build 10 crash → Build 11: shared world-load stack overflow (Dec 4, 2026)
+
+Build 10 died after `LOAD RegisterMedia_LevelLoadBegin(academy5)`
+(build10.log + crash_dump_00000024.dmp). **Nate's correction: Build
+8 crashed the same way, unreported** — its dump
+(crash_dump_00000023.dmp, title JK08 verified in-dump) was uploaded
+and symbolicated. **Both dumps are the same fault in every
+particular**: PC = `RB_ExecuteRenderCommands` entry (tr_backend.cpp
+:1604), faulting instruction its prologue `push {r4–r9, sl, lr}`;
+LR = return into `R_LoadLightmaps` after `bl
+R_IssuePendingRenderCommands` (tr_bsp.cpp:200); DFSR 0x805 (write,
+translation fault); FAR = SP − 0x20. Full analysis:
+`crash-analysis-build10.md`.
+
+**Mechanism:** `R_LoadLightmaps` carries a 65,636-byte frame
+(`byte image[LIGHTMAP_SIZE*LIGHTMAP_SIZE*4]` local). Its prologue
+drops SP ~64 KB without a store; the next callee's push is the
+first store into the unmapped page below the stack. The RSF's
+`StackSize: 0x40000` is present in the CIAs' exheaders yet plainly
+does not govern the stack these runs got (usable main-thread stack
+is on the order of tens of KB). Frame census of the whole path:
+R_SubdividePatchToGrid ~339 KB, ParseMesh 81,920 B, LoadLightmaps
+65,636 B — worst nested chain ≈ 425 KB. The world has **never**
+loaded on hardware (Build 7 died earlier, in R_InitShaders).
+**Bonus bug, proven offline against the retail BSP:** FindSpawn
+scanned classname→'}' for "origin", but academy5's
+info_player_start lists "classname" LAST — the spawn was
+unfindable by construction (Build 10's "SPAWN none found").
+
+**Build 11** (tag JKP2-M3STACKFIX-178, CTR-P-JK11 /
+0004000004A4BA00, verified in-file): harness-only fix — the engine
+run moves to a worker thread with a **1 MiB stack** (threadCreate;
+main thread pumps aptMainLoop and forwards quit; setjmp recovery
+inside the worker), STACK watermark lines bracket the load,
+FindSpawn scans the whole enclosing entity block. M3 content
+unchanged (Kyle/Luke/Reborn, PATCH 04 A/B, G2COST). Card:
+builds/test-card-build11.md. **Hardware verdict pending Nate's
+run** — the log must show `LOAD LoadWorld(...) done` (never yet
+printed), `SPAWN info_player_start at (-1408 272 728) angle 270`,
+`G2CHAR created 3 of 3`, G2COST in both skin modes, clean EXIT.
