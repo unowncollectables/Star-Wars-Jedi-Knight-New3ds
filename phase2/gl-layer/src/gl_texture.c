@@ -52,7 +52,21 @@ typedef struct
     size_t         cpuCopyBytes;
     int            boundUnit; /* -1 when not bound */
     int            allocLevels; /* mip levels allocated by texBuild (Build 12 instrumentation) */
+    int            texsum; /* Build 13: this texture is in the TEXSUM gate (content checksums logged) */
 } JkaTex;
+
+/* Build 13 TEXSUM (m3 noise hunt): FNV-1a 32 over a byte buffer — the
+ * same hash family the renderer's LIGHTMAPDUMP uses, so device lines
+ * and host-side checksums (phase2/scratch/noise-hostcheck) compare
+ * directly. */
+static unsigned texFnv1a(const unsigned char *p, size_t n)
+{
+    unsigned h = 2166136261u;
+    size_t i;
+    for (i = 0; i < n; i++) { h ^= p[i]; h *= 16777619u; }
+    return h;
+}
+static int jkaTexsumGate = 0; /* textures admitted so far (cap 20) */
 
 static JkaTex  jkaTexTable[JKA_TEX_SLOTS];
 static GLuint  jkaTexBound[JKA_MAX_UNITS];
@@ -168,12 +182,19 @@ static unsigned char *convertPixels(GLsizei w, GLsizei h, GLenum format, GLenum 
         int srcBpp = (format == GL_RGB) ? 3 : 4;
         dst = (unsigned char*)malloc(n * 4);
         if (!dst) { jkaSetError(GL_OUT_OF_MEMORY); return NULL; }
+        /* Build 13 fix (PROVEN, m3-noise-hostcheck.md): PICA200
+         * GPU_RGBA8 texels are stored [A,B,G,R] in memory (Azahar/
+         * Citra DecodeRGBA8), NOT GL's [R,G,B,A]. Passing GL order
+         * through made every texel read R=stored-alpha (255: the red
+         * smear), G<->B swapped, A=red channel (per-texel alpha
+         * speckle). Emit the reversed order. The RGB565 branch below
+         * is unaffected (PICA RGB565 bit layout matches GL 565). */
         for (i = 0; i < n; i++)
         {
-            dst[i*4+0] = src[i*srcBpp+0];
-            dst[i*4+1] = src[i*srcBpp+1];
-            dst[i*4+2] = src[i*srcBpp+2];
-            dst[i*4+3] = (srcBpp == 4) ? src[i*4+3] : 255;
+            dst[i*4+0] = (srcBpp == 4) ? src[i*4+3] : 255; /* A */
+            dst[i*4+1] = src[i*srcBpp+2];                  /* B */
+            dst[i*4+2] = src[i*srcBpp+1];                  /* G */
+            dst[i*4+3] = src[i*srcBpp+0];                  /* R */
         }
         *outBpp = 4; *out565 = 0;
         return dst;
@@ -194,17 +215,19 @@ static unsigned char *convertPixels(GLsizei w, GLsizei h, GLenum format, GLenum 
         for (i = 0; i < n; i++)
         {
             unsigned v = s16[i];
+            /* Same Build 13 byte-order fix as the byte branch above:
+             * output texels are [A,B,G,R] in memory. */
             if (type == GL_UNSIGNED_SHORT_5_5_5_1)
             {
-                dst[i*4+0] = (unsigned char)(((v >> 11) & 0x1F) * 255 / 31);
-                dst[i*4+1] = (unsigned char)(((v >> 6) & 0x1F) * 255 / 31);
-                dst[i*4+2] = (unsigned char)(((v >> 1) & 0x1F) * 255 / 31);
-                dst[i*4+3] = (v & 1) ? 255 : 0;
+                dst[i*4+0] = (v & 1) ? 255 : 0;                                    /* A */
+                dst[i*4+1] = (unsigned char)(((v >> 1) & 0x1F) * 255 / 31);        /* B */
+                dst[i*4+2] = (unsigned char)(((v >> 6) & 0x1F) * 255 / 31);        /* G */
+                dst[i*4+3] = (unsigned char)(((v >> 11) & 0x1F) * 255 / 31);       /* R */
             } else {
-                dst[i*4+0] = (unsigned char)(((v >> 12) & 0xF) * 17);
-                dst[i*4+1] = (unsigned char)(((v >> 8) & 0xF) * 17);
-                dst[i*4+2] = (unsigned char)(((v >> 4) & 0xF) * 17);
-                dst[i*4+3] = (unsigned char)((v & 0xF) * 17);
+                dst[i*4+0] = (unsigned char)((v & 0xF) * 17);                      /* A */
+                dst[i*4+1] = (unsigned char)(((v >> 4) & 0xF) * 17);              /* B */
+                dst[i*4+2] = (unsigned char)(((v >> 8) & 0xF) * 17);              /* G */
+                dst[i*4+3] = (unsigned char)(((v >> 12) & 0xF) * 17);             /* R */
             }
         }
         *outBpp = 4; *out565 = 0;
@@ -380,6 +403,9 @@ static int texBuild(JkaTex *t, int wantMips)
             swizzleLevel(stage, levelSrc, lw, lh, t->bpp);
         else
             memcpy(stage, levelSrc, bytes); /* sub-tile level: raw copy, see status doc */
+        if (t->texsum && lvl == 0)
+            jkaGL_Log("jkaGL TEXSUM tex=%u staged0=%08x bytes=%u",
+                      t->name, texFnv1a(stage, bytes), (unsigned)bytes);
         jkaGL_Log("jkaGL: texture %u level %d: upload %u bytes (staged -> C3D_TexLoadImage)",
                   t->name, lvl, (unsigned)bytes);
         C3D_TexLoadImage(tex, stage, GPU_TEXFACE_2D, lvl);
@@ -490,6 +516,13 @@ void jkaGLTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei w
             }
             if (!lin) { if (pixels) return; }
             if (bpp != t->bpp) { free(lin); jkaSetError(GL_INVALID_OPERATION); jkaGL_Log("jkaGL: texture %u level %d format differs from level 0", t->name, level); return; }
+            /* Build 13 TEXSUM: the renderer's own level-1 buffer for a
+             * gated texture — separates "renderer chain content" from
+             * the layer-generated chain that texBuild uploaded first. */
+            if (t->texsum && level == 1 && lin)
+                jkaGL_Log("jkaGL TEXSUM tex=%u caller1=%08x bytes=%u",
+                          t->name, texFnv1a(lin, (size_t)width * (size_t)height * (size_t)bpp),
+                          (unsigned)((size_t)width * (size_t)height * (size_t)bpp));
             /* Same rule as texBuild: stage the tiled level on the heap,
              * upload via C3D_TexLoadImage — never write tex memory. */
             {
@@ -523,6 +556,21 @@ void jkaGLTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei w
     } else {
         linear = convertPixels(width, height, format, type, pixels, &bpp, &is565, t->name);
         if (!linear) return;
+    }
+
+    /* Build 13 TEXSUM gate: the first 20 textures whose level 0 is at
+     * least 128 in both dims (the world diffuse family; defaults and
+     * lightmaps are created earlier/smaller and mostly fall outside).
+     * conv = checksum of the converted linear buffer (post-convertPixels,
+     * pre-pad) — comparable against a host decode of the same image run
+     * through the same conversion (phase2/m3-noise-hostcheck.md). */
+    if (pixels && width >= 128 && height >= 128 && jkaTexsumGate < 20)
+    {
+        t->texsum = 1;
+        jkaTexsumGate++;
+        jkaGL_Log("jkaGL TEXSUM tex=%u %dx%d fmt=0x%x type=0x%x conv=%08x",
+                  t->name, (int)width, (int)height, format, type,
+                  texFnv1a(linear, (size_t)width * (size_t)height * (size_t)bpp));
     }
 
     pw = width; ph = height;

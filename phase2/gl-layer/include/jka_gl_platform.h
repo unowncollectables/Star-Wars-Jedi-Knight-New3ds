@@ -52,6 +52,24 @@ void jkaGLDebugArmStateLog(void);
 void jkaGLDebugSetTcSwap(int swap);
 int  jkaGLDebugTcSwap(void);
 
+/* Build 13 (Lane B, m3-ghoul2-flush-audit.md): jkaBackend_Submit
+ * instrumentation — per-class (0 = world/other, 1 = ghoul2, set via
+ * jkaGLDebugSetSubmitClass) submit / emitState / vertex counters and
+ * emitState-vs-drawChunks tick accumulators. Pure counters; the
+ * getter copies a consistent-enough snapshot for log lines. */
+typedef struct
+{
+    unsigned long long emitTicks;
+    unsigned long long drawTicks;
+    unsigned int submits[2];
+    unsigned int emits[2];
+    unsigned int verts[2];
+} JkaGlSubmitStats;
+
+void jkaGLDebugSetSubmitClass(int cls);
+void jkaGLDebugGetSubmitStats(JkaGlSubmitStats *out);
+void jkaGLDebugResetSubmitStats(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -1,5 +1,35 @@
 /*
- * Jedi Knight 3DS — Build 12 (M3 + red-smear ladder + FRAMET)
+ * Jedi Knight 3DS — Build 13 (M3 noise + flush fixes)
+ *
+ * Build 13 changes (m3-noise-hostcheck.md, m3-ghoul2-flush-audit.md):
+ * Build 12's ladder ran and the mip fix did NOT cure the picture
+ * (geometry right, surfaces sampling as static noise; FRAMET priced
+ * the NPC-view frame's missing ~110 ms inside the Ghoul2 section).
+ * Four parallel lanes produced THREE proven fixes, all in this build:
+ *  (1) TEXTURE BYTE ORDER (Lane A, host-proven against the Azahar
+ *      spec): PICA200 GPU_RGBA8 texels are [A,B,G,R] in memory; the
+ *      layer fed GL [R,G,B,A] — every texel read R=255 (the red
+ *      smear), G/B swapped, A=red channel. convertPixels now emits
+ *      the reversed order (gl_texture.c).
+ *  (2) STALE TEXTURE BINDS (Lane B side finding, source-proven):
+ *      bound-texture names live outside JkaState, so the submit
+ *      state-diff could not see texture-only changes and emitState
+ *      (the only C3D_TexBind caller) was skipped — draws sampled the
+ *      previous texture. The change test now includes both units'
+ *      bound names (gl_core.c).
+ *  (3) SUBMIT STORM (Lane B, source+data-proven): without
+ *      GL_EXT_compiled_vertex_array the renderer resolves to the
+ *      strip path, whose continuation rate on the real .glm triangle
+ *      lists is ZERO — one 3-vert layer submit per triangle
+ *      (~7-8k/frame on Ghoul2, ~10-16 us each = the missing ~110 ms).
+ *      The extension is now advertised (layer + harness gate), so
+ *      R_DrawElements issues one DrawElements per stage.
+ * INSTRUMENTED: TEXSUM texture-content checksums (first 20 textures
+ * >=128x128: converted / staged / caller-level-1 FNV-1a), FRAMET
+ * Ghoul2 sub-sections (g2surf/g2flush/wflush + layer submit census
+ * lsub/lemit/lvert/lemitT/ldrawT), and the Build 12 ladder is
+ * retained unchanged for phase attribution (P-A..P-D, 8 s each).
+ * Log path corrected: Build 12 still wrote build11.log.
  *
  * Build 12 changes (m3-redsmear-audit.md, m3-framecost-audit.md):
  * Build 11 rendered the world WRONG (Nate: "red smeared texture on
@@ -57,7 +87,7 @@
  * House style: build number on log line 1, flush-per-line SD log,
  * HOME suspend survival, START to exit, clean-exit line.
  *
- * Log: sdmc:/jka/build11.log
+ * Log: sdmc:/jka/build13.log
  */
 #include <3ds.h>
 #include <stdio.h>
@@ -81,9 +111,9 @@
 
 extern "C" refexport_t *QDECL GetRefAPI(int apiVersion, refimport_t *refimp);
 
-#define BUILD_NUMBER 12
-#define BUILD_TAG "JKP2-M3LADDER-178"
-#define LOG_PATH "sdmc:/jka/build11.log"
+#define BUILD_NUMBER 13
+#define BUILD_TAG "JKP2-M3DIAG-178"
+#define LOG_PATH "sdmc:/jka/build13.log"
 #define PORT_DIR "sdmc:/jka"
 #define BASE_DIR "sdmc:/jka/base"
 #define EXPECTED_COMMIT_178 (186646528LL)
@@ -399,13 +429,31 @@ static void RunBuild(void) {
           double sum = 0;
           for (int s = 0; s < JKA_FT_N; s++) {
             sec[s] = (double)jkaFtTicks[s] / 268123.480 / wf;
-            sum += sec[s];
+            /* Build 13: G2SURF/G2FLUSH/WFLUSH are sub-sections of
+             * the GHOUL2/WORLD intervals — excluded from the resid
+             * sum so resid keeps its Build 12 meaning. */
+            if (s < JKA_FT_G2SURF) sum += sec[s];
           }
-          HLog("FRAMET win=%df wall=%.2f front=%.2f world=%.2f ghoul2=%.2f other=%.2f present=%.2f harness=%.2f resid=%.2f surfs(w/g/o)=%.1f/%.1f/%.1f",
+          /* Build 13 (Lane B): Ghoul2 flush sub-sections + the GL
+           * layer's submit census for the same window. g2surf =
+           * RB_SurfaceGhoul total, g2flush/wflush = RB_EndSurface
+           * totals by batch class; lsub/lemit/lvert = layer submits,
+           * emitState calls and submitted verts per frame by class
+           * (w/g); lemitT/ldrawT = layer ms/frame inside emitState
+           * vs drawChunks. Snapshot BEFORE jkaFtReset() (it resets
+           * the layer counters too). */
+          JkaGlSubmitStats ls;
+          jkaGLDebugGetSubmitStats(&ls);
+          HLog("FRAMET win=%df wall=%.2f front=%.2f world=%.2f ghoul2=%.2f other=%.2f present=%.2f harness=%.2f resid=%.2f surfs(w/g/o)=%.1f/%.1f/%.1f g2surf=%.2f g2flush=%.2f wflush=%.2f lsub(w/g)=%.1f/%.1f lemit(w/g)=%.1f/%.1f lvert(w/g)=%.0f/%.0f lemitT=%.2f ldrawT=%.2f",
                wf, wallMs, sec[JKA_FT_FRONT], sec[JKA_FT_WORLD], sec[JKA_FT_GHOUL2],
                sec[JKA_FT_OTHER], sec[JKA_FT_PRESENT], sec[JKA_FT_HARNESS], wallMs - sum,
                (double)jkaFtSurfs[JKA_FT_WORLD] / wf, (double)jkaFtSurfs[JKA_FT_GHOUL2] / wf,
-               (double)jkaFtSurfs[JKA_FT_OTHER] / wf);
+               (double)jkaFtSurfs[JKA_FT_OTHER] / wf,
+               sec[JKA_FT_G2SURF], sec[JKA_FT_G2FLUSH], sec[JKA_FT_WFLUSH],
+               (double)ls.submits[0] / wf, (double)ls.submits[1] / wf,
+               (double)ls.emits[0] / wf, (double)ls.emits[1] / wf,
+               (double)ls.verts[0] / wf, (double)ls.verts[1] / wf,
+               (double)ls.emitTicks / 268123.480 / wf, (double)ls.drawTicks / 268123.480 / wf);
         }
         jkaFtReset();
       }

@@ -1,12 +1,12 @@
 BasicInfo:
   Title                   : Jedi Knight 3DS Build 12 178MB
-  ProductCode             : CTR-P-JK12
+  ProductCode             : CTR-P-JK13
   Logo                    : Homebrew
 
 
 TitleInfo:
   Category                : Application
-  UniqueId                : 0x4A4BB
+  UniqueId                : 0x4A4BC
 
 Option:
   UseOnSD                 : true # true if App is to be installed to SD

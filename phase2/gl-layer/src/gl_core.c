@@ -91,7 +91,13 @@ const GLubyte *jkaGLGetString(GLenum name)
     case GL_VERSION:    return (const GLubyte*)"1.1";
     case GL_VENDOR:     return (const GLubyte*)"Jedi Knight 3DS Project";
     case GL_RENDERER:   return (const GLubyte*)"DMP PICA200 (clean-room GL subset)";
-    case GL_EXTENSIONS: return (const GLubyte*)"GL_ARB_multitexture GL_EXT_texture_env_add";
+    /* Build 13: GL_EXT_compiled_vertex_array advertised deliberately
+     * (m3-ghoul2-flush-audit.md §5): the layer's DrawElements path is
+     * fully implemented and LockArrays is bookkeeping-only by design,
+     * which the extension's contract permits; advertising it flips
+     * rd-vanilla's R_DrawElements from the per-triangle strip path
+     * (~1 submit per triangle) to one DrawElements per stage. */
+    case GL_EXTENSIONS: return (const GLubyte*)"GL_ARB_multitexture GL_EXT_texture_env_add GL_EXT_compiled_vertex_array";
     default:
         jkaSetError(GL_INVALID_ENUM);
         return NULL;
@@ -170,6 +176,42 @@ void jkaGL_PlatformShutdown(void)
 }
 
 unsigned jkaGL_PlatformFrameCount(void) { return jkaBackend_FrameCount(); }
+
+/* ------------------------------------------------------------------ */
+/* Submit instrumentation (Build 13, Lane B — pure accumulators;     */
+/* see jka_gl_internal.h. Incremented only in the citro3d backend's  */
+/* jkaBackend_Submit; the NO_BACKEND host stub leaves them zero.)    */
+/* ------------------------------------------------------------------ */
+volatile unsigned long long jkaGlSubmitEmitTicks = 0;
+volatile unsigned long long jkaGlSubmitDrawTicks = 0;
+volatile unsigned int jkaGlSubmitCount[2] = { 0, 0 };
+volatile unsigned int jkaGlEmitCount[2] = { 0, 0 };
+volatile unsigned int jkaGlSubmitVerts[2] = { 0, 0 };
+volatile int jkaGlSubmitClass = 0;
+
+void jkaGLDebugSetSubmitClass(int cls) { jkaGlSubmitClass = cls ? 1 : 0; }
+
+void jkaGLDebugGetSubmitStats(JkaGlSubmitStats *out)
+{
+    if (!out) return;
+    out->emitTicks = jkaGlSubmitEmitTicks;
+    out->drawTicks = jkaGlSubmitDrawTicks;
+    out->submits[0] = jkaGlSubmitCount[0];
+    out->submits[1] = jkaGlSubmitCount[1];
+    out->emits[0] = jkaGlEmitCount[0];
+    out->emits[1] = jkaGlEmitCount[1];
+    out->verts[0] = jkaGlSubmitVerts[0];
+    out->verts[1] = jkaGlSubmitVerts[1];
+}
+
+void jkaGLDebugResetSubmitStats(void)
+{
+    jkaGlSubmitEmitTicks = 0;
+    jkaGlSubmitDrawTicks = 0;
+    jkaGlSubmitCount[0] = jkaGlSubmitCount[1] = 0;
+    jkaGlEmitCount[0] = jkaGlEmitCount[1] = 0;
+    jkaGlSubmitVerts[0] = jkaGlSubmitVerts[1] = 0;
+}
 
 /* ================================================================== */
 /* Backend                                                             */
@@ -779,6 +821,37 @@ static void drawChunks(const JkaVertex *verts, int count)
     }
 }
 
+/* Build 13 submit instrumentation: timed wrappers so jkaBackend_Submit
+ * can split its citro3d time into emitState vs drawChunks (the rest of
+ * Submit — memcmp, uploadMvp — stays unbracketed residual). */
+/* Build 13 fix (PROVEN, m3-ghoul2-flush-audit.md side finding): the
+ * bound texture names live in gl_texture.c's jkaTexBound[], OUTSIDE
+ * JkaState — so the memcmp below could not see a texture-only change,
+ * emitState (the only C3D_TexBind caller) was skipped, and the draw
+ * sampled the PREVIOUS texture. Track the last-emitted names here and
+ * fold them into the change test. (Known residual edge, not live in
+ * this harness: a texture deleted and rebuilt under the same name
+ * between draws with no other state change would not re-bind; the
+ * renderer only uploads at registration.) */
+static GLuint jkaEmittedTex[JKA_MAX_UNITS] = { 0, 0 };
+
+static void jkaSubmitEmitTimed(const GLenum *stOps, int cullOverride)
+{
+    const u64 t0 = svcGetSystemTick();
+    emitState(stOps, cullOverride);
+    jkaGlSubmitEmitTicks += svcGetSystemTick() - t0;
+    jkaGlEmitCount[jkaGlSubmitClass]++; /* one count per actual emitState call */
+    jkaEmittedTex[0] = jkaTexDebugBoundName(0);
+    jkaEmittedTex[1] = jkaTexDebugBoundName(1);
+}
+
+static void jkaSubmitDrawTimed(const JkaVertex *verts, int count)
+{
+    const u64 t0 = svcGetSystemTick();
+    drawChunks(verts, count);
+    jkaGlSubmitDrawTicks += svcGetSystemTick() - t0;
+}
+
 void jkaBackend_Submit(const JkaVertex *verts, int count)
 {
     int stateChanged, split;
@@ -793,7 +866,13 @@ void jkaBackend_Submit(const JkaVertex *verts, int count)
     if (jkaClipLogArm) { jkaClipLogArm = 0; clipLogSubmit(verts, count); }
     if (jkaStateLogArm) { jkaStateLogArm = 0; stateLogSubmit(verts, count); }
 
-    stateChanged = !jkaEmittedValid || memcmp(&jkaState, &jkaEmitted, sizeof(JkaState)) != 0;
+    /* Build 13: per-class submit census (class hint set by the renderer). */
+    jkaGlSubmitCount[jkaGlSubmitClass]++;
+    jkaGlSubmitVerts[jkaGlSubmitClass] += (unsigned int)count;
+
+    stateChanged = !jkaEmittedValid || memcmp(&jkaState, &jkaEmitted, sizeof(JkaState)) != 0
+        || jkaTexDebugBoundName(0) != jkaEmittedTex[0]
+        || jkaTexDebugBoundName(1) != jkaEmittedTex[1];
     split = jkaState.stencilTest && jkaState.stencilSeparate &&
             (jkaState.stFail != jkaState.stFailB || jkaState.stZFail != jkaState.stZFailB ||
              jkaState.stZPass != jkaState.stZPassB);
@@ -802,8 +881,8 @@ void jkaBackend_Submit(const JkaVertex *verts, int count)
 
     if (!split)
     {
-        if (stateChanged) { emitState(NULL, -1); jkaEmitted = jkaState; jkaEmittedValid = GL_TRUE; }
-        drawChunks(verts, count);
+        if (stateChanged) { jkaSubmitEmitTimed(NULL, -1); jkaEmitted = jkaState; jkaEmittedValid = GL_TRUE; }
+        jkaSubmitDrawTimed(verts, count);
         return;
     }
 
@@ -818,21 +897,21 @@ void jkaBackend_Submit(const JkaVertex *verts, int count)
     if (jkaState.cullFace && jkaState.cullMode == GL_FRONT)
     {
         /* Only back faces survive the user's cull: back ops alone. */
-        emitState(&jkaState.stFailB, -1);
-        drawChunks(verts, count);
+        jkaSubmitEmitTimed(&jkaState.stFailB, -1);
+        jkaSubmitDrawTimed(verts, count);
     }
     else if (jkaState.cullFace && jkaState.cullMode == GL_BACK)
     {
-        emitState(&jkaState.stFail, -1);
-        drawChunks(verts, count);
+        jkaSubmitEmitTimed(&jkaState.stFail, -1);
+        jkaSubmitDrawTimed(verts, count);
     }
     else
     {
         static const GLenum backFirst = 0; (void)backFirst;
-        emitState(&jkaState.stFailB, (int)gpuCullFor(GL_FRONT, jkaState.frontFace)); /* draw back faces, back ops */
-        drawChunks(verts, count);
-        emitState(&jkaState.stFail, (int)gpuCullFor(GL_BACK, jkaState.frontFace));   /* draw front faces, front ops */
-        drawChunks(verts, count);
+        jkaSubmitEmitTimed(&jkaState.stFailB, (int)gpuCullFor(GL_FRONT, jkaState.frontFace)); /* draw back faces, back ops */
+        jkaSubmitDrawTimed(verts, count);
+        jkaSubmitEmitTimed(&jkaState.stFail, (int)gpuCullFor(GL_BACK, jkaState.frontFace));   /* draw front faces, front ops */
+        jkaSubmitDrawTimed(verts, count);
     }
     jkaEmittedValid = GL_FALSE; /* overrides were emitted; force re-emit next draw */
 }

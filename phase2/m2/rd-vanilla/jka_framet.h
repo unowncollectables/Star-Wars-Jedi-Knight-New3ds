@@ -52,7 +52,16 @@ enum {
 	JKA_FT_OTHER = 3,
 	JKA_FT_PRESENT = 4,
 	JKA_FT_HARNESS = 5,
-	JKA_FT_N = 6
+	/* Build 13 (Lane B, m3-ghoul2-flush-audit.md): Ghoul2 flush
+	 * sub-sections. G2SURF = whole RB_SurfaceGhoul call (vs the
+	 * G2COST skin bracket inside it). G2FLUSH / WFLUSH = whole
+	 * RB_EndSurface call (stage iterator + shade calc + GL submits)
+	 * for batches whose last surface was Ghoul2 / world-class,
+	 * bracketed at the RB_RenderDrawSurfList call sites. */
+	JKA_FT_G2SURF = 6,
+	JKA_FT_G2FLUSH = 7,
+	JKA_FT_WFLUSH = 8,
+	JKA_FT_N = 9
 };
 
 extern volatile unsigned long long jkaFtTicks[JKA_FT_N];
@@ -60,6 +69,13 @@ extern volatile unsigned long long jkaFtTicks[JKA_FT_N];
 extern volatile unsigned int jkaFtSurfs[JKA_FT_N];
 
 void jkaFtReset(void);
+
+/* GL-layer submit-stats class hint (gl_core.c, declared in
+ * jka_gl_platform.h): 0 = world/other, 1 = ghoul2. Set from
+ * RB_RenderDrawSurfList's interval tracker so the layer's
+ * per-class submit/emitState/vert counters attribute each
+ * jkaBackend_Submit to the batch that produced it. */
+void jkaGLDebugSetSubmitClass(int cls);
 
 #ifdef __cplusplus
 }
@@ -75,6 +91,9 @@ void jkaFtReset(void);
 #define JKA_FT_OTHER 3
 #define JKA_FT_PRESENT 4
 #define JKA_FT_HARNESS 5
-#define JKA_FT_N 6
+#define JKA_FT_G2SURF 6
+#define JKA_FT_G2FLUSH 7
+#define JKA_FT_WFLUSH 8
+#define JKA_FT_N 9
 #define JKA_FT_ADD(idx_, t0_) do { } while (0)
 #endif

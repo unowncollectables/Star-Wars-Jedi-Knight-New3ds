@@ -613,11 +613,18 @@ static void *RiGLGetProcAddress(const char *name) {
 static qboolean RiGLExtensionSupported(const char *extension) {
   /* Exactly what the layer advertises (jkaGLGetString GL_EXTENSIONS),
    * token-matched. Everything else — NV combiners, ARB programs,
-   * S3TC, compiled vertex arrays, texture rectangle — is honestly
-   * absent, and tr_init's stock logic takes its no-extension paths. */
+   * S3TC, texture rectangle — is honestly absent, and tr_init's
+   * stock logic takes its no-extension paths. Build 13 adds
+   * GL_EXT_compiled_vertex_array deliberately (m3-ghoul2-flush-
+   * audit.md §5): GetProcAddress already resolves glLockArraysEXT /
+   * glUnlockArraysEXT to the layer's bookkeeping stubs, and the
+   * layer's DrawElements path is fully implemented — advertising it
+   * flips R_DrawElements to one DrawElements per stage instead of
+   * the per-triangle strip path (~7-8k submits/frame on Ghoul2). */
   static const char *supported[] = {
     "GL_ARB_multitexture",
     "GL_EXT_texture_env_add",
+    "GL_EXT_compiled_vertex_array",
   };
   for (size_t i = 0; i < sizeof(supported) / sizeof(supported[0]); i++) {
     if (strcmp(extension, supported[i]) == 0) return qtrue;

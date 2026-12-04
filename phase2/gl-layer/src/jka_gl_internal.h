@@ -7,6 +7,7 @@
 #define JKA_GL_INTERNAL_H
 
 #include "jka_gl.h"
+#include "jka_gl_platform.h" /* JkaGlSubmitStats + submit-debug API */
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -113,5 +114,26 @@ void     jkaBackend_Finish(void);
 void     jkaBackend_Submit(const JkaVertex *verts, int count); /* triangles only */
 unsigned jkaBackend_FrameCount(void);
 int      jkaBackend_InFrame(void);
+
+/* Submit instrumentation (Build 13, Lane B — m3-ghoul2-flush-audit.md):
+ * pure timing/count accumulators inside jkaBackend_Submit, split by a
+ * caller-supplied class hint (0 = world/other, 1 = ghoul2). emitTicks
+ * covers emitState() calls only; drawTicks covers drawChunks() calls
+ * only; the rest of Submit (state memcmp, uploadMvp, citro3d's
+ * UpdateContext inside C3D_DrawArrays is inside drawChunks' call) is
+ * the derivable residual totalSubmit - emit - draw when compared
+ * against the renderer's RB_EndSurface brackets. No behaviour change.
+ * JkaGlSubmitStats itself is defined in jka_gl_platform.h (the public
+ * debug surface, same pattern as the clip/state log arms). */
+extern volatile unsigned long long jkaGlSubmitEmitTicks;
+extern volatile unsigned long long jkaGlSubmitDrawTicks;
+extern volatile unsigned int jkaGlSubmitCount[2];
+extern volatile unsigned int jkaGlEmitCount[2];
+extern volatile unsigned int jkaGlSubmitVerts[2];
+extern volatile int jkaGlSubmitClass;
+
+void jkaGLDebugSetSubmitClass(int cls);
+void jkaGLDebugGetSubmitStats(JkaGlSubmitStats *out);
+void jkaGLDebugResetSubmitStats(void);
 
 #endif /* JKA_GL_INTERNAL_H */

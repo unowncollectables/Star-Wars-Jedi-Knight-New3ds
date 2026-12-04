@@ -583,3 +583,41 @@ a SYNCDRAW wait in `present`. Card: builds/test-card-build12.md.
 LADDER/STATELOG lines, LIGHTMAPDUMP, FRAMET windows for both
 camera phases, and the dropped-upload count; Nate's per-phase
 eyes (A/B/C/D) name the smear stage if the fix didn't cure it.
+
+**Build 12 verdict (Nate's photos + log, Dec 4, 2026):** STILL
+CORRUPT — geometry/perspective correct, red/pink flat shapes, large
+surfaces sampling as multicolour static. The mip-overflow fix did
+NOT cure the picture. FRAMET verdict: the frame cost IS the Ghoul2
+section (~126 ms in character windows; world ~7–9, present ~15) —
+the SYNCDRAW hypothesis is dead. Full verdict:
+hardware-verdict-build7.md (Build 12 section).
+
+**Build 13** (tag JKP2-M3DIAG-178, CTR-P-JK13 /
+0004000004A4BC00, verified in-file): four parallel lanes, THREE
+proven fixes in one build. Lane A (m3-noise-hostcheck.md,
+host-side): the layer's Morton/tile layout and mip content are
+bit-exact, but PICA200 GPU_RGBA8 texels are [A,B,G,R] in memory and
+convertPixels fed GL [R,G,B,A] — every texel read R=255 (the red
+smear), G/B swapped, A=red channel (alpha speckle); convertPixels
+now emits the reversed order (RGB565 path unaffected). Lane B
+(m3-ghoul2-flush-audit.md): the missing ~110 ms is a SUBMIT STORM —
+without GL_EXT_compiled_vertex_array the renderer takes the strip
+path, whose continuation rate on the real .glm triangle lists is
+ZERO (simulated: 1.000 submits/triangle over 8,538 tris) → ~7–8k
+3-vert submits/frame at ~10–16 µs each; the extension is now
+advertised (layer capability string + harness gate; proc addresses
+were already wired to the bookkeeping stubs) so R_DrawElements
+issues one DrawElements per stage. Lane B side finding (source-
+proven, also fixed): bound-texture names live outside JkaState, so
+texture-only changes never re-triggered emitState — the only
+C3D_TexBind caller — and draws sampled the previous texture; the
+submit change test now includes both units' bound names
+(gl_core.c). Instrumentation: TEXSUM checksums (first 20 textures
+>=128²: converted/staged/caller-L1 FNV-1a), FRAMET Ghoul2
+sub-sections (g2surf/g2flush/wflush) + layer submit census
+(lsub/lemit/lvert/lemitT/ldrawT); ladder retained for phase
+attribution; log path corrected to build13.log. Card:
+builds/test-card-build13.md. **Hardware verdict pending Nate's
+run** — P-B colours are the money check; FRAMET's lsub(g) should
+read ~54 (was ~7–8k submits) and the character windows should
+collapse toward the pan's ~22 ms.

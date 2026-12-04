@@ -54,6 +54,7 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 //     (g2chars.cpp: G2Chars_CrowdLOD_Stub) — hooks named, not implemented.
 #ifdef __3DS__
 #include <3ds.h>
+#include "jka_framet.h" /* Build 13 FRAMET: RB_SurfaceGhoul total bracket */
 #define JKA_G2_MAX_SLOTS 8
 extern "C" {
 	volatile unsigned long long jkaG2SkelTicks[JKA_G2_MAX_SLOTS];
@@ -2886,6 +2887,12 @@ void RB_SurfaceGhoul( CRenderableSurface *surf )
 #ifdef G2_PERFORMANCE_ANALYSIS
 	G2PerformanceTimer_RB_SurfaceGhoul.Start();
 #endif
+#ifdef __3DS__
+	/* Build 13 FRAMET (Lane B): whole-function bracket -> G2SURF.
+	 * G2COST's skin timer starts later (at the skin loop), so
+	 * G2SURF - skin = index fill + texcoord copy + call overhead. */
+	const unsigned long long jkaSurfT0 = svcGetSystemTick();
+#endif
 
 	int				j, k;
 	int				baseIndex, baseVertex;
@@ -3006,6 +3013,9 @@ void RB_SurfaceGhoul( CRenderableSurface *surf )
 		}
 		tess.numIndexes += indexes;
 		tess.numVertexes += numVerts;
+#ifdef __3DS__
+		JKA_FT_ADD( JKA_FT_G2SURF, jkaSurfT0 ); /* Build 13 FRAMET */
+#endif
 		return;
 	}
 #endif
@@ -3332,6 +3342,9 @@ void RB_SurfaceGhoul( CRenderableSurface *surf )
 
 #ifdef G2_PERFORMANCE_ANALYSIS
 	G2Time_RB_SurfaceGhoul += G2PerformanceTimer_RB_SurfaceGhoul.End();
+#endif
+#ifdef __3DS__
+	JKA_FT_ADD( JKA_FT_G2SURF, jkaSurfT0 ); /* Build 13 FRAMET */
 #endif
 }
 

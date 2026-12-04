@@ -674,6 +674,24 @@ static void JKA_FtFlushTo( int nextClass ) {
 	jkaFtTicks[jkaFtPrevClass] += now - jkaFtPrevT;
 	jkaFtPrevT = now;
 	jkaFtPrevClass = nextClass;
+	/* Build 13: hand the class to the GL layer so its submit census
+	 * (submits / emitState calls / verts, split emit-vs-draw ticks)
+	 * attributes the submits this surface and its batch flush make
+	 * to the right class. The batch flush (RB_EndSurface of batch N)
+	 * runs at batch N+1's shader change, BEFORE that surface's
+	 * FlushTo — so it still sees batch N's class. Correct. */
+	jkaGLDebugSetSubmitClass( nextClass == JKA_FT_GHOUL2 ? 1 : 0 );
+}
+
+/* Build 13: RB_EndSurface bracketed by the class of the batch being
+ * flushed (jkaFtPrevClass still names that batch at both call sites
+ * in RB_RenderDrawSurfList: the flush precedes the next surface's
+ * JKA_FtFlushTo). Splits the interval sections' flush half out of
+ * WORLD/GHOUL2 into G2FLUSH/WFLUSH. */
+static void JKA_FtEndSurface( void ) {
+	const unsigned long long t0 = svcGetSystemTick();
+	RB_EndSurface();
+	JKA_FT_ADD( jkaFtPrevClass == JKA_FT_GHOUL2 ? JKA_FT_G2FLUSH : JKA_FT_WFLUSH, t0 );
 }
 #endif /* __3DS__ */
 
@@ -701,6 +719,7 @@ void RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 	 * the interval tracker starts in for this list). */
 	jkaFtPrevT = svcGetSystemTick();
 	jkaFtPrevClass = JKA_FT_OTHER;
+	jkaGLDebugSetSubmitClass( 0 ); /* Build 13: list starts as OTHER */
 #endif
 
 	// save original time for entity shader offsets
@@ -802,7 +821,11 @@ void RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 			|| ( entityNum != oldEntityNum && !shader->entityMergable ) )
 		{
 			if (oldShader != NULL) {
+#ifdef __3DS__
+				JKA_FtEndSurface(); /* Build 13 FRAMET: flush bracket */
+#else
 				RB_EndSurface();
+#endif
 
 				if (!didShadowPass && shader && shader->sort > SS_BANNER)
 				{
@@ -886,7 +909,11 @@ void RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 
 	// draw the contents of the last shader batch
 	if (oldShader != NULL) {
+#ifdef __3DS__
+		JKA_FtEndSurface(); /* Build 13 FRAMET: flush bracket */
+#else
 		RB_EndSurface();
+#endif
 	}
 
 #ifdef __3DS__

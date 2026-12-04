@@ -97,3 +97,26 @@ Build 8 is otherwise Build 7 unchanged: same academy5 target, same
 spawn + slow pan, same log structure (build8.log). Compile/link
 verified, host NO_BACKEND layer check passes, title CTR-P-JK08 /
 0004000004A4B700 verified in-file. Hardware verdict pending Nate's run.
+
+# JK Build 11 addendum — Nate + log, Dec 4, 2026
+STACK FIX PROVEN ON HARDWARE: "LOAD LoadWorld(maps/academy5.bsp)
+done in 14608 ms" — the first completed world load in the project.
+G2CHAR created 3 of 3 (Kyle/Luke/Reborn); G2COST flowing (optimised
+skinning ~1.9-2.5 ms/f/character at ~1k verts/f); 1,609 frames; EXIT
+CLEAN. BUT: Nate's eyes = "red smeared texture on a static like
+screen"; frame avg 111.75 ms (~9 fps). The crash era is over; the
+world renders WRONG (lightmap/texture path — R_LoadLightmaps ran on
+hardware for the first time in this build) and SLOW. Both are the
+next lane's targets.
+
+# JK Build 12 verdict — Nate's photos + log, Dec 4, 2026
+STILL CORRUPT: photos show world geometry rendering with perspective
+(red/pink flat-shaded shapes) but large areas covered in multicolour
+STATIC NOISE — textures sampling as noise. The mip-overflow fix did
+NOT cure it. Log facts: LoadWorld done (15.2 s), clean exit, LIGHTMAP
+DUMP lm0 texels plausible greys (75,75,75 / centre 98,101,80);
+STATELOG unit0 tex 2097 (6 levels), unit1 tex 2080 (5 levels), tc
+ranges sane. FRAMET VERDICT: the frame cost is the GHOUL2 section —
+~126 ms in character windows (wall ~153 ms) while world is ~7-9 ms
+and present ~13-16 ms; the earlier "present/SYNCDRAW ~100 ms"
+hypothesis is DEAD. Perf and picture are now separate bugs.
