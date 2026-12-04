@@ -100,7 +100,86 @@ Full table: gl-layer/docs/implementation-status.md (101 entry points).
   indexing / framebuffer-tilt sign / clear-depth word layout on the
   hardware-verify list for the M1 state scene.
 
-### Lane C — compile-check + smoke build: RUNNING
-Desktop compile of rd-vanilla core files against the retargeted qgl.h
-+ nm symbol cross-check, then Build 4 packaging (smoke app drafted by
-coordinator at phase2/smoke/).
+### Lane C — compile-check + smoke build: DONE
+Full doc: gl-layer/docs/compile-check.md.
+- All 9 required rd-vanilla core files (tr_shade, tr_shade_calc,
+  tr_curve, tr_draw, tr_sky, tr_image, tr_backend, tr_surface, tr_arb)
+  compile to objects against our retargeted qgl.h — ZERO signature
+  errors, ZERO missing-jkaGL* errors. Pass-1 failures were all one
+  class: missing GL constants (header fault F1).
+- F1 FIXED by coordinator (constants + APIENTRY added to jka_gl.h from
+  the scratch shim's list) and VERIFIED: all 9 files recompiled
+  against the fixed headers alone, no shim — 9 objects, 0 errors.
+  libjkagl.a rebuilt clean.
+- nm cross-check: 80 distinct jkaGL* symbols referenced by the
+  renderer objects; all 80 present in libjkagl.a (101 defined).
+- tr_init.cpp classified (bonus): its GLimp_InitExtensions block
+  assigns to the ARB function pointers the macro retarget turns into
+  functions — that block is the port's GLimp replacement surface, as
+  designed. Deliberate-decision flag recorded: with the retarget,
+  R_DrawElements auto mode resolves per whatever the port's GLimp
+  sets; BOTH paths (DrawElements and the ArrayElement strip path)
+  are implemented for real, so either resolution is covered.
+- BUILD 4 PACKAGED: builds/jka3ds-BUILD4-SMOKEA-178.cia (+ .3dsx),
+  title verified in-file (CTR-P-JK04 / 0004000004A4B300). Test card:
+  builds/test-card-build4.md. The frame goes through jkaGL* calls
+  only — no raw citro3d in the app; no layer changes were needed.
+
+### Push
+Commit c7889927 on unowncollectables/Star-Wars-Jedi-Knight-New3ds
+main (24 paths: phase2/ tree, amended phase1/spike-a-gl-scope.md,
+phase1/hardware-verdict-build3.md). Sync record updated
+(repo-push/jk.muse-github-snapshot-sync.json, 4 entries).
+
+### Next milestone
+M1 state-scene verification on hardware (fog LUT indexing, stencil
+split-pass, clear-depth word) once Build 4's first frame is confirmed;
+then M2 (texture manager hardening + BSP world path). The M0 exit
+evidence completes when Nate returns sdmc:/jka/build4.log with the
+CAPABILITY lines and EXIT clean.
+
+## Build 4 hardware result + Build 5 (crash fix) — Dec 3, 2026
+
+### Nate's Build 4 run: CRASH in scene_init (texture upload)
+build4.log complete through GL init + all CAPABILITY lines, then
+nothing. Dump parsed and symbolicated (full write-up:
+phase2/crash-analysis-build4.md). Data abort, DFSR 0x80D =
+permission fault (section) on a WRITE to FAR 0x1F05DC00; PC =
+memcpy+0xA4 (`str r4,[ip,#4]!`), called from swizzleLevel+0x108 —
+the per-pixel memcpy. The stored word (0xFF5A0000) is texture B's
+background pixel; B's vramAlloc sits at 0x1F05DC00, immediately after
+the 400x240 RGBA8 render target (0x5DC00 bytes at VRAM base), and the
+faulting destination is the image base + 0: the FIRST swizzle store
+into the VRAM texture.
+
+Root cause: our CIA RSF maps VRAM `1f000000-1f5fffff:r` — read-only
+for the CPU. texBuild CPU-wrote into C3D_Tex image memory, which is
+fatal for VRAM-resident textures (non-mipmapped ones, VRAM-first).
+Texture A (mipmapped, linear heap) uploaded through the identical
+code and did not fault — residency was the only variable. citro3d
+itself routes around this: C3D_TexLoadImage DMA-copies
+(C3D_SyncTextureCopy) when the image pointer is in VRAM and memcpys
+otherwise; C3D_TexFlush no-ops for VRAM textures.
+
+### Build 5 — the fix, in the layer
+- gl_texture.c: both upload sites (texBuild level loop + the
+  caller-supplied level>0 branch) now build each finished level in a
+  heap staging buffer and upload via C3D_TexLoadImage. No CPU writes
+  to C3D_Tex image memory anywhere in the layer (grep-verified:
+  C3D_Tex2DGetImagePtr no longer referenced). Allocation policy
+  unchanged (VRAM-first) — residency was never the problem, the
+  upload mechanism was. The RSF mapping stays `:r`.
+- Per-texture + per-level upload logging in the layer (name, dims,
+  storage, data pointer, byte counts) so any future fault's FAR
+  matches a named allocation in the log.
+- smoke5/ app: same scene, plus flush-per-line markers around the
+  first-frame sequence (SCENE texA/texB upload begin/done, FRAME 0
+  begin/presented). Log: sdmc:/jka/build5.log.
+- Packaged: builds/jka3ds-BUILD5-SMOKEB-178.cia (+ .3dsx), title
+  verified in-file (CTR-P-JK05 / 0004000004A4B400). ELF references
+  C3D_TexLoadImage; marker strings verified in the binary.
+  Test card: builds/test-card-build5.md.
+
+### Next
+Nate's Build 5 run is the M0 exit evidence (first frame through the
+layer on hardware). Then M1 state-scene verification as planned.
