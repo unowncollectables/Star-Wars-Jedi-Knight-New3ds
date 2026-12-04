@@ -34,6 +34,7 @@
 /* Recovery state (m4_platform.h)                                      */
 /* ------------------------------------------------------------------ */
 volatile bool	g_m4ExitRequested = false;
+volatile bool	g_m4ExitParked = false; /* M4-4 class 44: set only on aptMainLoop() false */
 jmp_buf			g_m4Recovery;
 volatile bool	g_m4RecoveryArmed = false;
 volatile int	g_m4ExitKind = M4_EXIT_NONE;
@@ -386,13 +387,17 @@ void Sys_FreeFileList(char **list) {
 /* Static-link dispatch (M2): the three DLL seams.                     */
 /*   renderer: Sys_LoadDll("rdsp-vanilla_armv6k.dll") -> handle,       */
 /*             Sys_LoadFunction(h, "GetRefAPI") -> &::GetRefAPI        */
-/*   game:     Sys_LoadSPGameDll — jagame is NOT linked for M4-1       */
-/*             (menu milestone); honest logged stub, returns NULL so   */
-/*             SV_InitGameProgs fails loudly at first map load only.   */
-/*   cgame:    Sys_LoadGameDll / Sys_LoadFunction("dllEntry"/"vmMain") */
-/*             — same story: NULL, map-path only.                      */
+/*   game:     Sys_LoadSPGameDll("jagame") -> M4_HANDLE_GAME with      */
+/*             *GetGameAPI = &::GetGameAPI (M5 rung 1: jagame is       */
+/*             statically linked — m5-plan.md §6.2 C7).                */
+/*   cgame:    Sys_LoadFunction(M4_HANDLE_GAME, "dllEntry"/"vmMain")  */
+/*             -> the real cgame entry points (M5 rung 1, §6.2 C8).    */
+/*             Sys_LoadGameDll / Sys_LoadLegacyGameDll stay NULL       */
+/*             stubs — nothing on the SP path calls them for jagame;   */
+/*             a call appearing in the log is a finding, not a cue.    */
 /* ------------------------------------------------------------------ */
 #define M4_HANDLE_RENDERER ((void *)0x4D345245ULL) /* 'M4RE' */
+#define M4_HANDLE_GAME     ((void *)0x4D344741ULL) /* 'M4GA' */
 #define M4_HANDLE_UNKNOWN  ((void *)0x4D34554EULL) /* 'M4UN' */
 
 void *M4_SysLoadLibrary(const char *name) {
@@ -407,13 +412,16 @@ void *M4_SysLoadFunction(void *handle, const char *fn) {
 	(void)handle;
 	if (fn && strcmp(fn, "GetRefAPI") == 0) {
 		/* The real symbol is the C++ GetRefAPI from rd-vanilla;
-		 * resolved by the extern declaration in sys_3ds_dispatch.h. */
+		 * resolved by the extern declaration in sys_3ds_dispatch.cpp. */
 		extern void *M4_GetRefAPIAddress(void);
 		void *p = M4_GetRefAPIAddress();
 		HLog("DISPATCH Sys_LoadFunction(\"GetRefAPI\") -> %p (rd-vanilla, static)", p);
 		return p;
 	}
-	HLog("DISPATCH Sys_LoadFunction(\"%s\") -> NULL (STUB: no static module provides it in M4-1)", fn ? fn : "(null)");
+	/* M4-5 build copy: the M5 rung-1 dllEntry/vmMain branches are
+	 * reverted — jagame is NOT linked in this build (menu
+	 * milestone); the game handle providers do not exist here. */
+	HLog("DISPATCH Sys_LoadFunction(\"%s\") -> NULL (no static module provides it for handle %p)", fn ? fn : "(null)", handle);
 	return NULL;
 }
 
@@ -437,10 +445,12 @@ void Sys_UnloadDll(void *dllHandle) {
 }
 
 void *Sys_LoadSPGameDll(const char *name, GetGameAPIProc **GetGameAPI) {
-	/* M4-1: game module is not linked (menu milestone, scope §3).
+	/* M4-5 build copy: jagame is not linked (menu milestone).
 	 * Returning NULL makes SV_InitGameProgs Com_Error at the first
-	 * map load — loud and honest, never reached from the menu. */
-	HLog("DISPATCH Sys_LoadSPGameDll(\"%s\") -> NULL (STUB M4-1: jagame static link lands at M4-3)", name ? name : "(null)");
+	 * map load — loud and honest, never reached from the menu.
+	 * (The M5 rung-1 static-jagame wiring is reverted in this
+	 * copy; M4-5's subject is the menu + the demote path.) */
+	HLog("DISPATCH Sys_LoadSPGameDll(\"%s\") -> NULL (M4-5: jagame not linked, menu build)", name ? name : "(null)");
 	if (GetGameAPI) *GetGameAPI = NULL;
 	return NULL;
 }
