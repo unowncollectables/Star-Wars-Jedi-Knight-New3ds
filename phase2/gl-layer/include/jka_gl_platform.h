@@ -9,6 +9,8 @@
 #ifndef JKA_GL_PLATFORM_H
 #define JKA_GL_PLATFORM_H
 
+#include <stddef.h> /* size_t (jkaGLDebugCopyStats) */
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -139,6 +141,29 @@ void jkaGLDebugSetSubmitClass(int cls);
 void jkaGLDebugGetSubmitStats(JkaGlSubmitStats *out);
 void jkaGLDebugResetSubmitStats(void);
 
+/* M5B4 geometry staging ring (phase2/cheatsheet-quake3ds-audit.md
+ * §2/§6): since-boot high-waters of the vertex/index ring cursors
+ * and the ring fence (flush) count. The hardware log's proof the
+ * append+fence discipline engaged: high-waters well past a single
+ * draw's footprint mean submissions appended instead of rewriting
+ * offset 0, and every flush line in the log is one wrap that
+ * waited for the GPU before reusing in-flight space. */
+void jkaGLDebugRingStats(unsigned *vHigh, unsigned *iHigh, unsigned *flushes);
+
+/* M5B4 CPU-copy release: count of retained level-0 CPU copies
+ * freed at build (mip-chain and ETC builds only — see
+ * texBuildPending in gl_texture.c) and their total bytes. The
+ * hardware log's proof the menu-path load headroom was returned. */
+void jkaGLDebugCopyStats(unsigned *released, size_t *bytes);
+
+/* M5B5 PREVIEWDRAW: since-boot totals of submits that arrived
+ * under a sub-rect viewport (the character-creation preview's
+ * signature — see jkaSubmitInternal in gl_core.c) and their
+ * vertex count. Zero after a character-creation visit convicts
+ * the path upstream of the GL layer; nonzero with verts > 0
+ * proves the layer receives the preview's draws. */
+void jkaGLDebugPreviewDraws(unsigned *submits, unsigned *verts);
+
 /* M4-2: TexSubImage2D counters for host frame reports — applied
  * sub-uploads (merged + re-uploaded) and dropped ones (level != 0 /
  * no retained CPU copy / bad format; each class log-once). */
@@ -153,17 +178,12 @@ unsigned jkaGLDebugTexSubDropped(void);
 void jkaGLDebugSetTexSubFreeze(int on);
 unsigned jkaGLDebugTexSubFrozen(void);
 
-/* M4-5 demote A/B arm (hardware-verdict-m4-4.md §10): the NoMip
- * demote master switch. It starts DISABLED at process start (phase
- * A: pending demotes are held, textures keep their mip chains with
- * maxLevel re-pinned — the exact M4-3 behaviour) and the host
- * enables it at a frame-sequenced point at menu entry (phase B:
- * pending demotes rebuild at next bind, through the M4-5 retire-
- * list fix). No config files; the host sequencer is the only
- * caller. The DEMOTECHK destination readbacks for tex 2083/2056
- * ride the phase-B rebuilds. */
-void jkaGLDebugSetDemoteEnabled(int on);
-int  jkaGLDebugDemoteEnabled(void);
+/* M4-7: the M4-5 demote A/B switch (jkaGLDebugSetDemoteEnabled /
+ * jkaGLDebugDemoteEnabled) and the M4-6 sentinel arm
+ * (jkaGLSentinelArm) are DELETED with the demote rebuild
+ * (phase2/cheatsheet-texture-audit.md). NoMip is handled by the
+ * maxLevel clamp in jkaTexReassert — there is no switch, no phase
+ * A/B, and no sentinel in this build. */
 
 #ifdef __cplusplus
 }

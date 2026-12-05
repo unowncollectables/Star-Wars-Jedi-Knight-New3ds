@@ -63,15 +63,17 @@ static void M4_LongExit(int kind, const char *msg) {
 void ConsoleLogAppend(const char *string); /* con_log.cpp, C++ linkage */
 
 void CON_Init(void) {
-	HLog("CON_Init: console backend = SD log + bottom-screen console (M6)");
+	HLog("CON_Init: console backend = SD log only; bottom screen = one status line (M5 quiet screens)");
 }
 void CON_Shutdown(void) {}
 char *CON_Input(void) { return NULL; } /* no tty input on target */
 void CON_Print(const char *msg) {
 	/* Sys_Print is the real sink; CON_Print is called by nothing on
-	 * the boot path once Sys_Print routes directly. Keep it honest:
-	 * same sink, no double-logging from Sys_Print itself. */
-	fputs(msg, stdout);
+	 * the boot path once Sys_Print routes directly. QUIET SCREENS
+	 * (M5 rung 1): it no longer fputs to stdout either — the bottom
+	 * screen is a status line, not a console mirror. The text still
+	 * reaches the SD log through Sys_Print/HLog. */
+	(void)msg;
 }
 
 /* LOADSTAGE watcher: the engine's own Com_Printf lines mark the boot
@@ -409,7 +411,6 @@ void M4_SysUnloadLibrary(void *handle) {
 	HLog("DISPATCH Sys_UnloadLibrary: no-op (static link, nothing to unload)");
 }
 void *M4_SysLoadFunction(void *handle, const char *fn) {
-	(void)handle;
 	if (fn && strcmp(fn, "GetRefAPI") == 0) {
 		/* The real symbol is the C++ GetRefAPI from rd-vanilla;
 		 * resolved by the extern declaration in sys_3ds_dispatch.cpp. */
@@ -418,9 +419,22 @@ void *M4_SysLoadFunction(void *handle, const char *fn) {
 		HLog("DISPATCH Sys_LoadFunction(\"GetRefAPI\") -> %p (rd-vanilla, static)", p);
 		return p;
 	}
-	/* M4-5 build copy: the M5 rung-1 dllEntry/vmMain branches are
-	 * reverted — jagame is NOT linked in this build (menu
-	 * milestone); the game handle providers do not exist here. */
+	if (handle == M4_HANDLE_GAME && fn && strcmp(fn, "dllEntry") == 0) {
+		/* M5 rung 1 (§6.2 C8): cgame's syscall-table installer,
+		 * code/cgame/cg_syscalls.cpp. Asked for by CL_InitCGameVM. */
+		extern void *M4_GetDllEntryAddress(void);
+		void *p = M4_GetDllEntryAddress();
+		HLog("DISPATCH Sys_LoadFunction(\"dllEntry\") -> %p (jagame/cgame, static)", p);
+		return p;
+	}
+	if (handle == M4_HANDLE_GAME && fn && strcmp(fn, "vmMain") == 0) {
+		/* M5 rung 1 (§6.2 C8): cgame's entry point,
+		 * code/cgame/cg_main.cpp. Asked for by CL_InitCGameVM. */
+		extern void *M4_GetVmMainAddress(void);
+		void *p = M4_GetVmMainAddress();
+		HLog("DISPATCH Sys_LoadFunction(\"vmMain\") -> %p (jagame/cgame, static)", p);
+		return p;
+	}
 	HLog("DISPATCH Sys_LoadFunction(\"%s\") -> NULL (no static module provides it for handle %p)", fn ? fn : "(null)", handle);
 	return NULL;
 }
@@ -445,12 +459,18 @@ void Sys_UnloadDll(void *dllHandle) {
 }
 
 void *Sys_LoadSPGameDll(const char *name, GetGameAPIProc **GetGameAPI) {
-	/* M4-5 build copy: jagame is not linked (menu milestone).
-	 * Returning NULL makes SV_InitGameProgs Com_Error at the first
-	 * map load — loud and honest, never reached from the menu.
-	 * (The M5 rung-1 static-jagame wiring is reverted in this
-	 * copy; M4-5's subject is the menu + the demote path.) */
-	HLog("DISPATCH Sys_LoadSPGameDll(\"%s\") -> NULL (M4-5: jagame not linked, menu build)", name ? name : "(null)");
+	/* M5 rung 1 (§6.2 C7): jagame (game + cgame + icarus + Ratl/
+	 * Ravl/Rufl) is statically linked into this binary. Hand back
+	 * the game handle and the real GetGameAPI from
+	 * code/game/g_main.cpp. Only the SP name is honoured; anything
+	 * else stays a loud NULL. */
+	if (name && strcmp(name, "jagame") == 0) {
+		extern void *M4_GetGameAPIAddress(void);
+		if (GetGameAPI) *GetGameAPI = (GetGameAPIProc *)M4_GetGameAPIAddress();
+		HLog("DISPATCH Sys_LoadSPGameDll(\"jagame\") -> static jagame");
+		return M4_HANDLE_GAME;
+	}
+	HLog("DISPATCH Sys_LoadSPGameDll(\"%s\") -> NULL (unknown SP game module)", name ? name : "(null)");
 	if (GetGameAPI) *GetGameAPI = NULL;
 	return NULL;
 }

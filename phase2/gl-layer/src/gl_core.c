@@ -194,6 +194,20 @@ volatile unsigned int jkaGlEmitCount[2] = { 0, 0 };
 volatile unsigned int jkaGlSubmitVerts[2] = { 0, 0 };
 volatile int jkaGlSubmitClass = 0;
 
+/* M5B5 PREVIEWDRAW counters (see jkaSubmitInternal): submits
+ * that arrived under a sub-rect viewport — the character
+ * preview's signature — and their vertex total, since boot.
+ * Never reset by jkaGLDebugResetSubmitStats: the host report
+ * reads them as since-boot totals. */
+volatile unsigned int jkaPreviewSubmits = 0;
+volatile unsigned int jkaPreviewVerts = 0;
+
+void jkaGLDebugPreviewDraws(unsigned *submits, unsigned *verts)
+{
+    if (submits) *submits = jkaPreviewSubmits;
+    if (verts) *verts = jkaPreviewVerts;
+}
+
 void jkaGLDebugSetSubmitClass(int cls) { jkaGlSubmitClass = cls ? 1 : 0; }
 
 void jkaGLDebugGetSubmitStats(JkaGlSubmitStats *out)
@@ -247,6 +261,25 @@ static shaderProgram_s   jkaProgram;
 static int               jkaULocMvp = -1;
 static JkaVertex        *jkaVBuf = NULL;
 static unsigned short   *jkaIBuf = NULL;
+/* M5B4 GEOMETRY STAGING RING (phase2/cheatsheet-quake3ds-audit.md
+ * §2/§6): jkaVBuf/jkaIBuf are no longer rewritten from offset 0 by
+ * every submission. They are append rings: within a frame, each
+ * submission's geometry is placed at the cursor and the cursor
+ * advances; a region is reused only after a fence that postdates
+ * every draw referencing it. The two cursors are INDEPENDENT — a
+ * wrap of one ring flushes (frame end + SYNCDRAW restart) and
+ * resets only its own cursor; the other ring's contents and cursor
+ * are untouched, so an indexed draw's vertices survive the fences
+ * its own index chunks force. Cursors reset at BeginFrame (whose
+ * SYNCDRAW fences the previous frame). High-waters and the flush
+ * count are the hardware log's proof the discipline engaged
+ * (jkaGLDebugRingStats, read by the host at MAP REACHED and in its
+ * periodic report). */
+static int               jkaVCursor = 0;     /* next free vertex slot in jkaVBuf */
+static int               jkaICursor = 0;     /* next free index slot in jkaIBuf */
+static unsigned          jkaRingVHigh = 0;   /* high-water of jkaVCursor since boot */
+static unsigned          jkaRingIHigh = 0;   /* high-water of jkaICursor since boot */
+static unsigned          jkaRingFlushes = 0; /* ring fences since boot */
 static int               jkaInFrame = 0;
 static unsigned          jkaFrames = 0;
 static C3D_FogLut        jkaFogLut;
@@ -320,6 +353,11 @@ int jkaBackend_Init(void)
     jkaFogLutValid = 0;
     jkaInFrame = 0;
     jkaFrames = 0;
+    jkaVCursor = 0;
+    jkaICursor = 0;
+    jkaRingVHigh = 0;
+    jkaRingIHigh = 0;
+    jkaRingFlushes = 0;
     return 1;
 }
 
@@ -361,6 +399,8 @@ void jkaBackend_BeginFrame(void)
         jkaInFrame = 1;
         jkaEmittedValid = GL_FALSE;
         jkaProbeFrameSubmitIdx = 0;
+        jkaVCursor = 0; /* M5B4 ring: SYNCDRAW above fenced the previous frame */
+        jkaICursor = 0;
         return;
     }
     C3D_FrameDrawOn(jkaTarget);
@@ -368,6 +408,9 @@ void jkaBackend_BeginFrame(void)
     jkaInFrame = 1;
     jkaEmittedValid = GL_FALSE; /* re-emit all state on the frame's first draw */
     jkaProbeFrameSubmitIdx = 0; /* M4-4 probe: per-frame submit ordinal */
+    jkaVCursor = 0; /* M5B4 ring: the SYNCDRAW begin fenced the previous
+                     * frame, so both rings restart at offset 0 */
+    jkaICursor = 0;
 }
 
 void jkaBackend_Present(int eye)
@@ -375,6 +418,8 @@ void jkaBackend_Present(int eye)
     if (eye != 0)
         JKA_LOG_ONCE("jkaGL: Present(eye=%d) — Spike A is mono; rendering eye 0 only (scope R6)", eye);
     if (!jkaInFrame) return;
+    /* M4-7: the M4-6 sentinel present hook that ran here is deleted
+     * with the sentinel section (gl_texture.c). */
     C3D_FrameEnd(0);
     jkaInFrame = 0;
     jkaFrames++;
@@ -1103,36 +1148,198 @@ static void floorLogCheck(int post)
         jkaFloorLogArm = 0;
 }
 
+/* ------------------------------------------------------------------ */
+/* M5B4 geometry staging ring (cheatsheet-quake3ds-audit.md §2/§6).   */
+/*                                                                    */
+/* The conviction: C3D_DrawElements/C3D_DrawArrays copy NO vertex     */
+/* bytes into the command buffer — they record the buffers' physical  */
+/* addresses, and the GPU fetches the bytes when the command list     */
+/* executes (at a command-buffer split or at FrameEnd), which is      */
+/* arbitrarily later than the CPU's next submission. The pre-M5B4     */
+/* discipline rewrote jkaVBuf/jkaIBuf from offset 0 on EVERY draw,    */
+/* so draw N+1 overwrote memory draw N had not been fetched from      */
+/* yet — the hardware-only streak fans of the M5B3 verdict (the       */
+/* emulator executes promptly enough to hide the race at the gate).   */
+/*                                                                    */
+/* The ring discipline (the witnesses' shape, at design level):       */
+/* submissions APPEND at the cursor within the frame; a wrap forces   */
+/* ringFlush() — C3D_FrameEnd + C3D_FrameBegin(SYNCDRAW), whose       */
+/* FrameSync postdates every previously queued draw — before any      */
+/* in-flight space is reused. The vertex and index cursors advance    */
+/* and wrap INDEPENDENTLY: an index-ring fence does not reset the     */
+/* vertex cursor, so an indexed draw's vertices are never reused      */
+/* while its own later index chunks still reference them; a vertex    */
+/* wrap's fence likewise postdates every earlier draw. Placement is   */
+/* done ONCE per submit (jkaSubmitInternal), so the two-sided         */
+/* stencil split's two passes read the same ring region.              */
+/* ------------------------------------------------------------------ */
+static int ptrInRingV(const JkaVertex *p)
+{
+    return jkaVBuf && p >= jkaVBuf && p < jkaVBuf + JKA_VBUF_VERTS;
+}
+static int ptrInRingI(const unsigned short *p)
+{
+    return jkaIBuf && p >= jkaIBuf && p < jkaIBuf + JKA_IBUF_INDICES;
+}
+
+static void ringFlush(const char *why)
+{
+    jkaRingFlushes++;
+    if (jkaInFrame)
+    {
+        /* End the frame (submits the command list + target transfer)
+         * and restart under SYNCDRAW: FrameBegin's FrameSync waits
+         * for the GPU to finish everything submitted so far, which
+         * is exactly the fence a wrap needs. The target is NOT
+         * cleared on the restart — draws keep accumulating into it,
+         * and the host's Present ends the frame as usual. State
+         * re-emits on the next submit (jkaEmittedValid cleared).
+         * jkaTexFrameTick is deliberately NOT run: this is not a
+         * presented frame, and retire-list aging is per presented
+         * frame (M4-5 discipline). */
+        C3D_FrameEnd(0);
+        if (!C3D_FrameBegin(C3D_FRAME_SYNCDRAW))
+            JKA_LOG_ONCE("jkaGL: ring flush: C3D_FrameBegin returned FALSE after FrameEnd (frame-state desync shape, class 13); continuing on citro3d's open frame");
+        C3D_FrameDrawOn(jkaTarget);
+        jkaEmittedValid = GL_FALSE;
+        jkaGL_Log("jkaGL RING FLUSH #%u (%s): frame ended + restarted under SYNCDRAW fence — pre-flush ring space is GPU-consumed and reusable (M5B4)",
+                  jkaRingFlushes, why);
+    } else {
+        /* No frame open (a fetch reserved ring space outside one):
+         * a bare FrameSync fences the last submitted frame before
+         * the caller's writes can be read by any future draw. */
+        if (jkaTarget) C3D_FrameSync();
+        jkaGL_Log("jkaGL RING FLUSH #%u (%s, outside a frame): bare FrameSync fence (M5B4)",
+                  jkaRingFlushes, why);
+    }
+}
+
+/* Reserve n slots at the vertex cursor, flushing + wrapping first
+ * if they do not fit in the ring's remaining space. The returned
+ * region is exclusively the caller's until the next wrap fence —
+ * which cannot fire until this submission's draws are queued,
+ * because appends happen in submission order on one thread. */
+static JkaVertex *ringVerts(int n)
+{
+    JkaVertex *p;
+    if (!jkaVBuf || n < 0 || n > JKA_VBUF_VERTS) return NULL;
+    if (jkaVCursor + n > JKA_VBUF_VERTS)
+    {
+        ringFlush("vertex ring wrap");
+        jkaVCursor = 0;
+    }
+    p = jkaVBuf + jkaVCursor;
+    jkaVCursor += n;
+    if ((unsigned)jkaVCursor > jkaRingVHigh) jkaRingVHigh = (unsigned)jkaVCursor;
+    return p;
+}
+
+static unsigned short *ringIndices(int n)
+{
+    unsigned short *p;
+    if (!jkaIBuf || n < 0 || n > JKA_IBUF_INDICES) return NULL;
+    if (jkaICursor + n > JKA_IBUF_INDICES)
+    {
+        ringFlush("index ring wrap");
+        jkaICursor = 0;
+    }
+    p = jkaIBuf + jkaICursor;
+    jkaICursor += n;
+    if ((unsigned)jkaICursor > jkaRingIHigh) jkaRingIHigh = (unsigned)jkaICursor;
+    return p;
+}
+
+/* Place a submission's arrays in the ring exactly once (called by
+ * jkaSubmitInternal before the draw passes): ring-resident arrays
+ * (direct fetch) pass through untouched; foreign arrays are copied
+ * to a fresh ring allocation. Oversize arrays (> the whole ring)
+ * pass through too — the draw functions chunk those through the
+ * ring with a fence at every wrap. */
+static const JkaVertex *placeVerts(const JkaVertex *verts, int count)
+{
+    JkaVertex *dst;
+    if (!verts || count < 0 || count > JKA_VBUF_VERTS) return verts;
+    if (ptrInRingV(verts)) return verts;
+    dst = ringVerts(count);
+    if (!dst) return verts;
+    memcpy(dst, verts, (size_t)count * sizeof(JkaVertex));
+    return dst;
+}
+
+static const unsigned short *placeIndices(const unsigned short *indices, int count)
+{
+    unsigned short *dst;
+    if (!indices || count < 0 || count > JKA_IBUF_INDICES) return indices;
+    if (ptrInRingI(indices)) return indices;
+    dst = ringIndices(count);
+    if (!dst) return indices;
+    memcpy(dst, indices, (size_t)count * sizeof(unsigned short));
+    return dst;
+}
+
+void jkaGLDebugRingStats(unsigned *vHigh, unsigned *iHigh, unsigned *flushes)
+{
+    if (vHigh) *vHigh = jkaRingVHigh;
+    if (iHigh) *iHigh = jkaRingIHigh;
+    if (flushes) *flushes = jkaRingFlushes;
+}
+
 static void drawChunks(const JkaVertex *verts, int count)
 {
     int offset = 0;
-    C3D_BufInfo *buf = C3D_GetBufInfo();
+    /* Whole draw ring-resident (direct fetch, or placed once by
+     * jkaSubmitInternal): draw in place — no copy, no allocation.
+     * This is also what makes the stencil split's second pass read
+     * the same bytes as the first. */
+    if (count <= JKA_VBUF_VERTS && ptrInRingV(verts) &&
+        verts + count <= jkaVBuf + JKA_VBUF_VERTS)
+    {
+        C3D_BufInfo *buf = C3D_GetBufInfo();
+        BufInfo_Init(buf);
+        BufInfo_Add(buf, (void*)verts, sizeof(JkaVertex), 4, 0x3210);
+        C3D_DrawArrays(GPU_TRIANGLES, 0, count);
+        return;
+    }
     while (offset < count)
     {
         int chunk = count - offset;
+        JkaVertex *dst;
+        C3D_BufInfo *buf;
         if (chunk > JKA_VBUF_VERTS)
         {
-            chunk = JKA_VBUF_VERTS;
-            JKA_LOG_ONCE("jkaGL: draw of %d verts exceeds the %d-vert vertex buffer; chunked through the single buffer without an inter-chunk fence", count, JKA_VBUF_VERTS);
+            /* Oversize draw: chunk at a triangle boundary through
+             * the ring; ringVerts fences (flush) before any chunk's
+             * space is reused — the pre-M5B4 code chunked through
+             * the single buffer with NO inter-chunk fence (the
+             * audit's second channel of the same race). */
+            chunk = JKA_VBUF_VERTS - (JKA_VBUF_VERTS % 3);
+            JKA_LOG_ONCE("jkaGL: draw of %d verts exceeds the %d-vert ring; chunked through the ring with a fence at each wrap (M5B4)", count, JKA_VBUF_VERTS);
         }
-        /* Candidate 3: verts already in the linear buffer (fetched
-         * there directly by gl_draw.c) need no copy at all. */
-        if (verts + offset != jkaVBuf)
-            memcpy(jkaVBuf, verts + offset, (size_t)chunk * sizeof(JkaVertex));
+        dst = ringVerts(chunk);
+        if (!dst) return;
+        if (verts + offset != dst)
+            memcpy(dst, verts + offset, (size_t)chunk * sizeof(JkaVertex));
+        buf = C3D_GetBufInfo();
         BufInfo_Init(buf);
-        BufInfo_Add(buf, jkaVBuf, sizeof(JkaVertex), 4, 0x3210);
+        BufInfo_Add(buf, dst, sizeof(JkaVertex), 4, 0x3210);
         C3D_DrawArrays(GPU_TRIANGLES, 0, chunk);
         offset += chunk;
     }
 }
 
 /* Night-shift perf (candidate 1): indexed submission. Unique verts
- * go to jkaVBuf (skipped when gl_draw.c already fetched them there),
- * u16 indices to jkaIBuf (likewise), then one C3D_DrawElements per
- * index chunk. Index chunking slices the index list at triangle
- * boundaries; the vertex upload happens once for the whole batch,
- * so the two-sided-stencil split passes share it. vertCount is
- * guaranteed <= JKA_VBUF_VERTS by the draw layer's u16 guard. */
+ * and u16 indices are placed in the staging rings (by
+ * jkaSubmitInternal, or fetched there directly by gl_draw.c), then
+ * one C3D_DrawElements per index chunk. Index chunking slices the
+ * index list at triangle boundaries; the vertex placement happens
+ * once for the whole batch, so the two-sided-stencil split passes
+ * share it. vertCount is guaranteed <= JKA_VBUF_VERTS by the draw
+ * layer's u16 guard. M5B4: an index list larger than the ring is
+ * chunked through it with a fence at every wrap (ringIndices) —
+ * the pre-M5B4 code rewrote the single index buffer per chunk with
+ * NO inter-chunk fence, the audit's second channel of the race.
+ * The vertex cursor is never reset by an index-ring fence, so the
+ * batch's vertices stay put across its own chunk fences. */
 static void drawChunksIndexed(const JkaVertex *verts, int vertCount,
                               const unsigned short *indices, int indexCount)
 {
@@ -1140,43 +1347,49 @@ static void drawChunksIndexed(const JkaVertex *verts, int vertCount,
     int offset = 0;
     if (vertCount > JKA_VBUF_VERTS)
     {
-        JKA_LOG_ONCE("jkaGL: indexed draw of %d unique verts exceeds the %d-vert vertex buffer; draw dropped", vertCount, JKA_VBUF_VERTS);
+        JKA_LOG_ONCE("jkaGL: indexed draw of %d unique verts exceeds the %d-vert ring; draw dropped", vertCount, JKA_VBUF_VERTS);
         return;
     }
-    if (verts != jkaVBuf)
-        memcpy(jkaVBuf, verts, (size_t)vertCount * sizeof(JkaVertex));
+    if (!ptrInRingV(verts)) verts = placeVerts(verts, vertCount);
     BufInfo_Init(buf);
-    BufInfo_Add(buf, jkaVBuf, sizeof(JkaVertex), 4, 0x3210);
+    BufInfo_Add(buf, (void*)verts, sizeof(JkaVertex), 4, 0x3210);
     while (offset < indexCount)
     {
         int chunk = indexCount - offset;
+        const unsigned short *src = indices + offset;
         if (chunk > JKA_IBUF_INDICES)
         {
             chunk = JKA_IBUF_INDICES - (JKA_IBUF_INDICES % 3);
-            JKA_LOG_ONCE("jkaGL: indexed draw of %d indices exceeds the %d-index buffer; chunked through the single buffer without an inter-chunk fence", indexCount, JKA_IBUF_INDICES);
+            JKA_LOG_ONCE("jkaGL: indexed draw of %d indices exceeds the %d-index ring; chunked through the ring with a fence at each wrap (M5B4)", indexCount, JKA_IBUF_INDICES);
         }
-        if (indices + offset != jkaIBuf)
-            memcpy(jkaIBuf, indices + offset, (size_t)chunk * sizeof(unsigned short));
-        C3D_DrawElements(GPU_TRIANGLES, chunk, C3D_UNSIGNED_SHORT, jkaIBuf);
+        if (!ptrInRingI(src)) src = placeIndices(src, chunk);
+        C3D_DrawElements(GPU_TRIANGLES, chunk, C3D_UNSIGNED_SHORT, (void*)src);
         offset += chunk;
     }
 }
 
 /* Direct buffer access for gl_draw.c (candidates 1+3): fetch
- * straight into the linear buffers so the copies above are skipped.
- * The buffers are rewritten by every submission, which is safe
- * because citro3d consumes them synchronously into the command
- * buffer at Draw time (same lifetime the memcpy path relied on). */
+ * straight into the staging rings so the copies above are skipped.
+ * M5B4: these RESERVE ring space at the cursor (flushing + wrapping
+ * under fence when the request does not fit) — the reservation is
+ * the allocation, and the submit that follows draws from the
+ * returned offset in place. (The pre-M5B4 comment here claimed the
+ * buffers could be rewritten per submission because "citro3d
+ * consumes them synchronously into the command buffer at Draw
+ * time" — false, per citro3d's own drawElements.c/drawArrays.c:
+ * only the buffers' addresses are recorded; the GPU fetches the
+ * bytes at command-list execution. That false premise was the
+ * streak-fan race; see the ring note above.) */
 JkaVertex *jkaBackend_DirectVerts(int vertCount)
 {
     if (!jkaVBuf || vertCount < 0 || vertCount > JKA_VBUF_VERTS) return NULL;
-    return jkaVBuf;
+    return ringVerts(vertCount);
 }
 
 unsigned short *jkaBackend_DirectIndices(int indexCount)
 {
     if (!jkaIBuf || indexCount < 0 || indexCount > JKA_IBUF_INDICES) return NULL;
-    return jkaIBuf;
+    return ringIndices(indexCount);
 }
 
 /* Build 13 submit instrumentation: timed wrappers so jkaBackend_Submit
@@ -1246,6 +1459,36 @@ static void jkaSubmitInternal(const JkaVertex *verts, int count,
     jkaGlSubmitCount[jkaGlSubmitClass]++;
     jkaGlSubmitVerts[jkaGlSubmitClass] += (unsigned int)censusVerts;
 
+    /* M5B5 PREVIEWDRAW (hardware-verdict-m5-4.md §7b): the
+     * character-creation preview pane renders empty on hardware
+     * although the player model is provably resident (~24 MB of
+     * MODEL_GLM/GLA in the death zone dump). The preview is the
+     * only scene the client renders into a SUB-RECT viewport
+     * (Item_Model_Paint's RDF_NOWORLDMODEL renderScene, viewport
+     * = the item's rect); the menu 2D and the in-game view are
+     * both full-frame (0,0,400,240). So: any submit arriving
+     * under a sub-rect viewport is a preview-class draw, and
+     * this counter + log line is the layer's witness — if a
+     * character-creation session produces NO PREVIEWDRAW lines,
+     * the preview's draws never reach the GL layer (the gap is
+     * upstream: UI/G2/renderer surface generation); if lines
+     * appear with verts > 0, the layer receives the draws and
+     * the gap is in emission/presentation. First 8 submits log
+     * individually, then every 500th; totals ride the host's
+     * periodic report via jkaGLDebugPreviewDraws. */
+    if (jkaState.viewport[0] != 0 || jkaState.viewport[1] != 0 ||
+        jkaState.viewport[2] < 400 || jkaState.viewport[3] < 240)
+    {
+        jkaPreviewSubmits++;
+        jkaPreviewVerts += (unsigned int)censusVerts;
+        if (jkaPreviewSubmits <= 8 || (jkaPreviewSubmits % 500) == 0)
+            jkaGL_Log("jkaGL M5B5 PREVIEWDRAW #%u vp=%d,%d %dx%d class=%d verts=%d",
+                      jkaPreviewSubmits,
+                      jkaState.viewport[0], jkaState.viewport[1],
+                      jkaState.viewport[2], jkaState.viewport[3],
+                      jkaGlSubmitClass, censusVerts);
+    }
+
     /* M4-4 arms D/C: per-frame ordinal (reset by BeginFrame), the
      * isolation drop, and the emit-everything override. The ordinal
      * counts every submit that reached this point, armed or not, so
@@ -1266,6 +1509,16 @@ static void jkaSubmitInternal(const JkaVertex *verts, int count,
     split = jkaState.stencilTest && jkaState.stencilSeparate &&
             (jkaState.stFail != jkaState.stFailB || jkaState.stZFail != jkaState.stZFailB ||
              jkaState.stZPass != jkaState.stZPassB);
+
+    /* M5B4 ring: place this submit's arrays in the staging rings
+     * ONCE, before any draw pass — the two-sided-stencil split
+     * below draws the same arrays twice, and both passes must read
+     * the one placement (the pre-M5B4 code re-copied them into the
+     * single buffers per pass, racing the GPU's fetch of the first
+     * pass). After this point `verts`/`indices` are ring-resident
+     * unless oversize, which the draw functions chunk under fence. */
+    verts = placeVerts(verts, count);
+    if (indices) indices = placeIndices(indices, indexCount);
 
     uploadMvp();
 
@@ -1339,6 +1592,8 @@ void jkaBackend_Submit(const JkaVertex *verts, int count) { (void)verts; (void)c
 void jkaBackend_SubmitIndexed(const JkaVertex *verts, int vertCount, const unsigned short *indices, int indexCount) { (void)verts; (void)vertCount; (void)indices; (void)indexCount; }
 JkaVertex *jkaBackend_DirectVerts(int vertCount) { (void)vertCount; return NULL; }
 unsigned short *jkaBackend_DirectIndices(int indexCount) { (void)indexCount; return NULL; }
+void jkaGLDebugRingStats(unsigned *vHigh, unsigned *iHigh, unsigned *flushes)
+{ if (vHigh) *vHigh = 0; if (iHigh) *iHigh = 0; if (flushes) *flushes = 0; }
 void jkaGLDebugArmClipLog(void) { }
 void jkaGLDebugArmStateLog(void) { }
 void jkaGLDebugArmCensus(int submits) { (void)submits; }

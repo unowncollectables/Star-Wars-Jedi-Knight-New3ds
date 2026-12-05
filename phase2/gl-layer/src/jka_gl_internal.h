@@ -126,6 +126,7 @@ extern volatile unsigned int jkaGlTexSubDropped;
 void   jkaTexReassert(int unit);                    /* Build 15: rewrite the bound texture's C3D_Tex GPU-visible fields from layer records (bind-time, in emitState) */
 void   jkaTexFrameTick(void);                       /* M4-5: advance the frame counter that ages the retired GPU-object/staging-buffer list (gl_texture.c); called from jkaBackend_BeginFrame */
 void   jkaTexFloorLog(int unit, const char *when);  /* Build 15 FLOORLOG/TEXLIVE readback for watched textures 2097/2098 */
+/* M4-7: jkaSentinelPresentHook deleted with the sentinel section. */
 
 /* Backend (gl_core.c; citro3d under __3DS__, no-op recording under
  * JKA_GL_NO_BACKEND for host syntax/symbol checks) */
@@ -140,11 +141,14 @@ void     jkaBackend_Submit(const JkaVertex *verts, int count); /* triangles only
  * buffer access. SubmitIndexed submits vertCount unique verts with
  * indexCount u16 indices (triangle list); the submit census counts
  * indexCount verts so lvert stays comparable with the expanded
- * path. DirectVerts/DirectIndices return the backend's linear
- * vertex/index buffers when the requested count fits (3DS only;
- * NULL on host builds), letting gl_draw.c fetch straight into the
- * upload buffers and deleting the drawChunks memcpy; SubmitIndexed
- * and drawChunks both skip their copy when handed those pointers. */
+ * path. DirectVerts/DirectIndices RESERVE space in the backend's
+ * geometry staging rings when the requested count fits (3DS only;
+ * NULL on host builds), letting gl_draw.c fetch straight into ring
+ * memory and deleting the drawChunks memcpy; the submit then draws
+ * from the reserved offset in place. M5B4: the rings are
+ * append-allocated under a flush-before-reuse fence (see gl_core.c's
+ * ring note) — the returned pointer is a reservation, not the base
+ * of a per-draw rewrite buffer. */
 void     jkaBackend_SubmitIndexed(const JkaVertex *verts, int vertCount,
                                   const unsigned short *indices, int indexCount);
 JkaVertex *jkaBackend_DirectVerts(int vertCount);

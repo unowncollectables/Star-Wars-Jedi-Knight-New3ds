@@ -19,15 +19,101 @@
 #include "jka_gl.h"
 #include "jka_gl_platform.h"
 
-#define BUILD_TAG "M4BOOT5"
+#ifndef BUILD_TAG
+#define BUILD_TAG "M5B1"
+#endif
 #define LOG_PATH "sdmc:/jka/m4boot.log"
 #define PORT_DIR "sdmc:/jka"
 #define EXPECTED_COMMIT_178 (186646528LL)
 
+/* M5 rung 1 follow-up — heap layout (m5-1-impl.md, follow-up
+ * section). Two measured facts set these numbers:
+ *
+ * (1) The branch-(c) fix is the TAG_TEMP_WORKSPACE arena in
+ * z_memman_pc.cpp, NOT heap size: at 96 and at 112 MiB main the
+ * load died on the same 4 MiB decode request with byte-identical
+ * zone dumps (22.24 MB live / 32.62 MB peak) — interleave
+ * fragmentation of the decode churn against permanent blocks,
+ * convicted by two mallinfo snapshots (22.4 MB free in 8,943
+ * blocks, avg ~2.6 KB). The arena takes the churn out of this
+ * heap entirely.
+ *
+ * (2) The linear heap is sized from measured texture demand
+ * under the all-linear destination policy: at 48 MiB the load
+ * saturated the linear span exactly (highest pointer 0x16ffff00)
+ * and still failed 100 C3D_TexInitMipmap allocations (~14.5 MiB
+ * of unmet demand, mostly small textures — the heap was full,
+ * not fragmented); at 32 MiB, 233 failed. An 80/64 split was
+ * tried and REJECTED by the gate: the guest hung
+ * deterministically (0% CPU, blocked) inside texture 2211's
+ * staged-upload sequence in two consecutive runs — the upload
+ * path's interlock is layout-sensitive, and 96/48 is the layout
+ * in which uploads demonstrably flow (the pre-arena 96/48 build
+ * uploaded through texture 2407 before dying on the Z_Malloc
+ * request the arena now removes). So the split stays at the
+ * original 96/48 and the residual linear shortfall is a named,
+ * logged degradation (failed texture inits render unbound),
+ * not a silent one.
+ *
+ * The TOTAL stays at the proven 144 MiB: a 160 MiB total panics
+ * in crt0 heap init under Azahar (guest svcBreak PANIC at 2.4 s,
+ * R3=112 MiB in hand — the emulated application region fits
+ * 144, not 160), so the total is treated as the binding
+ * constraint until hardware evidence says otherwise. The real
+ * hardware grant is larger (APPMEMALLOC reads 186,646,528 in
+ * every boot); if a future rung needs more, that is a
+ * hardware-first decision, not an emulator guess.
+ *
+ * M5 rung 2 (m5-2-impl.md): that hardware-first decision is now
+ * taken. The M5B1 hardware run proved the 100 failed texture
+ * inits are real on hardware (same count as the gate), and the
+ * demand side is fully measured from that run's log: 57.88 MiB
+ * of texture storage built by MAP REACHED (381 textures), the
+ * 100 failures carrying 14.54 MiB of mip chains, ~2.25 MiB more
+ * streamed in after the load — a ~60.5 MiB live linear demand
+ * including the GL layer's non-texture linear consumers
+ * (cmdbuf + vertex/index buffers, ~0.3 MiB). The linear heap
+ * is therefore declared at JK_CTRU_LINEAR_HEAP_MB (build-time:
+ * 64 for the shipping rung-2 build; the Azahar gate twin keeps
+ * 48, the largest split the emulator's 144 MiB model can host).
+ * Main stays at 96: its measured working set (zone peak
+ * 34.24 MB + the 16 MiB workspace arena + the rung-2 8 MiB PNG
+ * arena + ~35 MB of other libc residents at the branch-(c)
+ * failure snapshot) leaves no honest room to shrink it.
+ * Whether the real grant admits a 160 MiB declaration total is
+ * the rung's hardware-first question; the COMMIT current-value
+ * prints (JKLogCommit, below) make Nate's run return the true
+ * commit geometry either way. */
+#ifndef JK_CTRU_LINEAR_HEAP_MB
+#define JK_CTRU_LINEAR_HEAP_MB 48
+#endif
 u32 __ctru_heap_size = 96 * 1024 * 1024;
-u32 __ctru_linear_heap_size = 48 * 1024 * 1024;
+u32 __ctru_linear_heap_size = JK_CTRU_LINEAR_HEAP_MB * 1024 * 1024;
 
 static volatile bool g_workerDone = false;
+
+/* M5 rung 2 geometry probe: the process's CURRENT commit charge
+ * against the RESLIMIT_COMMIT limit printed beside it. Boot +
+ * post-client readings bracket everything the client commits
+ * (image + both heaps + stacks + arenas), which is the number
+ * the heap-split arithmetic in m5-2-impl.md stands on — on
+ * hardware it settles what the real grant admits; in Azahar it
+ * shows what the emulator's memory model charges. */
+static void JKLogCommit(const char *when) {
+	Handle resLimit = 0;
+	if (R_SUCCEEDED(svcGetResourceLimit(&resLimit, CUR_PROCESS_HANDLE))) {
+		ResourceLimitType names[1] = { RESLIMIT_COMMIT };
+		s64 cur[1] = {0};
+		if (R_SUCCEEDED(svcGetResourceLimitCurrentValues(cur, resLimit, names, 1))) {
+			HLog("COMMIT current = %lld bytes (%.1f MiB) %s; heaps declared main=%u MiB linear=%u MiB",
+				 cur[0], cur[0] / 1048576.0, when,
+				 (unsigned)(__ctru_heap_size >> 20), (unsigned)(__ctru_linear_heap_size >> 20));
+		} else {
+			HLog("COMMIT current unavailable %s (svcGetResourceLimitCurrentValues failed)", when);
+		}
+		svcCloseHandle(resLimit);
+	}
+}
 
 static void WorkerMain(void *arg) {
 	(void)arg;
@@ -52,6 +138,8 @@ static void WorkerMain(void *arg) {
 		svcCloseHandle(resLimit);
 	}
 
+	JKLogCommit("at boot (pre-client)");
+
 	/* GL layer up first: the client's WIN_Init only reports config,
 	 * and the load bar draws through the layer from stage 8 on. */
 	jkaGL_SetLogFn(HLogLayer);
@@ -66,6 +154,8 @@ static void WorkerMain(void *arg) {
 	M4_LoadStage(8, "platform init (sys_3ds + GL layer)");
 
 	M4_RunClient();
+
+	JKLogCommit("after client loop returned");
 
 	/* M4-5: name the trigger that ended the client loop BEFORE the
 	 * teardown ladder runs, so the exit is on record from the first
@@ -114,11 +204,14 @@ int main(int argc, char **argv) {
 
 	gfxInitDefault();
 	consoleInit(GFX_BOTTOM, NULL);
-	printf("JEDI KNIGHT 3DS - %s\nM4-5: demote-rebuild conviction build\n", BUILD_TAG);
+	/* QUIET SCREENS (M5 rung 1): no banner firehose — the bottom
+	 * screen opens on its one status line. The tag line lives in
+	 * the SD log (the HLog immediately below), where it is read. */
+	HStatus("Jedi Knight - starting");
 
 	mkdir(PORT_DIR, 0777);
 	HLogOpen(LOG_PATH);
-	HLog("JKA3DS tag=%s rsf-SystemModeExt=178MB (M4-5 on M4-4 real client)", BUILD_TAG);
+	HLog("JKA3DS tag=%s rsf-SystemModeExt=178MB (M5 rung 1 on M4-5 real client)", BUILD_TAG);
 
 	s32 mainPrio = 0x30;
 	svcGetThreadPriority(&mainPrio, CUR_THREAD_HANDLE);

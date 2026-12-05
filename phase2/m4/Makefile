@@ -15,12 +15,12 @@ include $(DEVKITARM)/3ds_rules
 # patched) on the clean-room GL layer + platform3ds/ (the 11 seams).
 OJ		:=	$(HOME)/workspace/research_notes/jedi-knight-deep/round2/downloads/OpenJK
 GLDIR		:=	$(TOPDIR)/../gl-layer
-TARGET		:=	jka3ds_m4boot5
+TARGET		:=	jka3ds_m5b1
 BUILD		:=	build
-SOURCES		:=	source platform3ds code/client code/qcommon code/server code/ui code/game code/mp3code sharedsys sharedq safeq minizip rd-vanilla rd-common
+SOURCES		:=	source platform3ds code/client code/qcommon code/server code/ui code/game code/cgame code/icarus code/Ratl code/Ravl code/Rufl code/mp3code sharedsys sharedq safeq minizip rd-vanilla rd-common
 INCLUDES	:=	$(TOPDIR)/platform3ds/include $(GLDIR)/include $(TOPDIR)/rd-vanilla $(TOPDIR) $(TOPDIR)/code $(TOPDIR)/code/game $(TOPDIR)/code/cgame $(TOPDIR)/code/icarus $(TOPDIR)/code/Ratl $(TOPDIR)/code/Ravl $(TOPDIR)/code/Rufl $(TOPDIR)/generated $(OJ)/shared $(OJ)/shared/sys $(OJ)/code $(OJ)/code/qcommon $(OJ)/shared/qcommon $(OJ)/code/rd-common $(OJ)/lib/gsl-lite/include $(OJ)/lib/minizip/include $(OJ)/lib/minizip/include/minizip $(OJ)/lib
-APP_TITLE	:= Jedi Knight 3DS M4BOOT5
-APP_DESCRIPTION	:= M4-5: demote-rebuild conviction build - retire-list fix, DEMOTECHK destination readbacks, DEMOTE-OFF A/B arm, new JK icon
+APP_TITLE	:= Jedi Knight 3DS M5B1
+APP_DESCRIPTION	:= M5 rung 1: jagame (game+cgame+icarus) statically linked; baked +map academy5 drives the real client load path
 APP_AUTHOR	:= Ghost (for Nate)
 
 ARCH	:=	-march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
@@ -48,7 +48,9 @@ export TOPDIR	:=	$(TOPDIR)
 export VPATH	:=	$(foreach dir,$(SOURCES),$(TOPDIR)/$(dir))
 export DEPSDIR	:=	$(CURDIR)/$(BUILD)
 CFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(TOPDIR)/$(dir)/*.c)))
-CPPFILES	:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(TOPDIR)/$(dir)/*.cpp)))
+# g_vehicleLoad.cpp filtered out: not in upstream's
+# SPGameGameFiles (see the GAME block below for the full note).
+CPPFILES	:=	$(filter-out g_vehicleLoad.cpp,$(foreach dir,$(SOURCES),$(notdir $(wildcard $(TOPDIR)/$(dir)/*.cpp))))
 SFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(TOPDIR)/$(dir)/*.s)))
 BINFILES	:=
 ifeq ($(strip $(CPPFILES)),)
@@ -85,6 +87,29 @@ $(REN_OFILES): CXXFLAGS += -fno-exceptions -fno-rtti
 RENAMES	:=	-DCom_Error=R_Com_Error -DCom_Printf=R_Com_Printf -DCom_DPrintf=R_Com_DPrintf -Dcom_buildScript=r_com_buildScript -Dse_language=r_se_language -Dsv_mapname=r_sv_mapname -Dsv_mapChecksum=r_sv_mapChecksum -Dwindow=jk_window
 $(REN_OFILES): CXXFLAGS += $(RENAMES)
 $(REN_OFILES): CFLAGS += $(RENAMES)
+# M5 rung 1 follow-up — JPEG enum-ABI fix (m5-1-impl.md follow-up
+# evidence): tr_image_jpg.o is the ONLY TU in the tree that includes
+# <jpeglib.h> and reads/writes jpeg_decompress_struct /
+# jpeg_compress_struct fields directly. The prebuilt portlibs
+# libjpeg.a was compiled with the toolchain's default (short) enum
+# ABI; this tree builds -fno-short-enums (the M4-3 flag-day, which
+# the savegame ABI requires). In the -fno-short-enums layout,
+# out_color_space sits at offset 44 — exactly scale_num's offset in
+# the library's layout — so LoadJPG's `cinfo.out_color_space =
+# JCS_RGB` write lands on the library's scale_num and sets it to 2,
+# and jpeg_start_decompress then decodes every JPEG at 2x in both
+# dimensions: a 1024x1024 image requests a 16 MiB
+# TAG_TEMP_WORKSPACE, and the repeated 4x-oversized decode
+# workspaces fragment the 96 MiB libc heap (mallinfo at failure:
+# 36.0 MB free in 8,852 blocks, no contiguous 16 MiB) until
+# Z_Malloc fails in the ingame.menu precache with only 18.6 MB of
+# zone live. Compiling this one TU with the library's own enum ABI
+# restores the layout agreement. No enum crosses this TU's
+# boundary: LoadJPG / LoadJPGFromBuffer / RE_SaveJPG signatures
+# are pointer/int only, and R_Malloc's memtag argument is a
+# register-passed constant.
+tr_image_jpg.o: CXXFLAGS += -fshort-enums
+tr_image_jpg.o: CFLAGS += -fshort-enums
 # M5 rung 1 — jagame objects (m5-plan.md §6.2 B5/D10): the SP game
 # module set (code/game + code/cgame + code/icarus + code/Ratl +
 # code/Ravl + code/Rufl) builds with upstream's SPGameDefines
@@ -96,15 +121,57 @@ $(REN_OFILES): CFLAGS += $(RENAMES)
 # RENAMES did for the renderer: renames apply to jagame TUs only,
 # engine symbols are never renamed; every entry names the collision
 # it resolves (the full list is a deliverable in m5-1-impl.md).
-GAME_CPPFILES	:=	$(notdir $(wildcard $(TOPDIR)/code/game/*.cpp)) $(notdir $(wildcard $(TOPDIR)/code/cgame/*.cpp)) $(notdir $(wildcard $(TOPDIR)/code/icarus/*.cpp)) $(notdir $(wildcard $(TOPDIR)/code/Ratl/*.cpp)) $(notdir $(wildcard $(TOPDIR)/code/Ravl/*.cpp)) $(notdir $(wildcard $(TOPDIR)/code/Rufl/*.cpp))
+# g_vehicleLoad.cpp is NOT in upstream's SPGameGameFiles (113 game
+# TUs; the snapshot's code/game dir carries it as a 114th, stale
+# file whose vehFields table predates the current g_vehicles.h —
+# it does not compile against its own tree's headers, and
+# upstream's live vehicle loader is bg_vehicleLoad.cpp).
+GAME_CPPFILES	:=	$(filter-out g_vehicleLoad.cpp,$(notdir $(wildcard $(TOPDIR)/code/game/*.cpp))) $(notdir $(wildcard $(TOPDIR)/code/cgame/*.cpp)) $(notdir $(wildcard $(TOPDIR)/code/icarus/*.cpp)) $(notdir $(wildcard $(TOPDIR)/code/Ratl/*.cpp)) $(notdir $(wildcard $(TOPDIR)/code/Ravl/*.cpp)) $(notdir $(wildcard $(TOPDIR)/code/Rufl/*.cpp))
 GAME_OFILES	:=	$(GAME_CPPFILES:.cpp=.o)
-GAME_RENAMES	:=
+# The complete monolith collision list from the first full link
+# (9 multiple-definition errors, 0 undefined references; evidence
+# scratch/m5b1/build7.log, analysis in m5-1-impl.md). Every entry
+# is a DLL-world private copy: upstream linked jagame as its own
+# module, so game/cgame carried their own trap forwarders, scratch
+# buffers and entry points alongside the engine's/UI's. Renaming
+# the jagame side preserves DLL semantics exactly — each module
+# keeps calling its own copy, as it did across the DLL boundary.
+#   TranslateSaberColor  game NPC_stats.cpp vs ui ui_saber.cpp
+#                        (byte-identical helper, copied by Raven)
+#   Com_Error/Com_Printf game g_main.cpp trap forwarders
+#                        (gi.Error/gi.Printf) vs engine common.cpp
+#   com_buildScript      game g_main.cpp's own cvar_t* vs
+#                        engine common.cpp (renderer has its own
+#                        third copy, already r_com_buildScript)
+#   SaberParms           game wp_saberLoad.cpp 1 MiB parse buffer
+#                        vs ui_saber.cpp's 512 KiB buffer
+#   vmMain               cgame cg_main.cpp entry point vs the UI
+#                        module's vmMain in ui_main.cpp — the
+#                        dispatch in sys_3ds_dispatch.cpp declares
+#                        cg_vmMain by that name (plan §2.1: exactly
+#                        one vmMain may answer to the name, and it
+#                        must not be cgame's)
+#   animTable            cgame animtable.h header table vs the
+#                        same header included by ui_shared.cpp
+#   trap_CIN_PlayCinematic / trap_CIN_StopCinematic
+#                        cgame cg_syscalls.cpp traps vs the UI
+#                        module's traps in ui_syscalls.cpp
+GAME_RENAMES	:=	-DTranslateSaberColor=G_TranslateSaberColor -DCom_Error=G_Com_Error -DCom_Printf=G_Com_Printf -Dcom_buildScript=g_com_buildScript -DSaberParms=G_SaberParms -DvmMain=cg_vmMain -DanimTable=cg_animTable -Dtrap_CIN_PlayCinematic=cg_trap_CIN_PlayCinematic -Dtrap_CIN_StopCinematic=cg_trap_CIN_StopCinematic
 $(GAME_OFILES): CXXFLAGS += -DSP_GAME $(GAME_RENAMES)
 # M5 rung 1 Gate 1B variant knob: build-m5-1b.sh passes
 # M5BOOTDEF=-DM5_BADMAP_PROBE so only client_boot.o rebuilds with
 # the bad-map baked command line (failure-path probe; gate-only
 # artifact, never shipped). Empty for every normal build.
 client_boot.o: CXXFLAGS += $(M5BOOTDEF)
+# M5 rung 2 variant knobs (build-m5-2.sh): JKMAINDEF carries
+# -DBUILD_TAG / -DJK_CTRU_LINEAR_HEAP_MB for source/main.cpp only
+# (the shipping rung-2 build stamps its tag and declares the
+# 64 MiB linear heap there; the gate twin keeps the proven 48);
+# JKZDEF carries -DJK_PNG_ARENA_DISABLE for z_memman_pc.o in the
+# diagnostic configuration only (pre-fix PNG routing, for the
+# conviction soak). Empty for every other build.
+main.o: CXXFLAGS += $(JKMAINDEF)
+z_memman_pc.o: CXXFLAGS += $(JKZDEF)
 ioapi.o unzip.o: CFLAGS += -DUSE_FILE32API
 all: $(OUTPUT).3dsx
 $(OUTPUT).3dsx: $(OUTPUT).elf

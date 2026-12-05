@@ -1052,3 +1052,84 @@ exit + sdmc:/jka/m4boot.log — the census is the payload).
   hardware run's, by design. Built in a tree copy (m45-build-
   tree/) because the shared tree moved to M5B1 mid-task;
   provenance in m4-5-impl.md §9a. Card: builds/test-card-m4-5.md.
+- M5 rung 1 (M5B1): jagame+cgame+icarus+Ratl/Ravl/Rufl static
+  link (302 objects; 9 collisions, all renamed jagame-side only —
+  list in m5-1-impl.md), dispatch seams live (dllEntry/vmMain
+  bind at ELF-exact addresses, vmMain = cgame's cg_vmMain),
+  baked +map academy5 + MAP watchdog + CG_S_REGISTERSOUND
+  counter. Gate 1 FAIL on the gate's budget rule: the load dies
+  at cgame precache on Z_Malloc 16777216 (TAG_TEMP_WORKSPACE);
+  failure dump = zone live 18.60 MB / peak 39.33 MB (peak
+  byte-identical to rung 0). Diagnostic run convicted LoadJPG's
+  width*height*4 workspace; no asset in the pk3s explains a
+  2048x2048 decode — filename + mallinfo diagnostic is the named
+  next step. No hardware card. Quiet screens landed (Nate's
+  rule): HLog is SD-only, bottom screen = one HStatus line +
+  the loadscreen LOAD line; SD log census verified unchanged.
+  TMD still reads 5.0.0 (makerom drops -ver minor/micro).
+
+## M4-6 — the sentinel discriminator (Dec 4, 2026)
+- Built per hardware-verdict-m4-5.md §8 in a tree copy
+  (scratch/m46-build-tree; M4 configuration restored from
+  repo-push staging, M4-5 §9a method). Three sentinel arms, one
+  identical 64x64 position-pattern (R=x*4, G=y*4, B=8px checker):
+  CONTROL (synchronous upload under a closed frame), DEMOTE-VRAM
+  (the exact demote path into VRAM), DEMOTE-LINEAR (same demote,
+  rebuild force-routed to a linear destination). Readbacks at
+  +1/+2/+10/+60 presents with classification (zeros%, landOff,
+  srcOff, cross, first16); quads drawn last every frame at fixed
+  positions (white/red/green borders). Retire list KEPT
+  (exonerated, and the discriminator rides the exact M4-5 path);
+  DEMOTECHK live; exit ladder untouched; console as M4-5.
+- Azahar gate PASS (isolated azahar-m6 dir): MENU REACHED,
+  SETUP x3, TRIGGER AGREE x3 (linear arm's storage=linear
+  confirmed), all boundary readbacks, quads on screen, START
+  exit clean, zero FATAL. Azahar readbacks: DEMOTE-LINEAR
+  MATCH@+1; VRAM arms DIFF with zeros=100% (Azahar's known
+  VRAM-readback divergence; the photo question is hardware's).
+- ANALYTICAL RESULT (impl §4a): the verdict's 0x9dc5 caveat is
+  resolved without hardware. FNV-1a of an all-zero buffer whose
+  length is a multiple of 2^14 ends in 0x9dc5; computed all-zero
+  FNVs match ALL THREE observed dest checksums EXACTLY (16 KiB
+  38699dc5, 512 KiB 6abc9dc5, 1 MiB 545c9dc5). M4-5's hardware
+  readbacks were all-zero buffers, full extent: the queued
+  copies did not land at the recorded VRAM addresses. The
+  readback mechanism is acquitted; the open question is now
+  only whether the GPU samples the pattern from elsewhere
+  (photo) or the copies land nowhere (photo black/wrong).
+- CIA builds/jka3ds-M4BOOT6.cia (1,397,184 B, md5
+  0a03f0d3bbdc8511865a896d0f8c2da0): frozen title
+  0x0004000004A4C200, TMD version parse-back 6144 = 6.0.0
+  (clears the 5.0.0 collision), JK icon verified embedded.
+  Card: builds/test-card-m4-6.md. Push staged at
+  ~/workspace/repo-push/jk-m4-6.paths (14 paths), NOT pushed.
+  The four gl-layer files were copied back to the shared tree
+  (purely additive diffs); the m4/ M4-6 configuration lives in
+  the build tree + staging set.
+- 2026-12-04 M4-7 (clamp / integration source — NO separate test
+  build, per Nate's change of plan): the cheat-sheet audit's fix.
+  The demote branch, demotePending + the deferred-demote design,
+  DEMOTECHK, the M4-6 sentinel section, the A/B switch and
+  jkaForceLinearOnce are DELETED; texParamCommon's MIN_FILTER arm
+  no longer rebuilds in either direction; jkaTexReassert's
+  maxLevel write is the audit's clamp (0 for non-mipmap filters,
+  allocLevels-1 otherwise) — the only maxLevel write in the file.
+  Retire list stays (upload-path users only). gl_texture.c
+  1,816 → 1,322 lines. Deliverable = phase2/m4-7-clamp.patch
+  (5 files, applies cleanly to the shared tree, verified) +
+  phase2/m4-7-impl.md (removal list, grep evidence, gate
+  evidence, integration instructions) for the M5 rung-1 crew to
+  ship inside their build. Azahar gate (isolated azahar-m7,
+  evidence-20261204-233229): MENU REACHED; 76 CLAMP lines incl.
+  bind-time pins for tex 2083/2056 on their load-time data
+  pointers; ZERO rebuild-machinery lines; census arms B–E
+  complete; START exit clean; zero FATAL/panic. Gate-vehicle CIA
+  builds/jka3ds-M4BOOT7.cia (TMD 7168 = 7.0.0, md5
+  f6fbe2fb5d4b83e72377d17c677068f0) is UNPUBLISHED — Nate will
+  never be asked to install it; no test card. The falsifiable
+  prediction (clean art + crisp text in one configuration) rides
+  the rung-1 build's first hardware card. Push staged at
+  ~/workspace/repo-push/jk-m4-7.paths, NOT pushed. NOTE: the
+  shared tree's gl-layer files are deliberately UNMODIFIED — the
+  patch is the vehicle, so the snapshot does not diverge from
+  what the rung-1 crew integrates.

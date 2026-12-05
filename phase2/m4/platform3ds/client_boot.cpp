@@ -18,23 +18,31 @@
  *                         REACHED. Ships bounded: cap 512 + picmip
  *                         1; full-res waits for the M5 residency
  *                         measurement. See m4-5-impl.md §5.)
- *   +map academy5         (M5 rung 1: appended LAST so it executes
- *                         after Com_Init's defaults; drives the full
- *                         SV_SpawnServer -> SV_InitGameProgs ->
- *                         CL_InitCGame path. M5_BADMAP_PROBE builds
- *                         swap in a nonexistent map instead — the
- *                         Gate 1B failure-path probe, a build-time
- *                         variant, never a config swap.)
+ *   NO +map.              (M5B4, Nate's real-user-path rule, Dec 5
+ *                         2026: the port boots to the client's own
+ *                         main menu and the player navigates and
+ *                         starts the game himself — menu -> New
+ *                         Game -> academy5 through the game's own
+ *                         UI flow. The M5 rung-1 "+map academy5"
+ *                         auto-launch is REMOVED, and with it the
+ *                         M5_BADMAP_PROBE gate variant: there is
+ *                         no bypass left to probe. One part
+ *                         complete and working at a time, menus
+ *                         first — the same rule that ended Jak's
+ *                         flyover era.)
  * Watchdog: after >=300 Com_Frame iterations with cls.state ==
  * CA_DISCONNECTED and the UI key catcher active, print the scope's
  * M4 MENU REACHED line exactly once. M5 rung 1 adds a second
  * watchdog: first CA_ACTIVE prints M5 MAP REACHED + a zone_details
- * dump + STACK watermark + the CG_S_REGISTERSOUND census; if
- * CA_ACTIVE is never reached within M5_MAP_FRAME_BUDGET frames,
- * M5 MAP NOT REACHED names the last state so a silent hang is
- * distinguishable from an ERR_DROP recovery in the log alone. */
+ * dump + STACK watermark + the CG_S_REGISTERSOUND census. M5B4:
+ * the NOT REACHED budget now runs from LOAD START (the first
+ * CA_LOADING/PRIMED/CINEMATIC frame, logged as M5 LOAD STARTED)
+ * instead of from boot — with a menu-first boot, sitting in the
+ * menu is a legitimate state, not a hang; only a started load
+ * that never activates is one. */
 #include <3ds.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "qcommon/q_shared.h"
@@ -46,13 +54,14 @@
 #include "jka_gl.h"          /* M4-4: jkaGLClear* for the menu-entry clean frame */
 #include "jka_gl_platform.h" /* JkaGlSubmitStats draw-activity probe + M4-4 arms */
 
-/* M4-5 build copy: the M5 rung-1 M5_MAP_COMMAND ("+map academy5")
- * is REMOVED — M4-5 is a menu build; the client must idle at the
- * main menu for the demote A/B + arms, not load a map. */
+/* M5B4: no map command is baked in — the client boots to its own
+ * main menu (see the header comment). The M5_BADMAP_PROBE variant
+ * is retired with the bypass it probed. */
 #define M4_CMDLINE "+set fs_basepath sdmc:/jka +set fs_homepath sdmc:/jka " \
 				   "+set com_bootlogo 0 +set s_initsound 0 +set r_picmip 1"
 
-/* M5 rung 1: frames without CA_ACTIVE before the NOT REACHED line.
+/* M5 rung 1: frames without CA_ACTIVE before the NOT REACHED line,
+ * counted from LOAD START since M5B4 (see the header comment).
  * Azahar runs at ~30% speed and the full client load is long; the
  * gate allows >=600 s wall before judging a hang. At the ~13 fps
  * Azahar frame reports show, 9000 frames is ~11 minutes of wall —
@@ -70,15 +79,12 @@ void M4_RunClient(void) {
 	cmdline[sizeof(cmdline) - 1] = 0;
 
 	HLog("M4 client boot: Com_Init cmdline = \"%s\"", cmdline);
-	/* M4-5 DEMOTE A/B (hardware-verdict-m4-4.md §10 witness 2):
-	 * phase A starts NOW, before any texture's first bind — the
-	 * layer's demote switch defaults OFF, so every NoMip demote is
-	 * held and the menu renders M4-3-style (correct content, mip-
-	 * sampled font) until the sequencer flips phase B at menu
-	 * frame 30. If phase A reads correct and phase B reads noise,
-	 * the rebuild path stands convicted independent of checksums;
-	 * if phase B reads crisp, the M4-5 retire fix holds. */
-	HLog("M4-5 DEMOTE A/B phase A: demote OFF from boot (M4-3 behaviour) — pending demotes held until phase B at menu frame 30");
+	/* M4-7 (via m4-7-clamp.patch): the M4-5 DEMOTE A/B phase-A
+	 * HLog that stood here is DELETED with the demote rebuild
+	 * (cheatsheet-texture-audit.md). There is no phase A: the
+	 * clamp is unconditional from the first bind — NoMip
+	 * textures sample level 0 only, on their load-time bytes. */
+	HLog("M4-7: clamp build — NoMip textures pinned to maxLevel 0 from first bind, load-time bytes untouched (no phase A/B, no demote switch)");
 	M4_LoadStage(24, "Com_Init entered (real client)");
 
 	g_m4ExitKind = M4_EXIT_NONE;
@@ -93,6 +99,25 @@ void M4_RunClient(void) {
 		return;
 	}
 	g_m4RecoveryArmed = true;
+
+	/* M5B4 PARACHUTE (menu-path load headroom): gate runs 4 and 6
+	 * convicted a deterministic menu-path load failure the cold
+	 * +map loads never hit — deep in academy5's load (renderer
+	 * texture phase), a 1,048,621-byte Z_Malloc (TAG_FILESYS) fails
+	 * with the 96 MiB main heap at 95.9 MB used / 4.68 MB free in
+	 * 8,419 blocks: no contiguous hole big enough. The menu-first
+	 * path reaches the load with the menu's full resident set in
+	 * the heap; the cold path loaded before that set existed.
+	 * Reserve one contiguous 3 MiB block NOW, while the heap is
+	 * fresh, and release it the moment a load starts (see the
+	 * frame loop): the release re-opens a >=3 MiB contiguous hole
+	 * exactly when the load's large FS reads arrive. If the
+	 * reserve itself fails, log it and continue without — the
+	 * menu still works; only the load is exposed. */
+	static void *s_parachute = NULL;
+	s_parachute = malloc(3u * 1024u * 1024u);
+	HLog("M5B4 PARACHUTE: %s (3 MiB contiguous, held until load start)",
+		 s_parachute ? "reserved at boot" : "RESERVE FAILED — continuing without");
 
 	StackMark("before Com_Init");
 	Com_Init(cmdline);
@@ -111,6 +136,8 @@ void M4_RunClient(void) {
 	bool menuLogged = false;
 	bool mapLogged = false;     /* M5 rung 1: M5 MAP REACHED printed */
 	bool mapMissLogged = false; /* M5 rung 1: M5 MAP NOT REACHED printed */
+	bool loadStarted = false;   /* M5B4: a menu-initiated load has begun */
+	unsigned loadStartFrame = 0; /* M5B4: frame of M5 LOAD STARTED */
 	int menuFrames = 0; /* M4-4: Com_Frame count since MENU REACHED (arm sequencer) */
 	u64 loopT0 = osGetTime();
 	u64 lastReport = loopT0;
@@ -124,8 +151,61 @@ void M4_RunClient(void) {
 		 * payload, taken at the first active frame. */
 		if (!mapLogged) {
 			int st = M4_CLSState();
+			/* M5B4 PARACHUTE release: the first frame the
+			 * connection state shows a load under way (the map
+			 * command's own frame returns in a forward state —
+			 * CONNECTING/CHALLENGING/CONNECTED — before the
+			 * load's deep phases run in later frames), drop the
+			 * boot reserve so its contiguous hole is available
+			 * to the load's large FS reads. */
+			if (s_parachute && (st == CA_CONNECTING || st == CA_CHALLENGING ||
+								st == CA_CONNECTED || st == CA_LOADING ||
+								st == CA_PRIMED || st == CA_CINEMATIC ||
+								st == CA_ACTIVE)) {
+				free(s_parachute);
+				s_parachute = NULL;
+				HLog("M5B4 PARACHUTE released at load start (state=%d frames=%u)", st, frames);
+				/* M5B5 (verdict-m5-4 §9.4): the LOAD STARTED
+				 * witness below is keyed to the first
+				 * CA_LOADING/PRIMED/CINEMATIC frame — but the
+				 * M5B4 hardware load died before any of those
+				 * states was ever observed, so the line never
+				 * printed even though the load demonstrably
+				 * started here. Fire the same witness on the
+				 * parachute's release condition: the release
+				 * IS the load-start proof (the connection
+				 * state first moved forward), and the NOT
+				 * REACHED budget now starts from a line that
+				 * cannot be skipped by dying early. */
+				if (!loadStarted) {
+					loadStarted = true;
+					loadStartFrame = frames;
+					HLog("M5 LOAD STARTED (menu-initiated) state=%d frames=%u (parachute-release witness, M5B5)", st, frames);
+				}
+			}
+			/* QUIET SCREENS (M5 rung 1): the bottom screen's one
+			 * status line tracks the load while it runs. HStatus
+			 * redraws only on change, so polling per frame here
+			 * costs nothing after the first call. The loadscreen's
+			 * LOAD line keeps its own row during the load. M5B4:
+			 * the strings are generic — with a menu-first boot the
+			 * host does not know (and must not presume) which map
+			 * the player picked. */
+			if (st == CA_LOADING || st == CA_PRIMED || st == CA_CINEMATIC) {
+				if (!loadStarted) {
+					/* M5B4: the menu-initiated load's first frame.
+					 * This line is the log's proof the game's own
+					 * UI flow started a level (no +map exists in
+					 * this build to start one any other way). */
+					loadStarted = true;
+					loadStartFrame = frames;
+					HLog("M5 LOAD STARTED (menu-initiated) state=%d frames=%u", st, frames);
+				}
+				HStatus("Loading...");
+			}
 			if (st == CA_ACTIVE) {
 				mapLogged = true;
+				HStatus("In game");
 				HLog("M5 MAP REACHED state=%d frames=%u", st, frames);
 				StackMark("at M5 MAP REACHED");
 				HLog("M5 MAPZONE post-load zone dump follows (zone_details)");
@@ -133,9 +213,30 @@ void M4_RunClient(void) {
 				Cbuf_Execute();
 				HLog("M5 SOUND CENSUS CG_S_REGISTERSOUND calls during load = %d (s_initsound 0, null backend)",
 					 M5_CGRegisterSoundCount());
-			} else if (!mapMissLogged && frames >= M5_MAP_FRAME_BUDGET) {
+				/* M5B4 RING: the staging ring's since-boot record at
+				 * the moment the level is up — high-waters prove
+				 * submissions appended (a single draw's footprint
+				 * is far below these), the flush count names how
+				 * many wraps fenced before reusing ring space. */
+				{
+					unsigned rvh, rih, rfl;
+					jkaGLDebugRingStats(&rvh, &rih, &rfl);
+					HLog("M5B4 RING at MAP REACHED (since boot): vertex high-water=%u/65536 index high-water=%u/65536 flushes=%u",
+						 rvh, rih, rfl);
+				}
+				/* M5B4 COPY RELEASE: retained level-0 CPU copies
+				 * freed at build (mip-chain/ETC builds) since boot —
+				 * the main-heap headroom the menu-path load needed
+				 * (gate runs 4/6/7). */
+				{
+					unsigned crel; size_t cbytes;
+					jkaGLDebugCopyStats(&crel, &cbytes);
+					HLog("M5B4 COPY RELEASE at MAP REACHED (since boot): copies released=%u bytes returned=%u",
+						 crel, (unsigned)cbytes);
+				}
+			} else if (!mapMissLogged && loadStarted && frames - loadStartFrame >= M5_MAP_FRAME_BUDGET) {
 				mapMissLogged = true;
-				HLog("M5 MAP NOT REACHED lastState=%d frames=%u (budget %d exhausted; loop continues)",
+				HLog("M5 MAP NOT REACHED lastState=%d frames=%u (budget %d from LOAD START exhausted; loop continues)",
 					 st, frames, M5_MAP_FRAME_BUDGET);
 				StackMark("at M5 MAP NOT REACHED");
 			}
@@ -149,6 +250,7 @@ void M4_RunClient(void) {
 				HLog("M4 MENU REACHED state=CA_DISCONNECTED frames=%u fps=%.1f keyCatchers=0x%x",
 					 frames, ms ? (double)frames * 1000.0 / (double)ms : 0.0, catchers);
 				menuLogged = true;
+				HStatus("Menu");
 				/* M4-4 FIX 1 — yellow bar (m4-3-yellowbar.md, verdict
 				 * §9.2): the bar is the host loadscreen's 88%
 				 * progress-fill, still sitting in the presented frame
@@ -221,13 +323,16 @@ void M4_RunClient(void) {
 				jkaGLDebugSetTexSubFreeze(1);
 				HLog("M4-4 ARM E ON: cinematic TexSub freeze — the corner block must stop changing (verdict 9b)");
 			} else if (menuFrames == 30) {
-				/* M4-5 DEMOTE A/B phase B: ~2 s of phase-A menu is on
-				 * screen (and in any video); now let every held
-				 * demote rebuild at its next bind, through the
-				 * retire-list fix, with DEMOTECHK readbacks armed
-				 * on the font (2083) and the cinematic (2056). */
-				jkaGLDebugSetDemoteEnabled(1);
-				HLog("M4-5 DEMOTE A/B phase B: demote ON — pending NoMip demotes rebuild at next bind (M4-5 retire path + DEMOTECHK)");
+				/* M4-7 (via m4-7-clamp.patch): this slot held the
+				 * M4-5 demote A/B phase-B flip. It is DELETED with
+				 * the demote rebuild (cheatsheet-texture-audit.md):
+				 * jkaGLDebugSetDemoteEnabled no longer exists.
+				 * The clamp build has no phase B — NoMip textures
+				 * carry maxLevel = 0 from their first bind, on
+				 * their load-time bytes. This line marks the
+				 * point in the sequence so the log reader is not
+				 * left looking for the flip. */
+				HLog("M4-7: clamp build — no demote phase B at this point in the sequence (deleted with the rebuild; CLAMP lines at load/bind are the NoMip record)");
 			} else if (menuFrames == 1206) {
 				jkaGLDebugSetTexSubFreeze(0);
 				HLog("M4-4 ARM E OFF: cinematic freeze window ended (texSubFrozen=%u)", jkaGLDebugTexSubFrozen());
@@ -247,15 +352,22 @@ void M4_RunClient(void) {
 			 * report — distinguishes "backend not drawing" from
 			 * "drawing but not displaying". */
 			JkaGlSubmitStats ls;
+			unsigned rvh, rih, rfl;
+			unsigned crel; size_t cbytes;
+			unsigned pvsub, pvverts;
 			jkaGLDebugGetSubmitStats(&ls);
 			jkaGLDebugResetSubmitStats();
-			HLog("M4 frames=%u elapsed=%llu ms fps=%.1f state=%d draws(submits w/g=%u/%u verts=%u fetchVerts=%u) layerFrames=%u texSubApplied=%u texSubDropped=%u texSubFrozen=%u", frames,
+			jkaGLDebugRingStats(&rvh, &rih, &rfl);
+			jkaGLDebugCopyStats(&crel, &cbytes);
+			jkaGLDebugPreviewDraws(&pvsub, &pvverts);
+			HLog("M4 frames=%u elapsed=%llu ms fps=%.1f state=%d draws(submits w/g=%u/%u verts=%u fetchVerts=%u) layerFrames=%u texSubApplied=%u texSubDropped=%u texSubFrozen=%u ring(vHigh=%u iHigh=%u flushes=%u) copiesReleased=%u(%uB) previewDraws=%u(%u verts)", frames,
 				 (unsigned long long)ms, ms ? (double)frames * 1000.0 / (double)ms : 0.0,
 				 M4_CLSState(), ls.submits[0], ls.submits[1],
 				 ls.verts[0] + ls.verts[1], ls.fetchVerts,
 				 jkaGL_PlatformFrameCount(),
 				 jkaGLDebugTexSubApplied(), jkaGLDebugTexSubDropped(),
-				 jkaGLDebugTexSubFrozen());
+				 jkaGLDebugTexSubFrozen(), rvh, rih, rfl, crel, (unsigned)cbytes,
+				 pvsub, pvverts);
 		}
 	}
 
