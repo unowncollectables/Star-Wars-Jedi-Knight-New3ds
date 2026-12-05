@@ -13,6 +13,17 @@
  * and by IN_Frame itself. */
 extern volatile bool g_m4ExitRequested;
 
+/* M4-4 (registry class 44, programme-support/audit-class44.md §2.3):
+ * WHY the exit was requested. Set by the main thread ONLY when
+ * aptMainLoop() returns false — i.e. a parked (HOME/APT) exit, where
+ * GSP stops delivering events and every GX-queue wait in the
+ * teardown libraries (C3D_RenderTargetDelete / C3D_Fini, both
+ * gxCmdQueueWait(-1); gfxExit's VBlank wait) is unbounded. A START
+ * exit never sets it. When parked, the host skips the teardown
+ * waits whole (flushed SKIPPED lines); process exit reclaims
+ * everything. Read by the worker (teardown) and main (gfxExit). */
+extern volatile bool g_m4ExitParked;
+
 /* Sys_Error / Sys_Quit recovery: armed by M4_RunClient around the
  * whole client run. Sys_Error longjmps here with kind SYSERROR,
  * Sys_Quit with kind QUIT — the platform Sys_Error never returns to
@@ -39,5 +50,14 @@ int M4_KeyCatchers(void);	/* KEYCATCH_* bitmask (q_shared.h) */
 /* The client boot loop (platform3ds/client_boot.cpp). Runs entirely
  * on the worker thread; returns when the client exits or errors. */
 void M4_RunClient(void);
+
+/* M5 rung 0 collision-only probe (platform3ds/cm_probe.cpp). Compiled
+ * into every M4-based binary but called only by M5 rung-0 builds. */
+void M5_CMProbe(void);
+
+/* M5 rung 1 sound-off census (code/client/cl_cgame.cpp, vendored M5
+ * patch): number of CG_S_REGISTERSOUND syscalls cgame has made into
+ * the never-started sound system since boot. */
+int M5_CGRegisterSoundCount(void);
 
 #endif /* M4_PLATFORM_H */
