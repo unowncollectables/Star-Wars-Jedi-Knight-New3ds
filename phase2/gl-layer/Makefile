@@ -26,7 +26,8 @@ CFLAGS  := -O2 -Wall -Wextra -mword-relocations -ffunction-sections \
 
 BUILD   := build
 SRCS    := src/gl_core.c src/gl_state.c src/gl_matrix.c \
-           src/gl_texture.c src/gl_draw.c src/gl_stubs.c
+           src/gl_texture.c src/gl_draw.c src/gl_stubs.c \
+           src/etc1_codec.c
 OBJS    := $(SRCS:src/%.c=$(BUILD)/%.o) $(BUILD)/vshader_shbin.o
 LIB     := $(BUILD)/libjkagl.a
 
@@ -63,6 +64,7 @@ hostcheck:
 	gcc -DJKA_GL_NO_BACKEND -Wall -Wextra -Iinclude -Isrc -c src/gl_texture.c -o /tmp/jkagl-host/gl_texture.o
 	gcc -DJKA_GL_NO_BACKEND -Wall -Wextra -Iinclude -Isrc -c src/gl_draw.c    -o /tmp/jkagl-host/gl_draw.o
 	gcc -DJKA_GL_NO_BACKEND -Wall -Wextra -Iinclude -Isrc -c src/gl_stubs.c   -o /tmp/jkagl-host/gl_stubs.o
+	gcc -Wall -Wextra -Iinclude -Isrc -c src/etc1_codec.c -o /tmp/jkagl-host/etc1_codec.o
 	ar rcs /tmp/jkagl-host/libjkagl-host.a /tmp/jkagl-host/*.o
 	@echo "host check OK: /tmp/jkagl-host/libjkagl-host.a"
 
