@@ -110,6 +110,7 @@ cvar_t	*com_validateZone;
 zone_t	TheZone = {};
 
 #include <malloc.h>	/* JK M5 rung 2: mallinfo() at the Z_Malloc failure branch */
+#include <3ds.h>		/* JK M5B12: linearAlloc / linearSpaceFree for the MAPGLA backing */
 
 /* ------------------------------------------------------------------
  * JK M5 rung 1 — TAG_TEMP_WORKSPACE arena (vendored-file change;
@@ -152,6 +153,39 @@ zone_t	TheZone = {};
  * never corrupting: free-list neighbours are located by their
  * own header addresses, and coalescing is best-effort) — a
  * bounded, accounted imperfection, accepted in the design.
+ *
+ * JK M5B13 SUPERSESSION — the paragraph above is FALSIFIED as
+ * a design acceptance, by hardware (hardware-verdict-m5-12.md).
+ * "Coalescing is best-effort" was the defect: JKArena_Free's
+ * merge test is EXACT adjacency (next header == this header +
+ * this block's recorded total), and the recorded total is the
+ * stamped REQUEST total, which understates every carved extent
+ * by its alignment pad (0-7 B) — or, on an absorb, by pad +
+ * remainder (up to 31 B). Two physically adjacent free blocks
+ * therefore compared unequal at almost every seam, and the
+ * merge never fired: M5B12's workspace arena died holding
+ * 5,125,972 B free in 2,607 unmergeable blocks, largest hole
+ * 4,098,760 B — 95,540 B short of the 4,194,304 B decode
+ * request the same arena had already served at peak, with
+ * livepayload = 0. The fix is a matched pair, in JKArena_Alloc
+ * and JKArena_Free below: (1) Alloc no longer absorbs a
+ * sub-header remainder — a block whose remainder is 1-23 B is
+ * skipped, so every carved extent is EXACTLY align8(request
+ * total); (2) Free re-derives that extent from the recorded
+ * size (align8 of the recorded total, minus header+tail) and
+ * stamps it back before insertion, so every free block's
+ * recorded total EQUALS its true extent and the existing
+ * exact-adjacency merge arithmetic becomes exact. Neither
+ * change alone suffices: (1) without (2) leaves the split pad
+ * as a seam; (2) without (1) would strand absorb remainders
+ * as unowned gaps no free block covers. The payload
+ * accounting is untouched: Alloc adds the request size and
+ * Free subtracts the recorded (request) size BEFORE the
+ * normalisation, so iLivePayload/iPeakPayload keep their
+ * historical meaning against every prior verdict. All four
+ * arenas share this allocator, so all four are healed by
+ * construction (the uniformity rule); the hunk arena carried
+ * the same disease (971 free blocks at the M5B12 death).
  * ------------------------------------------------------------------ */
 // JK M5 rung 2 resize: 16 MiB -> 8 MiB. The 16 MiB figure was
 // set in rung 1 when a 16 MiB JPEG decode was believed real;
@@ -172,8 +206,76 @@ zone_t	TheZone = {};
 // (4,194,304 B + its row-pointer array); the PNG arena's
 // hardware peak to date is 2,099,200 B (M5B4). Oversize
 // requests still fall back to the libc path, logged.
-#define JK_TEMP_ARENA_BYTES	(6 * 1024 * 1024)
-#define JK_PNG_ARENA_BYTES	(6 * 1024 * 1024)
+// JK M5B7 resize: 6 MiB -> 5 MiB (both arenas). The M5B7
+// census gate's texture-phase deaths (runs 3-4) priced the
+// pool's margin: with 69 MiB of reservations the heap runs
+// at ~93 MB used through precache, and the pool needs the
+// 2 MiB more than these arenas need their last 1.19x of
+// headroom. 5 MiB still covers each arena's census worst
+// case (4,194,304 B workspace block / 4,194,304 B + row
+// array PNG decode) with ~0.8 MB to spare, and decode
+// concurrency is one at a time (see the PNG note below);
+// an oversize request falls back to the libc path, logged.
+// JK M5B13 RESIZE — priced six times, and the sixth
+// pricing is the one that ships (the full account is in
+// phase2/m5-13-impl.md). First pricing (Nate steer, Dec 6
+// 2026 — "push the console to its max"; the census as
+// floor, not ceiling): workspace arena restored to its
+// rung-1 16 MiB on a linear backing, PNG arena to 8 MiB,
+// MAPGLA to 12, FSSLOT to 8. That layout passed its Azahar
+// MENU gate — and the second pricing falsified it before
+// hardware had to: the M5B7 census gate's log prices the
+// yavin1 LOAD's post-zone-init LINEAR demand at
+// ~24,612,480 B of texture-data address span (2,670
+// textures; the linear heap is where every C3D texture
+// lives), against 45,442,048 B of linear free at zone
+// init — a linear carve ceiling of ~19.9 MiB that the
+// first pricing overshot by ~17 MiB. Second pricing:
+// workspace at the census's 8 MiB on the process heap,
+// music arena 8 MiB eager beside it (process carves
+// 72,351,744 B total). The M5B13 churn gate falsified
+// that in the menu phase, on the exact M5B12 first-gate
+// death (a 524,333 B TAG_FILESYS menu read, the pool at
+// fordblks=525,464 in 4,681 blocks). Third pricing:
+// workspace back to its proven M5B12 5 MiB, music still
+// 8 MiB — total 69,206,016 B — and the gate falsified
+// that too, same read (charmenu_bottom.tga), the pool at
+// fordblks=511,168 in 4,714 blocks: the death line is a
+// TOTAL, not a composition. A fourth pricing — workspace
+// 5 MiB, music 5 MiB, total 66,060,288 B — died further
+// into the same phase (a 131,117 B read; fordblks=
+// 496,344 in 4,700 blocks). Proven points: alive at
+// M5B12's 60,817,408 B of carves; dead at 66,060,288 B
+// and above. The menu/creation phase's pool demand
+// funds roughly ONE growth over M5B12's set, not two.
+// Final pricing (ships): a fifth pricing — workspace
+// 8 MiB with music withheld, total 63,963,136 B — died
+// in the same phase too (a 160,151 B read), and the
+// control experiment closed the question: M5B12's own
+// ship binary, booted in the same gate rig, reaches the
+// menu clean, so the rig is not the variable — the
+// carve total is. The death band is (60,817,408,
+// 63,963,136]: the menu/creation phase's pool demand
+// funds NO growth over M5B12's process total at all.
+// What ships is therefore M5B12's process layout
+// byte-for-byte — workspace arena 5 MiB, proven backing,
+// proven lazy timing — plus the one addition that costs
+// the pool nothing: the IMAGESLOT, funded from the
+// LINEAR heap beside MAPGLA (the pair the gate's menu
+// phase receipted working: IMAGESLOT 65+ serves / 49
+// busy routes; the workspace arena back to ONE free
+// block after a 5,765,718 B peak). This is the census's
+// SLOT-ONLY fallback in its purest form, and the census
+// designed it for exactly this outcome. The music arena
+// is built but its backing is WITHHELD (size 0, see its
+// note); funding it is M5B14's layout item #1. The
+// growth the budget could not fund is named carve by
+// carve in the impl doc, per the steer's escape clause.
+// Neither heap's commit moves: every backing lives
+// inside an already-declared extent (96 MiB process /
+// 48 MiB linear).
+#define JK_TEMP_ARENA_BYTES	(5 * 1024 * 1024)
+#define JK_PNG_ARENA_BYTES	(5 * 1024 * 1024)
 #define JK_TEMP_FREE_MAGIC	INT_ID('T','F','R','E')
 
 /* JK M5 rung 2 — the rung-1 arena mechanism generalised to a
@@ -223,6 +325,15 @@ typedef struct JKArena_s
 
 static JKArena_t jkArenaWorkspace = { NULL, NULL, 0, JK_TEMP_ARENA_BYTES, TAG_TEMP_WORKSPACE, "workspace", 0, 0 };
 static JKArena_t jkArenaPng       = { NULL, NULL, 0, JK_PNG_ARENA_BYTES,  TAG_TEMP_PNG,       "png",       0, 0 };
+
+/* JK M5B13: count of free blocks JKArena_Alloc skipped
+ * because their remainder was a sub-header sliver (1-23 B)
+ * the pre-M5B13 code would have absorbed (see the geometry
+ * note at the top of this file). Rides the ARENAGEOM line
+ * in JKArena_PrintStats so the skip rate is attributable
+ * per run; the skip window is 24 B wide, so a nonzero count
+ * with a healthy arena is the expected shape. */
+static int jkArenaGeomSkips = 0;
 
 /* JK M5B5 — third arena: TAG_FILESYS, for LARGE reads only.
  *
@@ -315,11 +426,497 @@ static JKArena_t jkArenaPng       = { NULL, NULL, 0, JK_PNG_ARENA_BYTES,  TAG_TE
  * next run's occupancy is attributable by size class — the
  * M5B5 holders were unnameable because sub-4 MiB serves
  * were never logged. Volume is bounded by the band itself:
- * only reads >= 1 MiB ever reach this arena. */
-#define JK_FS_ARENA_BYTES	(5 * 1024 * 1024)
-#define JK_FS_ARENA_MIN		(1 * 1024 * 1024)
+ * only reads >= 1 MiB ever reach this arena.
+ *
+ * JK M5B7 BAND FLOOR — 1 MiB -> 256 KiB (from the M5B7
+ * census gate, run 3). The gate's load cleared precache,
+ * the GLA and the CM disk image, then died in the texture
+ * phase on Z_Malloc 524,307 B TAG_FILESYS — BELOW this
+ * arena's 1 MiB band floor, so it rode the pool, which
+ * held 7,169,088 B free in 8,014 fragments (the sub-band
+ * churn's own residue) and no 512 KiB hole. This arena at
+ * that instant: free 3,502,511, largest 1,048,645 — it
+ * could have served the request the pool refused. The
+ * M5B5-era floor ("small FILESYS traffic stays on the
+ * zone as before") is what the gate falsified: the
+ * texture phase's hundreds of 256 KiB-1 MiB transient
+ * reads are precisely the traffic that shreds the pool.
+ * The floor drops to 256 KiB; sub-256 KiB traffic
+ * (configs, small metadata) stays on the pool. Overflow
+ * still falls back loudly, exactly as before.
+ *
+ * JK M5B7 RE-BALANCE — 5 MiB -> 11 MiB (the arena trade,
+ * priced per hardware-verdict-m5-6.md §II.11.2). M5B6
+ * shrank this arena 13 -> 5 MiB to fund the BSP slot; the
+ * slot's only client sits behind the precache wall, so in
+ * the M5B6-proper run the slot sat untouched (serves=0)
+ * while the shrunk arena exported its churn to the main
+ * heap: 13 arena misses against the M5B5 run's 6 —
+ * including the second character's GLM-class trio
+ * (1,346,945 / 1,303,181 / 1,337,597), seven 1,048,621 B
+ * menu-texture churn serves, a 4,194,349 B request, the
+ * 2,178,413 B yavin1 GLA and a 1,109,973 B request —
+ * ~12.5 MB of in-band traffic interleaved into the very
+ * pool whose fragmentation then killed a 1,142,214 B hunk
+ * request (§II.3 states this as the visible difference,
+ * not a proven cause; the direction is the one the design
+ * predicts). The census price for the arena's true size
+ * is on record twice: M5B5's 13 MiB arena peaked at
+ * 9,080,267 B payload (both GLM trios + churn absorbed),
+ * and M5B6's per-serve accounting names the tenants —
+ * serves 1,436,573 + 1,342,993 + 1,264,357 + 1,048,621
+ * (peak payload 5,092,544 in the 5 MiB arena, i.e. full).
+ * The two permanent pins (1,436,573 + 1,342,993, held
+ * menu -> death, never freed) classify as session-lifetime
+ * character residency: FS_ReadFile buffers (the 1,436,573
+ * serve is the pk3 census's largest .glm, 1,436,572 B,
+ * plus FS_ReadFile's +1) morphed into MODEL_GLM/MODEL_GLA
+ * pins — legitimate tenants, like the ~24 MB character
+ * residency every verdict records; the third (1,264,357)
+ * frees late in the load. 11 MiB = the measured 9.08 MB
+ * peak payload + ~1.9 MB of header/coalescing slack. The
+ * slot keeps its 18 MiB: its size is census-bound by
+ * taspir2.bsp (18,006,317 B request) and shrinking it
+ * re-opens the >= 10 MiB libc fallback M5B6 abolished,
+ * while its backing is commit-neutral either way. Funding
+ * for the +6 MiB is displacement, as with every arena
+ * here: the backing is one malloc inside the declared
+ * 96 MiB extent at Com_InitZoneMemory, and the ~12.5 MB
+ * of in-band traffic it re-absorbs is memory the general
+ * pool no longer has to interleave.
+ *
+ * JK M5B7 RETIREMENT — the arena's backing is 0 bytes as
+ * shipped (the re-balance above was the first M5B7 tree;
+ * the census gate then falsified it across runs 3-5).
+ * With the giants quarantined (BSP slot, big-file slot,
+ * hunk region), the gate's cold-path load died three
+ * times in the texture phase on un-nameable FILESYS
+ * churn — 524,307 B, then 1,048,621 B, then 4,194,349 B —
+ * each time with this arena holding 10.27 MB of model
+ * pins hostage and the pool squeezed by 67 MB of
+ * reservations. The hardware record agrees with the
+ * gate: every hardware load death in the M5 line was a
+ * NAMED GIANT (the BSP read, the GLA, the hunk
+ * requests) — never the churn — while the churn deaths
+ * appear only under reservation-heavy layouts. The
+ * arena's remaining job (churn quarantine) is worth
+ * less than its pool mass: a transient request is
+ * better served by one big shared pool (any hole fits)
+ * than by the right small container (only its holes
+ * fit). The mechanism, the band and the per-serve
+ * accounting all stay — with a 0-byte backing every
+ * in-band serve logs its miss and rides the pool, so
+ * the card keeps its FILESYS receipts and the next
+ * verdict keeps its attribution. What would bring the
+ * backing back: a hardware run dying on FILESYS churn
+ * with the giants quarantined. */
+#define JK_FS_ARENA_BYTES	(0)
+#define JK_FS_ARENA_MIN		(256 * 1024)	/* M5B7: lowered from 1 MiB — see the band-floor note above */
 #define JK_FS_ARENA_MAX		(10 * 1024 * 1024)
 static JKArena_t jkArenaFilesystem = { NULL, NULL, 0, JK_FS_ARENA_BYTES, TAG_FILESYS, "filesystem", 0, 0 };
+
+/* JK M5B11 Item 2 — name the read (hardware-verdict-m5-10.md
+ * §4/§8). M5B10's fatal 4,194,349 B TAG_FILESYS request was
+ * anonymous: the arena-miss instrument logged size only, and
+ * the payload arithmetic (1024x1024x4) could only SUGGEST a
+ * texture source. FS_ReadFile (files.cpp, vendored in M5B11)
+ * brackets its whole-file Z_Malloc with these hooks; the
+ * FILESYS routing below and every fallback line for that
+ * allocation print name=%s, so the next failure of this family
+ * arrives pre-diagnosed. The window covers exactly one
+ * allocation, so the name is the read's own. Reads that do
+ * not come through FS_ReadFile print name=? — honest, and it
+ * keeps the instrument truthful about its coverage. */
+static char jkFSReadName[256];
+static int  jkFSReadNameSet = 0;
+
+void JK_FS_ReadNameBegin( const char *psName )
+{
+	if (psName)
+	{
+		strncpy(jkFSReadName, psName, sizeof(jkFSReadName) - 1);
+		jkFSReadName[sizeof(jkFSReadName) - 1] = '\0';
+		jkFSReadNameSet = 1;
+	}
+}
+
+void JK_FS_ReadNameEnd( void )
+{
+	jkFSReadNameSet = 0;
+	jkFSReadName[0] = '\0';
+}
+
+static const char *JK_FS_CurrentReadName( void )
+{
+	return jkFSReadNameSet ? jkFSReadName : "?";
+}
+
+/* JK M5B16 — the structural-allocation bracket. M5B15's
+ * Azahar gate convicted the FSSLOT's seizure: the first
+ * in-band TAG_FILESYS allocation of the process is
+ * FS_LoadZipFile's buildBuffer (files.cpp — the pk3's
+ * permanent file directory, (entries x sizeof(fileInPack_t))
+ * + name bytes: 780,099 B for the largest pack), a lifetime
+ * RESIDENT allocated before any menu traffic exists. It
+ * claimed the single-holder transient slot at FS_Startup
+ * and never released it (freed only by FS_FreePak, at FS
+ * shutdown); all 21 transient band reads of the run took
+ * the busy fallback to the libc heap, 0 served. The claim
+ * predicate (tag + size band + two name-defined exceptions)
+ * has no lifetime axis, and this class has no name — it is
+ * not an FS_ReadFile, so the read-name hooks above never
+ * fire for it (name=? in every line it ever printed).
+ * M5B14's floor lowering admitted it: at the old 1 MiB
+ * floor the 780,099 B directory build sat below the route
+ * and rode libc, as it had in every build through M5B13.
+ *
+ * The fix is a bracket, in the read-name hooks' idiom:
+ * files.cpp raises the depth around FS_LoadZipFile's
+ * directory-build allocations (buildBuffer, fs_headerLongs,
+ * pack — the complete structural class; a tree-wide grep
+ * confines TAG_FILESYS to files.cpp + this file, and
+ * files.cpp's other sites are the FS_ReadFile transient
+ * itself, FS_ListFiles' freed temporaries, and sub-floor
+ * searchpath structs). While the depth is non-zero,
+ * Z_Malloc's FILESYS band route (FSSLOT + FS arena +
+ * BIGSLOT claims) is not entered: the allocation takes the
+ * plain libc route, with one bypass line per in-band
+ * allocation so the accounting stays attributable (the
+ * stats line carries the count as structbypass=).
+ * Residual exposure, named: a future in-band structural
+ * resident allocated OUTSIDE this bracket seizes the slot
+ * the same way — its signature stays the stats line's
+ * state=held at exit, and the churn gate's leg 6 makes
+ * the bracket itself a gated property. */
+static int jkFSStructuralDepth = 0;
+static int jkFSStructuralBypass = 0;
+
+void JK_FS_StructuralBegin( void )
+{
+	jkFSStructuralDepth++;
+}
+
+void JK_FS_StructuralEnd( void )
+{
+	if (jkFSStructuralDepth > 0)
+	{
+		jkFSStructuralDepth--;
+	}
+}
+
+/* JK M5B11 Item 1 refinement — is the current read a
+ * PIN-CLASS read? The only FS_ReadFile buffers that are
+ * morphed into session pins are model disk images:
+ * RE_RegisterModels_Malloc (tr_model.cpp) morphs the read
+ * buffer into the model cache ("don't throw it away on
+ * return"), and its reads are .glm/.gla files. Every other
+ * band read on record is a transient (texture sources,
+ * freed after parse). The FSSLOT routing below refuses
+ * pin-class reads so a pin can never seize the transient
+ * slot — the M5B11 gate's first (unrefined) run is the
+ * evidence: the boot's first band claimant was
+ * models/players/jedi_hf/model.glm, and every transient
+ * after it, including the 4,194,349 B menu background,
+ * took the busy fallback for the whole session. A read
+ * whose name is unknown (not via FS_ReadFile) is NOT
+ * pin-class: it claims as the verdict's design specifies. */
+static int JK_FS_IsPinClassRead( void )
+{
+	if (!jkFSReadNameSet)
+	{
+		return 0;
+	}
+	const char *psExt = strrchr(jkFSReadName, '.');
+	if (!psExt)
+	{
+		return 0;
+	}
+	return !Q_stricmp(psExt, ".glm") || !Q_stricmp(psExt, ".gla");
+}
+
+/* JK M5B12 Item 1 — is the current read a PER-MAP HUMANOID
+ * GLA? The class the M5B11 verdict (§2/§6) named: during SP
+ * Game Initialization, G_ParseAnimFileSet (NPC_stats.cpp)
+ * precaches the map's own cinematic skeleton,
+ * models/players/_humanoid_<map>/_humanoid_<map>.gla, via
+ * G2API_PrecacheGhoul2Model -> RE_RegisterModel ->
+ * RE_RegisterModels_Malloc (TAG_MODEL_GLA morph). The
+ * session humanoid is models/players/_humanoid/_humanoid.gla
+ * — its basename is "_humanoid.gla", which does NOT carry
+ * the "_humanoid_" prefix this test requires, so the
+ * session file can never match (it stays BIGSLOT's tenant,
+ * claimed by size at >= JK_FS_ARENA_MAX). A read whose name
+ * is unknown (not via FS_ReadFile) is NOT in the class:
+ * the claim is name-defined, like FSSLOT's refusal. */
+static int JK_FS_IsPerMapHumanoidRead( void )
+{
+	if (!jkFSReadNameSet)
+	{
+		return 0;
+	}
+	const char *psBase = strrchr(jkFSReadName, '/');
+	psBase = psBase ? psBase + 1 : jkFSReadName;
+	const char *psExt = strrchr(psBase, '.');
+	if (!psExt || Q_stricmp(psExt, ".gla"))
+	{
+		return 0;
+	}
+	static const char psPrefix[] = "_humanoid_";
+	for (int i = 0; psPrefix[i]; i++)
+	{
+		char c = psBase[i];
+		if (c >= 'A' && c <= 'Z')
+		{
+			c += 'a' - 'A';
+		}
+		if (c != psPrefix[i])
+		{
+			return 0;
+		}
+	}
+	return 1;
+}
+
+/* JK M5B11 Item 3 — the LOAD STARTED witness moved here.
+ * Through M5B10 the rider lived in the harness frame loop
+ * (client_boot.cpp), keyed to connection states polled
+ * BETWEEN Com_Frame calls — and on the single-player menu
+ * path it never fired, because BEGIN's server spawn and the
+ * whole multi-minute load execute inside ONE Com_Frame (the
+ * M5B10 log's SNDSTAT lines stop dead at BEGIN for the same
+ * reason), so no frame boundary ever observes the load
+ * states, and a load that dies mid-frame longjmps out before
+ * the loop iterates again. The witness is re-sited to the
+ * one event that provably fires at load start from INSIDE
+ * the load: CM's disk-image claim on the BSP slot (M5B10
+ * log line 1485, immediately after "Server: yavin1", minutes
+ * before that run's death). The hook is implemented by the
+ * harness (client_boot.cpp): it releases the boot parachute
+ * and prints the LOAD STARTED line; it is one-shot and safe
+ * to call on every claim. */
+extern void M5_LoadStartedHook( void );
+/* M5B14 integration: bottom-UI map-name latch (defined
+ * extern "C" in platform3ds/jk_btm.cpp; declared here at
+ * file scope because a linkage specification cannot appear
+ * at block scope). */
+extern "C" void JKBtm_SetMapName( const char *name );
+
+/* JK M5B7 — fourth arena: TAG_HUNKALLOC (Item 4, re-scoped by
+ * hardware-verdict-m5-6.md Part II, which supersedes Part I's
+ * §11 scoping).
+ *
+ * THE WALL, BOTH DEATHS — same tag, same disease
+ * (fragmentation of the shared main heap), different phases:
+ *   * Part II (M5B6 proper): died in the model-PRECACHE phase
+ *     on Z_Malloc 1,142,214 B TAG_HUNKALLOC with 25,441,048 B
+ *     free in 6,507 blocks — a 1.14 MB request failing with
+ *     25.4 MB free is the fragmentation signature in pure
+ *     form. HUNKALLOC residency at that death: 1,746,880 B
+ *     in 7 blocks (few-and-large). The BSP read was never
+ *     reached (slot serves=0) — precache is BEHIND the menu
+ *     and IN FRONT OF the slot's only client.
+ *   * Part I (M5B5 binary): got past the FILESYS death on
+ *     luck, loaded the BSP end to end, and died post-BSP on
+ *     Z_Malloc 4,869,520 B TAG_HUNKALLOC with 9,492,408 B
+ *     free in 7,826 blocks. That requester is convicted by
+ *     exact arithmetic against Nate's own yavin1.bsp: the
+ *     planes lump is 1,947,808 B = 121,738 dplane_t, and
+ *     R_LoadPlanes (tr_bsp.cpp) asks R_Hunk_Alloc(count * 2 *
+ *     sizeof(cplane_t)) = 121,738 * 2 * 20 B = 4,869,520 B —
+ *     the fatal size to the byte; map-lifetime residency
+ *     (worldData.planes). HUNKALLOC residency at that death:
+ *     3,001,690 B in 732 blocks (small-block traffic).
+ * A relief sized to either single request answers the wrong
+ * number (§II.11.1): the precache death is the binding
+ * constraint, and it arrives BEFORE the BSP disk image
+ * exists. The relief must therefore cover the WHOLE load
+ * path — menu -> precache -> BSP read -> map load — which a
+ * tag-routed arena backed eagerly at Com_InitZoneMemory
+ * does by construction: every TAG_HUNKALLOC serve from the
+ * first menu frame onward lands in the region's own
+ * coalescing free list, never in the fragmenting pool.
+ *
+ * ONE MECHANISM FOR BOTH DEATHS: yes, and the numbers are
+ * why. Both fatal requests are ordinary serves of this one
+ * tag; neither needs a dedicated buffer (the planes block is
+ * residency, the precache block is one of a few-and-large
+ * set), individual frees exist, and Hunk_Clear/
+ * Hunk_ClearToMark free the tag wholesale between maps — the
+ * free-list arena pattern (this fourth JKArena) serves all
+ * of it: coalescing contains the churn, Z_TagFree keeps
+ * working block-by-block through Zone_FreeBlock's
+ * pointer-range routing, and range routing makes even a
+ * morphed tag safe. The BSP-slot shape (single held buffer)
+ * was rejected for this class: it fits exactly one of the
+ * tag's shapes and none of its lifetimes.
+ *
+ * CENSUS (whole path): menu/precache era — residency
+ * 1,746,880 B in 7 large blocks at the Part II death, the
+ * fatal serve 1,142,214 B. World era (static, from the
+ * yavin1 lump table + the tr_bsp R_Hunk_Alloc sites):
+ * planes 4,869,520; surfaces ~1.8 MB (2,944 x
+ * sizeof(msurface_t)); face data ~2.5-3.5 MB (drawverts
+ * 2,295,280 B + drawindexes + grid meshes); nodes/leafs
+ * ~0.2 MB; lightgrid 111,480 (data + array); visibility
+ * 69,984; shaders/marksurfaces/fogs/flares ~0.05 MB — a
+ * world total of ~9.5-10.5 MB on top of the measured
+ * 3,001,690 B pre-world residency, so the whole-path peak
+ * is ~13-14 MB. SIZE: 13 MiB as shipped (sized 16 MiB in
+ * the first M5B7 tree; the gate census corrected it —
+ * see the define below), with the gate census (the
+ * HUNKCENSUS/HUNKREGION lines, measured on a real
+ * yavin1 load) as the correction mechanism before
+ * hardware. NAMED LIMIT:
+ * taspir-class maps (18 MB BSP, roughly 2x the planes)
+ * will exceed the region; their overflow falls back LOUDLY
+ * to the libc route (never worse than M5B6), exactly as
+ * M5B5 named its band limit.
+ *
+ * FUNDING: commit-neutral like the slot — the backing is
+ * one malloc inside the declared 96 MiB main-heap extent,
+ * taken eagerly in Com_InitZoneMemory in size order (BSP
+ * slot 18 MiB, hunk 13 MiB, big-file slot 12 MiB — the
+ * filesystem arena's backing is retired in this build,
+ * see jkArenaFilesystem) while the heap is youngest.
+ * The region's net pool cost is only its slack
+ * (~2-3 MiB at the estimated peak): the ~13-14 MB of hunk
+ * payload it holds at peak is memory the general pool
+ * would otherwise carry in fragmented form.
+ *
+ * CENSUS INSTRUMENT: every TAG_HUNKALLOC serve routes here;
+ * serves/frees >= 256 KiB print a HUNKCENSUS line (size,
+ * live, peak, largest hole), and JKArena_PrintStats appends
+ * the HUNKREGION aggregate — so every zone dump (including
+ * the post-load watchdog dump) carries the hunk state. */
+#define JK_HUNK_ARENA_BYTES	(13 * 1024 * 1024)	/* M5B7: sized 16 MiB in the first
+ * M5B7 tree, resized to 13 before shipping — the census
+ * gate measured the precache-era peak at 2,915,782 B
+ * across four runs, and the static world increment
+ * (planes 4,869,520 + surfaces/face data/nodes/lightgrid
+ * ~5.2 MB) brings the worst-case whole-path peak to
+ * ~13 MB with no inter-phase frees, ~11-12 MB with the
+ * frees the gate observed between phases. The 3 MiB
+ * returned to the pool is priced by the same gate's
+ * texture-phase deaths (runs 3-4: the pool, not any
+ * arena, was the binding constraint). Overflow past
+ * 13 MiB falls back loudly to the libc route; the
+ * taspir named limit above stands. */
+#define JK_HUNK_LOG_MIN		(256 * 1024)
+static JKArena_t jkArenaHunk = { NULL, NULL, 0, JK_HUNK_ARENA_BYTES, TAG_HUNKALLOC, "hunk", 0, 0 };
+static int jkHunkServes = 0;
+static int jkHunkBigServes = 0;
+static int jkHunkFallbacks = 0;
+
+/* JK M5B14 (brief §0 item 12 / A6): the MISCMODELS serve
+ * line's counters. TAG_HUNKMISCMODELS (ParseTriSurf's
+ * triangle-soup surfaces, tr_bsp.cpp) is deliberately NOT
+ * containered — it is not TAG_HUNKALLOC, so the hunk
+ * region never sees it, and its yavin1 residency
+ * (1,556,656 B across 134 blocks) is the zone's ordinary
+ * many-block business (load-phase67-census.md §4). Its
+ * receipt gap was named there: no per-serve line existed,
+ * so a phase-6 death adjacent to it would need a zone
+ * dump, not a serve line, for attribution. M5B14 extends
+ * the established >= 256 KiB serve-line pattern to it
+ * (see the serve line in Z_Malloc's shared tail): live =
+ * the tag's live payload from the zone stats (which the
+ * shared tail has just updated, so it includes this
+ * serve), peak = the tag's peak live payload, largest =
+ * the largest single serve under the tag so far — the
+ * last two tracked here (updated on every serve under
+ * the tag, printed only at census size). No routing
+ * changes. */
+#define JK_MISCMODELS_LOG_MIN	(256 * 1024)
+static int jkMiscModelsPeak = 0;
+static int jkMiscModelsLargest = 0;
+
+/* JK M5B13 Item 1b — fifth arena: TAG_SND_DYNAMICMUSIC, the
+ * dynamic-music arena (scoped by
+ * phase2/snd-dynamicmusic-census.md).
+ *
+ * THE CLASS: one whole compressed MP3 per dynamic-music
+ * state, loaded per music SET and resident for the whole
+ * level. The census is complete: exactly one alloc site
+ * (snd_dma.cpp's S_StartBackgroundTrack_Actual), one free
+ * site, no Z_TagFree callers. yavin1's set is 8 allocations
+ * totalling 5,207,548 B (largest single 2,047,732 B); the
+ * largest shipped set (kor) is 7,006,710 B across its
+ * states; up to 12 buffers coexist. The unclassified
+ * 1,973,547 B request in the M5B10/M5B12 death cascades is
+ * this tag's swamp_explore.mp3 — it has never been a
+ * primary failure only because it has never yet been served
+ * in a surviving run: on the first MAP REACHED run the set
+ * load happens for real, at in-game peak, and in the
+ * general heap a 2 MB-class request there is the fatal
+ * shape this programme keeps convicting. It is not
+ * slot-shaped (up to 12 coexisting holders), not an FSSLOT
+ * tenant (level-lifetime pins, not transient reads), and
+ * not a workspace-arena tenant (different lifetime class;
+ * ~7 MB of music pins would evict the decode headroom).
+ * A tag-routed arena on the TEMP_WORKSPACE pattern is the
+ * shape the census convicts, and because it shares this
+ * file's allocator, the M5B13 geometry fix covers its
+ * coalescing by construction. Within a set the blocks are
+ * static; at a set turnover every slot frees before it
+ * allocs, so the arena drains and each set starts clean.
+ *
+ * SIZE: 12 MiB in M5B14 — FUNDED (it was 0 in M5B13:
+ * the container was BUILT there — route, receipts, gate
+ * pattern — and its backing WITHHELD, because both
+ * funding lines read measured-spent on the emulator's
+ * numbers; the full M5B13 account is
+ * phase2/m5-13-impl.md). The census priced 12 MiB under
+ * the max-hardware rule; its floor was the largest
+ * shipped set (kor, 7,006,710 B), and 12 MiB is also the
+ * smallest round size covering the worst reachable
+ * turnover transient (old set + largest incoming single
+ * file, ~10,352,499-10,763,641 B — see
+ * phase2/music-arena-funding.md §4). What changed: the
+ * M5B13 hardware run refuted the emulator's linear
+ * demand (hardware LINEAR free read 12,743,168 B in all
+ * four zone dumps; the load's real linear demand beyond
+ * the carves is 12,775,936 B, not ~24.6 MB), and the
+ * 1,973,547 B music request died fatally on the
+ * fragmented libc heap in TWO consecutive runs (M5B12's
+ * cascade, M5B13's unwind — the miss line below fired
+ * and named it). Option A of music-arena-funding.md is
+ * therefore taken: 12,582,912 B from the linear heap.
+ * The residual margin is thin and stated honestly:
+ * post-carve free ~12,936,192 B against the measured
+ * 12,775,936 B demand — 160,256 B, on one map's
+ * measurement (yavin1, whose load never completed);
+ * the LINEAR free= line on every zone dump re-prices
+ * it per map for free. The pre-priced fallback is
+ * Option B (11 MiB, residual 1,208,832 B) if gate work
+ * surfaces a NEW linear consumer — it is NOT taken
+ * here. Option C (shrinking IMAGESLOT 8 -> 5 MiB) is
+ * Nate's-word-gated and is NOT taken here either.
+ *
+ * FUNDING: the LINEAR heap, EAGER in
+ * Com_InitZoneMemory, with MAPGLA's exact init shape
+ * (linearAlloc, linearSpaceFree() before/after receipts
+ * on the init line, logged process-heap malloc
+ * fallback, FAILED line — see the music branch of
+ * JKArena_Init). Carve order MAPGLA -> IMAGESLOT ->
+ * MUSIC, so the init receipts read as a descending
+ * free ladder. The eager reservation means the arena
+ * never competes with the fragmented pool at load
+ * time; the process layout is otherwise byte-for-byte
+ * M5B13's.
+ *
+ * RECEIPTS: every serve prints size + live + largest hole
+ * (the census's per-file attribution: the yavin1 set's 8
+ * sizes are all distinct in its table, so the set's serves
+ * read by name off the sizes), and every miss prints the
+ * miss line — no future failure under this tag needs
+ * convicting by size again. */
+#define JK_MUSIC_ARENA_BYTES	(12 * 1024 * 1024)	/* M5B14: 12 MiB
+ * (12,582,912 B) funded from the LINEAR heap, eager in
+ * Com_InitZoneMemory — Option A of
+ * phase2/music-arena-funding.md (see the SIZE/FUNDING
+ * note above). It was 0 (built, backing withheld) in
+ * M5B13. */
+static JKArena_t jkArenaMusic = { NULL, NULL, 0, JK_MUSIC_ARENA_BYTES, TAG_SND_DYNAMICMUSIC, "music", 0, 0 };
 
 static int JKTempBlockTotal(const zoneHeader_t *p)
 {
@@ -350,8 +947,8 @@ static void JKArena_Measure(JKArena_t *a, int *pFree, int *pLargest, int *pBlock
 
 static JKArena_t *JKArena_FromPtr(const void *p)
 {
-	JKArena_t *arenas[3] = { &jkArenaWorkspace, &jkArenaPng, &jkArenaFilesystem };
-	for (int i = 0; i < 3; i++)
+	JKArena_t *arenas[5] = { &jkArenaWorkspace, &jkArenaPng, &jkArenaFilesystem, &jkArenaHunk, &jkArenaMusic };
+	for (int i = 0; i < 5; i++)
 	{
 		JKArena_t *a = arenas[i];
 		if (a->pBase
@@ -371,17 +968,70 @@ static int JKArena_Init(JKArena_t *a)
 		return a->pBase != NULL;
 	}
 	a->bTried = 1;
-	a->pBase = (unsigned char *)malloc(a->iBytes);
+	if (a->iBytes == 0)
+	{
+		/* JK M5B7: a 0-byte arena is retired, not failed —
+		 * no backing, every serve misses to the pool, and
+		 * the accounting (miss lines, stats) stays live.
+		 * Only jkArenaFilesystem is sized 0; see its note. */
+		Com_Printf("M5ZARENA %s arena disabled (0 bytes) - tag rides the libc heap, accounting retained\n", a->psName);
+		return 0;
+	}
+	if (a == &jkArenaMusic)
+	{
+		/* JK M5B14: the music arena's backing comes from
+		 * the LINEAR heap (music-arena-funding.md Option
+		 * A), with MAPGLA's exact init shape: linearAlloc
+		 * first, linearSpaceFree() before/after receipts
+		 * on the init line, a logged process-heap malloc
+		 * fallback, and a FAILED line if both refuse.
+		 * Every other arena keeps the process-heap malloc
+		 * below, unchanged. (jkArenaMusic is defined above
+		 * this function; the comparison is by identity,
+		 * like the slot FromPtr tests.) */
+		const unsigned int uiLinFreeBefore = linearSpaceFree();
+		a->pBase = (unsigned char *)linearAlloc(a->iBytes);
+		if (a->pBase)
+		{
+			Com_Printf("M5B17 MUSIC arena init OK backing=%d (linear heap, free before=%u after=%u)\n",
+				a->iBytes, uiLinFreeBefore, linearSpaceFree());
+		}
+		else
+		{
+			Com_Printf("M5B17 MUSIC arena linearAlloc failed (free=%u) - falling back to the process heap\n", uiLinFreeBefore);
+			a->pBase = (unsigned char *)malloc(a->iBytes);
+			if (a->pBase)
+			{
+				Com_Printf("M5B17 MUSIC arena init OK backing=%d (process heap fallback)\n", a->iBytes);
+			}
+		}
+	}
+	else
+	{
+		a->pBase = (unsigned char *)malloc(a->iBytes);
+		if (a->pBase)
+		{
+			Com_Printf("M5ZARENA %s arena init OK backing=%d\n", a->psName, a->iBytes);
+		}
+	}
 	if (!a->pBase)
 	{
 		/* M5B5 gate finding: a lazy init that fails is silent
 		 * from the outside -- every later request just reads as
 		 * an "arena miss", indistinguishable from a full arena.
 		 * Say which world we're in, once. */
-		Com_Printf("M5ZARENA %s arena init FAILED (backing %d bytes) - tag stays on the libc path\n", a->psName, a->iBytes);
+		if (a == &jkArenaMusic)
+		{
+			/* JK M5B14: the music arena's own FAILED line,
+			 * MAPGLA's shape (see the music branch above). */
+			Com_Printf("M5B17 MUSIC arena init FAILED (backing %d bytes) - dynamic music stays on the libc path\n", a->iBytes);
+		}
+		else
+		{
+			Com_Printf("M5ZARENA %s arena init FAILED (backing %d bytes) - tag stays on the libc path\n", a->psName, a->iBytes);
+		}
 		return 0;	/* arena disabled: its tag uses the libc path */
 	}
-	Com_Printf("M5ZARENA %s arena init OK backing=%d\n", a->psName, a->iBytes);
 	zoneHeader_t *p = (zoneHeader_t *)a->pBase;
 	p->iMagic = JK_TEMP_FREE_MAGIC;
 	p->eTag   = a->eTag;
@@ -409,6 +1059,25 @@ static zoneHeader_t *JKArena_Alloc(JKArena_t *a, int iSize, int iRealSize, qbool
 		if (iTotal >= iNeed)
 		{
 			const int iRem = iTotal - iNeed;
+			if (iRem > 0 && iRem < (int)(sizeof(zoneHeader_t) + sizeof(zoneTail_t)))
+			{
+				/* JK M5B13 geometry fix, Alloc half (see the
+				 * supersession note at the top of this file):
+				 * the pre-M5B13 code ABSORBED this sub-header
+				 * remainder into the served block, making the
+				 * block's true extent iNeed + iRem — a value
+				 * no later computation could recover from the
+				 * stamped request size, so the extent was lost
+				 * and the seam it left never coalesced. Skip
+				 * the block instead: it stays on the free list
+				 * for a request it fits exactly or splittably.
+				 * The miss window is bounded at 23 B — no real
+				 * request sits within 23 B of a whole arena —
+				 * and the skip is counted (ARENAGEOM line). */
+				jkArenaGeomSkips++;
+				ppLink = &p->pNext;
+				continue;
+			}
 			if (iRem >= (int)(sizeof(zoneHeader_t) + sizeof(zoneTail_t)))
 			{
 				/* split: remainder stays a free block at this
@@ -424,7 +1093,10 @@ static zoneHeader_t *JKArena_Alloc(JKArena_t *a, int iSize, int iRealSize, qbool
 			}
 			else
 			{
-				/* absorb the sub-header remainder into this block */
+				/* iRem == 0: exact fit — the whole block is
+				 * the extent (the pre-M5B13 absorb branch
+				 * reached this case too; it is the only
+				 * absorb that was ever exact). */
 				*ppLink = p->pNext;
 			}
 			p->pNext = NULL;
@@ -452,6 +1124,25 @@ static void JKArena_Free(JKArena_t *a, zoneHeader_t *pMemory)
 {
 	const int iFreedSize = pMemory->iSize;	/* coalescing below may grow iSize */
 	a->iLivePayload -= pMemory->iSize;
+	/* JK M5B13 geometry fix, Free half (see the supersession
+	 * note at the top of this file): the payload subtraction
+	 * above uses the recorded REQUEST size — it must, it is
+	 * the exact quantity JKArena_Alloc added — and only now,
+	 * with every statistic settled, is the recorded size
+	 * normalised to the block's true carved extent. With the
+	 * Alloc half refusing sub-header absorbs, every extent
+	 * this allocator carves is exactly align8(recorded
+	 * total), so the capacity is recoverable arithmetically:
+	 * align8(iSize + header + tail) - header - tail. From
+	 * here on the block's recorded total EQUALS its extent,
+	 * and the exact-adjacency merge tests below — unchanged
+	 * — become exact: physically adjacent free blocks now
+	 * compare adjacent. (The 4,194,304 B decode class is
+	 * pad-free — 4,194,328 is already 8-aligned — so its
+	 * recorded size passes through unchanged; odd-sized
+	 * requests gain back their 1-7 B pad.) */
+	pMemory->iSize = (int)(((pMemory->iSize + (int)sizeof(zoneHeader_t) + (int)sizeof(zoneTail_t) + 7) & ~7)
+		- (int)sizeof(zoneHeader_t) - (int)sizeof(zoneTail_t));
 	pMemory->iMagic = JK_TEMP_FREE_MAGIC;
 	pMemory->eTag   = a->eTag;
 	/* insert address-ordered */
@@ -487,6 +1178,16 @@ static void JKArena_Free(JKArena_t *a, zoneHeader_t *pMemory)
 		Com_Printf("M5ZARENA filesystem free size=%d live=%d largest=%d\n",
 			iFreedSize, a->iLivePayload, iLargest);
 	}
+	if (a == &jkArenaHunk && iFreedSize >= JK_HUNK_LOG_MIN)
+	{
+		/* JK M5B7 Item 4: hunk frees at census size are
+		 * accounted like their serves (see the jkArenaHunk
+		 * note) — the lifetimes half of the census. */
+		int iLargest;
+		JKArena_Measure(a, NULL, &iLargest, NULL);
+		Com_Printf("M5B17 HUNKCENSUS free size=%d live=%d largest=%d\n",
+			iFreedSize, a->iLivePayload, iLargest);
+	}
 }
 
 /* JK M5B6 — the BSP slot: the structural fix for the
@@ -520,6 +1221,16 @@ static void JKArena_Free(JKArena_t *a, zoneHeader_t *pMemory)
  * with its own lifetime, and it provably was not resident
  * at either death (no BSP_DISKIMAGE line in the dumps).
  *
+ * M5B7 CORRECTION to the paragraph above: it is wrong on
+ * both counts. Part I's death dump DOES show the image
+ * resident (BSP_DISKIMAGE 8,153,500 in 1 block), the
+ * M5B7 census gate died on its allocation, and the
+ * renderer consumes the image by design (tr_bsp.cpp) —
+ * so M5B7 routes the image's allocation here as the
+ * slot's first claimant; see the routing note in
+ * Z_Malloc. The M5B6 text stands as the record of the
+ * scoping this build supersedes.
+ *
  * SIZE: fresh census of every .bsp in Nate's pk3 set
  * (assets0-3.pk3, 57 entries, Dec 5 2026): the largest is
  * maps/taspir2.bsp at 18,006,316 B -> the FS_ReadFile
@@ -546,7 +1257,33 @@ static void JKArena_Free(JKArena_t *a, zoneHeader_t *pMemory)
  * (header/tail, zone-list membership, tag accounting all
  * via Z_Malloc's shared tail), so Z_Label, Z_Validate and
  * the zone dumps treat it normally; Zone_FreeBlock routes
- * it back here by pointer identity instead of free(). */
+ * it back here by pointer identity instead of free().
+ *
+ * JK M5B17 — THE CARVE DEFERS TO FIRST USE. The FUNDING
+ * paragraph above ("taken eagerly in Com_InitZoneMemory,
+ * while the heap is at its youngest") is superseded on the
+ * M5B16 gate's evidence (m5b16-azahar-visual-gate.md): the
+ * creation load died with the process heap 98.7% consumed
+ * (uordblks=99239816, fordblks=1304696) and this slot's
+ * stats line reading serves=0 — the 18,874,368 B carve was
+ * dead weight across the whole menu/creation leg, against
+ * a measured ~1.3 MB shortfall at the fatal request. Both
+ * claimants (the CM disk image, TAG_BSP_DISKIMAGE; the
+ * renderer's hinted read) are load-leg events, reached
+ * only via BEGIN after creation completes, so first use
+ * is provably late — the one container whose evidence
+ * inverts the eager discipline. Com_InitZoneMemory no
+ * longer calls JKBSPSlot_Init; the call already inside
+ * JKBSPSlot_Alloc is the carve point, and JKBSPSlot_Init
+ * prints a deferred-carve receipt when the backing is
+ * taken, so the log proves when the carve fired. The
+ * failure shape is unchanged and loud: a failed malloc at
+ * first use prints init FAILED and BSP-class reads fall
+ * back to the arena/libc routes, exactly as a failed
+ * eager init did. (m5b17-brief.md SS0.1/SS0.2 carries the
+ * full audit: every other init-time carve serves through
+ * creation or sits on the linear heap, and keeps its
+ * timing.) */
 #define JK_BSP_SLOT_BYTES	(18 * 1024 * 1024)
 #define JK_BSP_HINT_MIN		(256 * 1024)
 
@@ -575,20 +1312,29 @@ static int JKBSPSlot_Init(void)
 	jkBspSlotBase = (unsigned char *)malloc(JK_BSP_SLOT_BYTES);
 	if (!jkBspSlotBase)
 	{
-		Com_Printf("M5B6 BSPSLOT init FAILED (backing %d bytes) - renderer BSP reads stay on the arena/libc route\n", JK_BSP_SLOT_BYTES);
+		Com_Printf("M5B17 BSPSLOT init FAILED (backing %d bytes) - renderer BSP reads stay on the arena/libc route\n", JK_BSP_SLOT_BYTES);
 		return 0;
 	}
-	Com_Printf("M5B6 BSPSLOT init OK backing=%d\n", JK_BSP_SLOT_BYTES);
+	/* JK M5B17: since this rung the init is only ever
+	 * reached lazily, from JKBSPSlot_Alloc at the first
+	 * BSP-class claim (see the deferral note at the slot's
+	 * design block). This line is the carve's receipt: its
+	 * position in the log — inside the load, never at zone
+	 * init — is the deferral's proof. */
+	Com_Printf("M5B17 BSPSLOT deferred carve taken at first BSP-class claim (claimant follows)\n");
+	Com_Printf("M5B17 BSPSLOT init OK backing=%d\n", JK_BSP_SLOT_BYTES);
 	return 1;
 }
 
-/* Carve the slot's single zone block for a hinted BSP read.
+/* Carve the slot's single zone block for a whole-BSP image.
  * Returns the header (Z_Malloc's shared tail stamps and
  * links it, exactly like an arena block) or NULL — no
  * backing, busy, or oversize — with the reason logged
  * loudly; the caller then falls through to the pre-M5B6
- * routes. */
-static zoneHeader_t *JKBSPSlot_Alloc(int iSize, int iRealSize, qboolean bZeroit)
+ * routes. psClaimant names the reader for the serve line:
+ * "CM disk image" or "renderer BSP read" (see the M5B7
+ * routing note at JKBSPSlot_Init's caller in Z_Malloc). */
+static zoneHeader_t *JKBSPSlot_Alloc(int iSize, int iRealSize, qboolean bZeroit, const char *psClaimant)
 {
 	if (!JKBSPSlot_Init())
 	{
@@ -597,14 +1343,14 @@ static zoneHeader_t *JKBSPSlot_Alloc(int iSize, int iRealSize, qboolean bZeroit)
 	if (jkBspSlotBlock)
 	{
 		jkBspBusyFallbacks++;
-		Com_Printf("M5B6 BSPSLOT busy fallback size=%d (a BSP read already holds the slot) - arena/libc route\n", iSize);
+		Com_Printf("M5B17 BSPSLOT busy fallback size=%d (a BSP image already holds the slot) - arena/libc route\n", iSize);
 		return NULL;
 	}
 	const int iNeed = (iRealSize + 7) & ~7;
 	if (iNeed > JK_BSP_SLOT_BYTES)
 	{
 		jkBspOversizeFallbacks++;
-		Com_Printf("M5B6 BSPSLOT oversize fallback size=%d (slot %d) - arena/libc route\n", iSize, JK_BSP_SLOT_BYTES);
+		Com_Printf("M5B17 BSPSLOT oversize fallback size=%d (slot %d) - arena/libc route\n", iSize, JK_BSP_SLOT_BYTES);
 		return NULL;
 	}
 	zoneHeader_t *p = (zoneHeader_t *)jkBspSlotBase;
@@ -621,7 +1367,7 @@ static zoneHeader_t *JKBSPSlot_Alloc(int iSize, int iRealSize, qboolean bZeroit)
 	{
 		jkBspPeakPayload = iSize;
 	}
-	Com_Printf("M5B6 BSPSLOT serve size=%d (renderer BSP read)\n", iSize);
+	Com_Printf("M5B17 BSPSLOT serve size=%d (%s)\n", iSize, psClaimant);
 	return p;
 }
 
@@ -632,8 +1378,703 @@ static int JKBSPSlot_FromPtr(const void *p)
 
 static void JKBSPSlot_Release(zoneHeader_t *pMemory)
 {
-	Com_Printf("M5B6 BSPSLOT release size=%d\n", pMemory->iSize);
+	Com_Printf("M5B17 BSPSLOT release size=%d\n", pMemory->iSize);
 	jkBspSlotBlock = NULL;
+}
+
+/* JK M5B7 — the big-file slot: the named-tenant reservation
+ * for the >= band FILESYS class (Item 4's second half, from
+ * the M5B7 census gate).
+ *
+ * The tenant has a name and an exact size: _humanoid.gla,
+ * 11,802,400 B on disk -> an 11,802,401 B TAG_FILESYS
+ * FS_ReadFile at model precache, MORPHED into the
+ * MODEL_GLA session pin. It is the only >= 10 MiB FILESYS
+ * request on the yavin1 path, and every allocator refuses
+ * it by design (the filesystem arena's band top is
+ * 10 MiB), so it has always ridden the libc pool — where it
+ * needs an 11.8 MB CONTIGUOUS hole at precache time, after
+ * the menu/creation churn. On hardware it has succeeded in
+ * every run so far; the M5B7 census gate (Azahar, cold
+ * +map yavin1) showed the structural exposure: the request
+ * died with 27,163,344 B free in 4,799 pool blocks (no hole
+ * big enough), while the filesystem arena sat EMPTY but
+ * fragmented (free 11,534,301 in 10 blocks, largest
+ * 1,436,597 — the GLM churn's leavings) and the band top
+ * kept it out anyway. Fragmentation, one door past the
+ * hunk wall the same run had just cleared.
+ *
+ * CLAIM DISCIPLINE differs from the BSP slot's, and the
+ * difference is the point: the BSP slot claims by HINT
+ * (its tenant is a transient among giants — a size claim
+ * would be seized by this very GLA, per the M5B6 note
+ * above). This slot's tenant IS the giant: the class
+ * "unhinted TAG_FILESYS >= JK_FS_ARENA_MAX" has exactly
+ * one member on this path, it arrives once, and it stays
+ * (a morph pin's lifetime is the session; if a level
+ * unload ever frees it, the slot releases by pointer
+ * identity like the BSP slot and can serve again). Hinted
+ * requests never reach here — the BSP route consumes them
+ * first — so the renderer's BSP reads (the only larger
+ * FILESYS class) cannot be stolen. A second band-class
+ * request while the slot is held (the 10.0-10.5 MB .gla
+ * pair on other paths) falls back LOUDLY to the libc
+ * route, exactly as today.
+ *
+ * SIZE: 12 MiB — the tenant's 11,802,401 B request plus
+ * header/tail and ~780 KB of slack. FUNDING: one more
+ * backing inside the declared 96 MiB extent, taken
+ * eagerly in Com_InitZoneMemory in size order (BSP slot
+ * 18, hunk 16, this slot 12, filesystem arena 11). Its
+ * cost is extent slack; what it removes is the load
+ * path's last >10 MB contiguity demand on the pool. */
+#define JK_BIGFILE_SLOT_BYTES	(12 * 1024 * 1024)
+
+static unsigned char *jkBigFileSlotBase = NULL;
+static int            jkBigFileSlotTried = 0;
+static zoneHeader_t  *jkBigFileSlotBlock = NULL;	/* non-NULL while a band-class read holds the slot */
+static int            jkBigFileServes = 0;
+static int            jkBigFileBusyFallbacks = 0;
+static int            jkBigFileOversizeFallbacks = 0;
+static int            jkBigFilePeakPayload = 0;
+
+static int JKBigFileSlot_Init(void)
+{
+	if (jkBigFileSlotTried)
+	{
+		return jkBigFileSlotBase != NULL;
+	}
+	jkBigFileSlotTried = 1;
+	jkBigFileSlotBase = (unsigned char *)malloc(JK_BIGFILE_SLOT_BYTES);
+	if (!jkBigFileSlotBase)
+	{
+		Com_Printf("M5B17 BIGSLOT init FAILED (backing %d bytes) - band-class FILESYS reads stay on the libc route\n", JK_BIGFILE_SLOT_BYTES);
+		return 0;
+	}
+	Com_Printf("M5B17 BIGSLOT init OK backing=%d\n", JK_BIGFILE_SLOT_BYTES);
+	return 1;
+}
+
+/* Carve the slot's single zone block for a band-class
+ * FILESYS read. Same contract as JKBSPSlot_Alloc: the
+ * header (Z_Malloc's shared tail stamps and links it) or
+ * NULL — no backing, busy, or oversize — with the reason
+ * logged loudly; the caller then takes the libc route. */
+static zoneHeader_t *JKBigFileSlot_Alloc(int iSize, int iRealSize, qboolean bZeroit)
+{
+	if (!JKBigFileSlot_Init())
+	{
+		return NULL;
+	}
+	if (jkBigFileSlotBlock)
+	{
+		jkBigFileBusyFallbacks++;
+		Com_Printf("M5B17 BIGSLOT busy fallback size=%d (a band-class read already holds the slot) - libc route\n", iSize);
+		return NULL;
+	}
+	const int iNeed = (iRealSize + 7) & ~7;
+	if (iNeed > JK_BIGFILE_SLOT_BYTES)
+	{
+		jkBigFileOversizeFallbacks++;
+		Com_Printf("M5B17 BIGSLOT oversize fallback size=%d (slot %d) - libc route\n", iSize, JK_BIGFILE_SLOT_BYTES);
+		return NULL;
+	}
+	zoneHeader_t *p = (zoneHeader_t *)jkBigFileSlotBase;
+	p->iSize = iSize;
+	p->pNext = NULL;
+	p->pPrev = NULL;
+	if (bZeroit)
+	{
+		memset(&p[1], 0, iSize);
+	}
+	jkBigFileSlotBlock = p;
+	jkBigFileServes++;
+	if (iSize > jkBigFilePeakPayload)
+	{
+		jkBigFilePeakPayload = iSize;
+	}
+	Com_Printf("M5B17 BIGSLOT serve size=%d (band-class FILESYS read)\n", iSize);
+	return p;
+}
+
+static int JKBigFileSlot_FromPtr(const void *p)
+{
+	return jkBigFileSlotBlock != NULL && p == (const void *)jkBigFileSlotBlock;
+}
+
+static void JKBigFileSlot_Release(zoneHeader_t *pMemory)
+{
+	Com_Printf("M5B17 BIGSLOT release size=%d\n", pMemory->iSize);
+	jkBigFileSlotBlock = NULL;
+}
+
+/* JK M5B11 Item 1 — the transient-read slot (FSSLOT), scoped
+ * by hardware-verdict-m5-10.md §8.
+ *
+ * M5B10's run cleared every wall the M5 line had built —
+ * CM's disk image served by the BSP slot and released, the
+ * hunk region at 1,332 serves / 0 fallbacks, the GLA held by
+ * the big-file slot, zero allocator deaths for three minutes
+ * of world-asset loading — and then died on a 4,194,349 B
+ * TAG_FILESYS transient whole-file read that fell to the raw
+ * libc heap and found 14,097,448 B free in 9,359 blocks with
+ * no 4.19 MB hole in it. M5B7's layout had retired the
+ * filesystem arena's backing to 0 (its §II.11 reasoning:
+ * every hardware death was a named giant, never the churn),
+ * so the mid-band transients — the one class that is neither
+ * giant nor churn — rode the shared heap. The disease moved
+ * one band down; this slot is the band's container.
+ *
+ * THE BAND, from the verdict's census of the M5B10 run:
+ * 4,194,349 B (x2, transient both times — the fatal read),
+ * 2,178,413 B, and repeated 1,048,621 B reads, all freed
+ * after parse. Claim band: [1 MiB, slot capacity]. Below
+ * 1 MiB the pool has never refused a serve on record (the
+ * M5B10 run's hundreds of sub-band serves all landed), and a
+ * single-holder slot should not be bounced by traffic that
+ * does not need it. SIZE: 5 MiB covers the observed maximum
+ * request (4,194,349 B + header/tail) with ~1 MiB of
+ * headroom.
+ *
+ * M5B14 AMENDMENT — the band floor is LOWERED to 256 KiB
+ * (JK_FSSLOT_MIN, see its define): the M5B13 run died in
+ * phase 5's tail on a 524,333 B sub-band FILESYS read —
+ * the seven identical 524,332 B gfx/menus frame files are
+ * the spike class, three of the ten 524,3xx TGAs already
+ * fatal or near-fatal in the M5 line (see
+ * phase2/subband-filesys-census.md). This is that
+ * census's Option A: zero new backing — the slot's
+ * existing 5 MiB backing absorbs the widened band. The
+ * pin-class refusal (.glm/.gla by name) is UNCHANGED:
+ * sub-band pins keep riding libc, as all five observed
+ * pins did, served, in M5B13. Claim order is unchanged
+ * (BSP hint -> MAPGLA name -> FSSLOT -> FS arena ->
+ * BIGSLOT). ICARUS note: script loads are 8 B-27 KB —
+ * below even the lowered floor — so scripts still ride
+ * libc by the M5B5 design; the widened band reaches the
+ * image/model classes that killed M5B13.
+ *
+ * M5B16 AMENDMENT — the widened band's first claimant was
+ * not a read at all: FS_LoadZipFile's buildBuffer (780,099 B,
+ * the pk3 file directory — a lifetime resident) claimed the
+ * slot at FS_Startup and held it for the whole M5B15 gate
+ * run (serves=1, busyfallbacks=21, state=held at exit), so
+ * the spike class the floor was lowered for bounced off its
+ * own container. Structural directory-build allocations now
+ * bypass the band route entirely under the
+ * JK_FS_StructuralBegin/End bracket (see its note at the
+ * read-name hooks): residents do not claim transient
+ * containers, in either direction of the lifetime axis.
+ * The slot's shape, band, and pin-class refusal are
+ * unchanged.
+ *
+ * SHAPE: the BSPSLOT pattern verbatim — one dedicated
+ * backing, one holder at a time, the returned block an
+ * ordinary zone block through Z_Malloc's shared tail, freed
+ * back here by pointer identity in Zone_FreeBlock. Claimed
+ * per whole-file read and released at free, never held
+ * across the load BY DESIGN; if the slot is occupied, the
+ * request falls back (arena-miss line, then the libc route)
+ * with a log line — never blocks, never waits.
+ *
+ * THE MORPH CAVEAT — named in the first design, then
+ * CONVICTED IN THIS BUILD'S OWN GATE and engineered out
+ * before shipping. The risk: an FS_ReadFile buffer can be
+ * MORPHED into a session pin, and the pin classes sit
+ * inside this band (the GLM trio at 1.26-1.44 MB, the
+ * per-level .gla at 2,178,413 B). The unrefined build's
+ * Azahar gate settled the claim order the M5B10 hardware
+ * log had left ambiguous: the boot's FIRST band claimant
+ * was models/players/jedi_hf/model.glm (1,436,573 B — the
+ * menu's player-model precache precedes every transient),
+ * the slot was held from that line on, and all fifteen
+ * later band reads — including the 4,194,349 B menu
+ * background — took the busy fallback. A pure size claim
+ * ships a dead slot. The shipped discipline therefore
+ * refuses PIN-CLASS reads before the claim (see
+ * JK_FS_IsPinClassRead): the only morph class on record
+ * is model disk images (.glm/.gla, morphed by
+ * RE_RegisterModels_Malloc into the session model cache),
+ * so those reads are identified by name and routed to
+ * libc — the route they took in every build through
+ * M5B10, where their early, young-heap serves never
+ * failed — and the slot stays free for the transients it
+ * exists for. Refusals are logged (pin-class fallback) and
+ * counted (pinfallbacks in the stats line), so the
+ * accounting stays attributable. Residual exposure, stated
+ * plainly: a pin-class read that does NOT come through
+ * FS_ReadFile (name unknown) can still claim and hold the
+ * slot; the failure mode is then exactly the M5B10 route,
+ * and the exit stats (state=held, held=N) will say so.
+ *
+ * FUNDING: one more backing inside the declared 96 MiB main
+ * heap, taken eagerly in Com_InitZoneMemory in size order
+ * (18, 13, 12, 5, 0). Total container backings go from
+ * 55,574,528 B to 60,817,408 B of the 100,663,296 B declared
+ * extent; the process commit does not move (the M5B7
+ * discipline: backings displace pool extent, they do not add
+ * commit). The trade, priced: the general pool loses 5 MiB
+ * of extent to reservation — at the M5B10 death instant the
+ * pool held 14,097,448 B free, so the reservation is
+ * affordable against the measured workload — and in exchange
+ * the band's transients never consult the pool's hole
+ * structure at all. */
+#define JK_FSSLOT_BYTES		(5 * 1024 * 1024)	/* M5B13: a 5 -> 8 MiB
+ * growth was priced in this build's first layout and
+ * REVERTED before shipping — the blocking budget line is
+ * the process pool's measured in-use (~27.4 MB at menu;
+ * the pool's free headroom is what funds new process
+ * carves, and the music arena's 5 MiB is the carve it
+ * funds — see the M5B13 layout account in
+ * phase2/m5-13-impl.md). The M5B11 size is hardware-proven
+ * (9/9 serves in M5B11, the M5B10 killer TGA among them);
+ * the claim band and the pin-class refusal are unchanged. */
+#define JK_FSSLOT_MIN		(256 * 1024)	/* M5B14: band floor lowered
+ * 1 MiB -> 256 KiB (subband-filesys-census.md Option A,
+ * the M5B14 brief §0 item 2) — the 524,3xx spike class
+ * now claims the slot; zero new backing, the existing
+ * 5 MiB absorbs the band. Pin-class refusal and claim
+ * order unchanged (see the M5B14 amendment note above). */
+
+static unsigned char *jkFSSlotBase = NULL;
+static int            jkFSSlotTried = 0;
+static zoneHeader_t  *jkFSSlotBlock = NULL;	/* non-NULL while a band read holds the slot */
+static int            jkFSServes = 0;
+static int            jkFSBusyFallbacks = 0;
+static int            jkFSOversizeFallbacks = 0;
+static int            jkFSPinFallbacks = 0;
+static int            jkFSPeakPayload = 0;
+
+static int JKFSSlot_Init(void)
+{
+	if (jkFSSlotTried)
+	{
+		return jkFSSlotBase != NULL;
+	}
+	jkFSSlotTried = 1;
+	jkFSSlotBase = (unsigned char *)malloc(JK_FSSLOT_BYTES);
+	if (!jkFSSlotBase)
+	{
+		Com_Printf("M5B17 FSSLOT init FAILED (backing %d bytes) - transient band reads stay on the libc route\n", JK_FSSLOT_BYTES);
+		return 0;
+	}
+	Com_Printf("M5B17 FSSLOT init OK backing=%d\n", JK_FSSLOT_BYTES);
+	return 1;
+}
+
+/* Carve the slot's single zone block for a transient band
+ * read. Same contract as JKBSPSlot_Alloc: the header
+ * (Z_Malloc's shared tail stamps and links it) or NULL —
+ * no backing, busy, or oversize — with the reason logged
+ * loudly; the caller then takes the pre-M5B11 routes. */
+static zoneHeader_t *JKFSSlot_Alloc(int iSize, int iRealSize, qboolean bZeroit)
+{
+	if (!JKFSSlot_Init())
+	{
+		return NULL;
+	}
+	if (jkFSSlotBlock)
+	{
+		jkFSBusyFallbacks++;
+		Com_Printf("M5B17 FSSLOT busy fallback size=%d name=%s (a band read already holds the slot) - libc route\n", iSize, JK_FS_CurrentReadName());
+		return NULL;
+	}
+	const int iNeed = (iRealSize + 7) & ~7;
+	if (iNeed > JK_FSSLOT_BYTES)
+	{
+		jkFSOversizeFallbacks++;
+		Com_Printf("M5B17 FSSLOT oversize fallback size=%d name=%s (slot %d) - libc route\n", iSize, JK_FS_CurrentReadName(), JK_FSSLOT_BYTES);
+		return NULL;
+	}
+	zoneHeader_t *p = (zoneHeader_t *)jkFSSlotBase;
+	p->iSize = iSize;
+	p->pNext = NULL;
+	p->pPrev = NULL;
+	if (bZeroit)
+	{
+		memset(&p[1], 0, iSize);
+	}
+	jkFSSlotBlock = p;
+	jkFSServes++;
+	if (iSize > jkFSPeakPayload)
+	{
+		jkFSPeakPayload = iSize;
+	}
+	Com_Printf("M5B17 FSSLOT serve size=%d name=%s\n", iSize, JK_FS_CurrentReadName());
+	return p;
+}
+
+static int JKFSSlot_FromPtr(const void *p)
+{
+	return jkFSSlotBlock != NULL && p == (const void *)jkFSSlotBlock;
+}
+
+static void JKFSSlot_Release(zoneHeader_t *pMemory)
+{
+	Com_Printf("M5B17 FSSLOT release size=%d\n", pMemory->iSize);
+	jkFSSlotBlock = NULL;
+}
+
+/* JK M5B12 Item 1 — the per-map humanoid GLA container
+ * (MAPGLA), scoped by hardware-verdict-m5-11.md §2/§6.
+ *
+ * THE DEATH IT ANSWERS: M5B11 cleared every containered
+ * wall — FSSLOT 9/9, BSPSLOT's sixth serve, LOAD STARTED
+ * firing from the CM claim — and died ~9 s into the load,
+ * in Game Initialization, on
+ * models/players/_humanoid_yavin1/_humanoid_yavin1.gla
+ * (2,178,413 B, TAG_FILESYS). Three correct rules composed
+ * into the hole: FSSLOT refuses .gla by name (pin-class —
+ * a rule written for the SESSION humanoid's morph class,
+ * which cannot distinguish the per-map file), BIGSLOT was
+ * held by the session GLA, and the FS arena's backing is
+ * 0, so the read ended at a libc heap holding 20,041,104 B
+ * free in 8,470 blocks with no 2.18 MB hole. In M5B10 the
+ * identical read won the same coin flip and that run lived
+ * 3.5 minutes longer: the class was never containered in
+ * either build.
+ *
+ * THE CLASS, by census (assets0-3.pk3, Dec 6 2026): 32
+ * per-map humanoid GLAs, all in assets1.pk3, no name in
+ * more than one pk3. Sizes 53,124 B (_humanoid_t3_hevil)
+ * to 10,464,694 B (_humanoid_kor2 -> a 10,464,695 B
+ * FS_ReadFile request). The fatal member (yavin1) is
+ * 2,178,412 B on disk. BACKING: 11 MiB — the census
+ * maximum request plus header/tail and ~1.07 MB of slack,
+ * the same slack shape as BIGSLOT (12 MiB for its
+ * 11,802,401 B tenant) and BSPSLOT (18 MiB for
+ * 18,006,317 B).
+ *
+ * CLAIM DISCIPLINE: by NAME (see
+ * JK_FS_IsPerMapHumanoidRead), attempted in Z_Malloc's
+ * TAG_FILESYS route BEFORE FSSLOT's pin-class refusal —
+ * the refusal is exactly what killed M5B11, and the
+ * per-map class is the named exception to it. The session
+ * _humanoid.gla cannot match the name test and keeps its
+ * BIGSLOT route. Size floor JK_FS_ARENA_MIN (256 KiB),
+ * the tree's band floor: the eight sub-floor members
+ * (53-205 KB) ride the pool like all sub-band traffic —
+ * no sub-256 KiB FILESYS serve has failed on hardware in
+ * the M5 line — and the floor keeps the single holder off
+ * traffic that does not need it. (One near-miss stated:
+ * _humanoid_t2_trip at 1,017,198 B sits above the floor
+ * and IS claimed; the floor's edge is not near the fatal
+ * class.)
+ *
+ * LIFETIME (from source): the read is
+ * G2API_PrecacheGhoul2Model (rd-vanilla/G2_API.cpp) from
+ * G_ParseAnimFileSet (code/game/NPC_stats.cpp), once per
+ * map at Game Initialization; RE_RegisterModels_Malloc
+ * morphs the FS buffer's tag to TAG_MODEL_GLA and the
+ * Ghoul2 model cache holds the block as the map's
+ * cinematic skeleton. It is freed through Z_Free when the
+ * model cache purges the model (level-load-end cleanup /
+ * renderer shutdown) — Zone_FreeBlock routes the block
+ * back here by pointer identity, tag morph notwithstand-
+ * ing, exactly like the other slots. Single-holder is
+ * therefore the map-lifetime shape: one map's cinematic
+ * GLA at a time. If a successor map's read ever arrives
+ * while the predecessor still holds the slot (a purge
+ * ordered after the new precache), the claim falls back
+ * LOUDLY to the pre-M5B12 route — never blocks, and no
+ * worse than M5B11's coin flip for that one transition.
+ *
+ * SHAPE: the BSPSLOT pattern verbatim — one dedicated
+ * backing, one holder, the returned block an ordinary
+ * zone block through Z_Malloc's shared tail.
+ *
+ * FUNDING — REVISED BY THIS BUILD'S OWN FIRST GATE (the
+ * priced trade the design started with was wrong, and the
+ * gate proved it before hardware had to): the backing
+ * does NOT come from the declared 96 MiB process heap.
+ * M5B12's first gate run (Azahar, CIA route) died during
+ * the menu-asset phase on a 524,333 B TAG_FILESYS font
+ * read (gfx/menus/menu_boxes_left.tga, libc fallback)
+ * that M5B11 served — the failure dump's M5ZMALLINFO
+ * reads arena=100,249,600 uordblks=99,724,136
+ * fordblks=525,464 in 4,681 blocks: at menu time the
+ * process heap is FULL, and the eager 11 MiB carve was
+ * taken out of the exact tail the menu's libc-fallback
+ * reads live in. There is no 11 MiB of slack in that
+ * heap at boot; the earlier containers were funded when
+ * there was. The backing therefore comes from the
+ * LINEAR heap (the separate 48 MiB __ctru_linear_heap):
+ * its consumers are bounded and small (the GL ring
+ * ~2.3 MiB, the 1 MiB texture staging pool, the DSP wave
+ * buffer, citro3d's command buffer), and the init line
+ * below logs linearSpaceFree() before and after the
+ * carve so every run receipts the room. The process
+ * heap keeps M5B11's exact byte shape (backings stay
+ * 60,817,408 B); the commit does not move on either
+ * heap (both are declared regions). If the linear carve
+ * ever fails, init falls back to a process-heap malloc
+ * (the pre-revision funding — still better than no
+ * container), and if that fails too, the slot stays
+ * unbacked and the class rides the libc route with the
+ * failure logged, exactly the pre-M5B12 behaviour. */
+#define JK_MAPGLA_SLOT_BYTES	(11 * 1024 * 1024)	/* M5B13: an 11 -> 12 MiB
+ * growth was priced in this build's first layout and
+ * REVERTED before shipping — the steer's escape clause
+ * names the blocking budget line: the load's post-zone-init
+ * linear demand (~24.6 MB of texture span, M5B7 census
+ * gate) caps total linear carves at ~19.9 MiB, and the
+ * IMAGESLOT's 8 MiB is the carve that room funds (see the
+ * M5B13 layout account in phase2/m5-13-impl.md). The
+ * M5B12 size is hardware-proven (the yavin1 serve,
+ * 2,178,413 B, and the census max 10,464,695 B both fit
+ * with the BIGSLOT slack shape); the claim discipline is
+ * unchanged. */
+
+static unsigned char *jkMapGLASlotBase = NULL;
+static int            jkMapGLASlotTried = 0;
+static zoneHeader_t  *jkMapGLASlotBlock = NULL;	/* non-NULL while a per-map GLA holds the slot */
+static int            jkMapGLAServes = 0;
+static int            jkMapGLABusyFallbacks = 0;
+static int            jkMapGLAOversizeFallbacks = 0;
+static int            jkMapGLAPeakPayload = 0;
+
+static int JKMapGLASlot_Init(void)
+{
+	if (jkMapGLASlotTried)
+	{
+		return jkMapGLASlotBase != NULL;
+	}
+	jkMapGLASlotTried = 1;
+	/* Linear heap first (see the funding note above):
+	 * linearAlloc'd memory is ordinary CPU-addressable RAM
+	 * for the zone layer's purposes — the block is parsed
+	 * in place and routed at free by pointer identity,
+	 * like every other slot's. The backing is never freed
+	 * (the other slots' malloc'd backings aren't either),
+	 * so linearFree is never owed. */
+	const unsigned int uiLinFreeBefore = linearSpaceFree();
+	jkMapGLASlotBase = (unsigned char *)linearAlloc(JK_MAPGLA_SLOT_BYTES);
+	if (jkMapGLASlotBase)
+	{
+		Com_Printf("M5B17 MAPGLA init OK backing=%d (linear heap, free before=%u after=%u)\n",
+			JK_MAPGLA_SLOT_BYTES, uiLinFreeBefore, linearSpaceFree());
+		return 1;
+	}
+	Com_Printf("M5B17 MAPGLA linearAlloc failed (free=%u) - falling back to the process heap\n", uiLinFreeBefore);
+	jkMapGLASlotBase = (unsigned char *)malloc(JK_MAPGLA_SLOT_BYTES);
+	if (!jkMapGLASlotBase)
+	{
+		Com_Printf("M5B17 MAPGLA init FAILED (backing %d bytes) - per-map humanoid GLA reads stay on the libc route\n", JK_MAPGLA_SLOT_BYTES);
+		return 0;
+	}
+	Com_Printf("M5B17 MAPGLA init OK backing=%d (process heap fallback)\n", JK_MAPGLA_SLOT_BYTES);
+	return 1;
+}
+
+/* Carve the slot's single zone block for a per-map
+ * humanoid GLA read. Same contract as JKBSPSlot_Alloc:
+ * the header (Z_Malloc's shared tail stamps and links
+ * it) or NULL — no backing, busy, or oversize — with the
+ * reason logged loudly; the caller then falls through to
+ * the pre-M5B12 routes. */
+static zoneHeader_t *JKMapGLASlot_Alloc(int iSize, int iRealSize, qboolean bZeroit)
+{
+	if (!JKMapGLASlot_Init())
+	{
+		return NULL;
+	}
+	if (jkMapGLASlotBlock)
+	{
+		jkMapGLABusyFallbacks++;
+		Com_Printf("M5B17 MAPGLA busy fallback size=%d name=%s (a per-map GLA already holds the slot) - libc route\n", iSize, JK_FS_CurrentReadName());
+		return NULL;
+	}
+	const int iNeed = (iRealSize + 7) & ~7;
+	if (iNeed > JK_MAPGLA_SLOT_BYTES)
+	{
+		jkMapGLAOversizeFallbacks++;
+		Com_Printf("M5B17 MAPGLA oversize fallback size=%d name=%s (slot %d) - libc route\n", iSize, JK_FS_CurrentReadName(), JK_MAPGLA_SLOT_BYTES);
+		return NULL;
+	}
+	zoneHeader_t *p = (zoneHeader_t *)jkMapGLASlotBase;
+	p->iSize = iSize;
+	p->pNext = NULL;
+	p->pPrev = NULL;
+	if (bZeroit)
+	{
+		memset(&p[1], 0, iSize);
+	}
+	jkMapGLASlotBlock = p;
+	jkMapGLAServes++;
+	if (iSize > jkMapGLAPeakPayload)
+	{
+		jkMapGLAPeakPayload = iSize;
+	}
+	Com_Printf("M5B17 MAPGLA serve size=%d name=%s\n", iSize, JK_FS_CurrentReadName());
+	return p;
+}
+
+static int JKMapGLASlot_FromPtr(const void *p)
+{
+	return jkMapGLASlotBlock != NULL && p == (const void *)jkMapGLASlotBlock;
+}
+
+static void JKMapGLASlot_Release(zoneHeader_t *pMemory)
+{
+	Com_Printf("M5B17 MAPGLA release size=%d\n", pMemory->iSize);
+	jkMapGLASlotBlock = NULL;
+}
+
+/* JK M5B13 Item 1 — the image-decode slot (IMAGESLOT),
+ * scoped by phase2/temp-workspace-census.md and priced by
+ * Nate's full-hardware steer.
+ *
+ * THE CLASS: TAG_TEMP_WORKSPACE's one giant tenant class —
+ * the image decode buffers. The census names the sites:
+ * tr_image_jpg.cpp's and tr_image_tga.cpp's decode buffers
+ * (w*h*4; the proven peak is 4,194,304 B for a 1024x1024
+ * image), allocated, uploaded, freed, hundreds of times per
+ * load. M5B12's death was this class's request refused by a
+ * workspace arena holding 5,125,972 B free in 2,607
+ * unmergeable blocks (the geometry fix above answers that
+ * death); the census's separate finding is that the class
+ * is ALSO structurally fragile inside ANY shared free-list
+ * arena: the decode (4,194,304 B) and the mipmap temp
+ * (1,048,576 B, R_MipMap2, allocated inside GL_Upload32
+ * while its own decode is still live) sum to 5,242,880 B —
+ * the M5B12 arena's ENTIRE backing — so the pair could
+ * never both be arena-served, and any co-tenant churn
+ * (cm_grid ~199,700 B, facets ~245,760 B, fog 32,768 B,
+ * MB-class sound unpacks) spends the margin the decode
+ * needs. A single-holder slot removes the class from the
+ * free list entirely: the decode never consults a hole
+ * structure at all.
+ *
+ * CLAIM DISCIPLINE: by SIZE BAND, in Z_Malloc's
+ * TAG_TEMP_WORKSPACE route, BEFORE the workspace arena:
+ * [JK_IMAGESLOT_MIN, JK_IMAGESLOT_MAX) = [1 MiB, 5 MiB).
+ * The band is the census's verbatim: its floor keeps the
+ * slot off the tag's small churn (which the arena serves
+ * well), its top is one step above the proven peak. The
+ * decode buffers never morph (R_MorphMallocTag's only
+ * caller is tr_model.cpp), so a single holder cannot be
+ * seized by a pin — the FSSLOT caveat does not apply here.
+ *
+ * BUSY IS A ROUTE, NOT AN ERROR: the one legitimate
+ * concurrent claimant is the mipmap temp arriving during
+ * its own decode's upload (the census's overlap pattern).
+ * It falls to the workspace arena BY DESIGN and the busy
+ * line says so — the arena, at its census 8 MiB with
+ * healed coalescing, serves the pair's second member with
+ * the whole arena to itself. Oversize claims (>= the band
+ * top, or beyond the backing) likewise route to the arena,
+ * logged. A claim while the backing failed at init falls
+ * through silently to the arena (the init FAILED line
+ * already named that world).
+ *
+ * SIZE: 8 MiB — 2x the proven 4,194,304 B peak, per the
+ * steer (headroom priced from the budget, not the census).
+ * FUNDING: the linear heap, MAPGLA's shape verbatim
+ * (linearAlloc first with free before/after receipts, a
+ * logged process-heap malloc fallback, a FAILED line) —
+ * the M5B12 gate proved the process heap is full at menu
+ * time, and the linear heap is where this process's
+ * unallocated room sits. Taken eagerly in
+ * Com_InitZoneMemory with the other containers. Neither
+ * heap's commit moves (both are declared regions); the
+ * full layout is priced in phase2/m5-13-impl.md.
+ *
+ * SHAPE: the BSPSLOT pattern verbatim — one dedicated
+ * backing, one holder, the returned block an ordinary zone
+ * block through Z_Malloc's shared tail, freed back here by
+ * pointer identity in Zone_FreeBlock. */
+#define JK_IMAGESLOT_BYTES	(8 * 1024 * 1024)
+#define JK_IMAGESLOT_MIN	(1 * 1024 * 1024)
+#define JK_IMAGESLOT_MAX	(5 * 1024 * 1024)
+
+static unsigned char *jkImageSlotBase = NULL;
+static int            jkImageSlotTried = 0;
+static zoneHeader_t  *jkImageSlotBlock = NULL;	/* non-NULL while a decode-band block holds the slot */
+static int            jkImageServes = 0;
+static int            jkImageBusyRoutes = 0;
+static int            jkImageOversizeRoutes = 0;
+static int            jkImagePeakPayload = 0;
+
+static int JKImageSlot_Init(void)
+{
+	if (jkImageSlotTried)
+	{
+		return jkImageSlotBase != NULL;
+	}
+	jkImageSlotTried = 1;
+	/* Linear heap first (see the funding note above). */
+	const unsigned int uiLinFreeBefore = linearSpaceFree();
+	jkImageSlotBase = (unsigned char *)linearAlloc(JK_IMAGESLOT_BYTES);
+	if (jkImageSlotBase)
+	{
+		Com_Printf("M5B17 IMAGESLOT init OK backing=%d (linear heap, free before=%u after=%u)\n",
+			JK_IMAGESLOT_BYTES, uiLinFreeBefore, linearSpaceFree());
+		return 1;
+	}
+	Com_Printf("M5B17 IMAGESLOT linearAlloc failed (free=%u) - falling back to the process heap\n", uiLinFreeBefore);
+	jkImageSlotBase = (unsigned char *)malloc(JK_IMAGESLOT_BYTES);
+	if (!jkImageSlotBase)
+	{
+		Com_Printf("M5B17 IMAGESLOT init FAILED (backing %d bytes) - decode band stays on the workspace arena route\n", JK_IMAGESLOT_BYTES);
+		return 0;
+	}
+	Com_Printf("M5B17 IMAGESLOT init OK backing=%d (process heap fallback)\n", JK_IMAGESLOT_BYTES);
+	return 1;
+}
+
+/* Carve the slot's single zone block for a decode-band
+ * TAG_TEMP_WORKSPACE request. Same contract as
+ * JKBSPSlot_Alloc: the header (Z_Malloc's shared tail
+ * stamps and links it) or NULL — no backing, busy, or
+ * oversize — with the reason logged; the caller then takes
+ * the workspace-arena route. Busy and oversize are ROUTES
+ * by design (see the note above), not failures. */
+static zoneHeader_t *JKImageSlot_Alloc(int iSize, int iRealSize, qboolean bZeroit)
+{
+	if (!JKImageSlot_Init())
+	{
+		return NULL;
+	}
+	if (jkImageSlotBlock)
+	{
+		jkImageBusyRoutes++;
+		Com_Printf("M5B17 IMAGESLOT busy route size=%d (decode slot held - arena serves by design)\n", iSize);
+		return NULL;
+	}
+	const int iNeed = (iRealSize + 7) & ~7;
+	if (iNeed > JK_IMAGESLOT_BYTES)
+	{
+		jkImageOversizeRoutes++;
+		Com_Printf("M5B17 IMAGESLOT oversize route size=%d (slot %d) - arena route\n", iSize, JK_IMAGESLOT_BYTES);
+		return NULL;
+	}
+	zoneHeader_t *p = (zoneHeader_t *)jkImageSlotBase;
+	p->iSize = iSize;
+	p->pNext = NULL;
+	p->pPrev = NULL;
+	if (bZeroit)
+	{
+		memset(&p[1], 0, iSize);
+	}
+	jkImageSlotBlock = p;
+	jkImageServes++;
+	if (iSize > jkImagePeakPayload)
+	{
+		jkImagePeakPayload = iSize;
+	}
+	Com_Printf("M5B17 IMAGESLOT serve size=%d\n", iSize);
+	return p;
+}
+
+static int JKImageSlot_FromPtr(const void *p)
+{
+	return jkImageSlotBlock != NULL && p == (const void *)jkImageSlotBlock;
+}
+
+static void JKImageSlot_Release(zoneHeader_t *pMemory)
+{
+	Com_Printf("M5B17 IMAGESLOT release size=%d\n", pMemory->iSize);
+	jkImageSlotBlock = NULL;
 }
 
 /* One M5ZARENA line per arena: free-list state + payload
@@ -643,8 +2084,8 @@ static void JKBSPSlot_Release(zoneHeader_t *pMemory)
  * the BSP slot's state line. */
 static void JKArena_PrintStats(void)
 {
-	JKArena_t *arenas[3] = { &jkArenaWorkspace, &jkArenaPng, &jkArenaFilesystem };
-	for (int i = 0; i < 3; i++)
+	JKArena_t *arenas[5] = { &jkArenaWorkspace, &jkArenaPng, &jkArenaFilesystem, &jkArenaHunk, &jkArenaMusic };
+	for (int i = 0; i < 5; i++)
 	{
 		JKArena_t *a = arenas[i];
 		if (!a->pBase)
@@ -659,20 +2100,130 @@ static void JKArena_PrintStats(void)
 	}
 	if (!jkBspSlotTried)
 	{
-		Com_Printf("M5B6 BSPSLOT size=%d not-initialised serves=0 busyfallbacks=0 oversizefallbacks=0 peakpayload=0\n", JK_BSP_SLOT_BYTES);
+		Com_Printf("M5B17 BSPSLOT size=%d not-initialised serves=0 busyfallbacks=0 oversizefallbacks=0 peakpayload=0\n", JK_BSP_SLOT_BYTES);
 	}
 	else if (!jkBspSlotBase)
 	{
-		Com_Printf("M5B6 BSPSLOT size=%d init-failed serves=%d busyfallbacks=%d oversizefallbacks=%d peakpayload=%d\n",
+		Com_Printf("M5B17 BSPSLOT size=%d init-failed serves=%d busyfallbacks=%d oversizefallbacks=%d peakpayload=%d\n",
 			JK_BSP_SLOT_BYTES, jkBspServes, jkBspBusyFallbacks, jkBspOversizeFallbacks, jkBspPeakPayload);
 	}
 	else
 	{
-		Com_Printf("M5B6 BSPSLOT size=%d state=%s held=%d serves=%d busyfallbacks=%d oversizefallbacks=%d peakpayload=%d\n",
+		Com_Printf("M5B17 BSPSLOT size=%d state=%s held=%d serves=%d busyfallbacks=%d oversizefallbacks=%d peakpayload=%d\n",
 			JK_BSP_SLOT_BYTES, jkBspSlotBlock ? "held" : "free",
 			jkBspSlotBlock ? jkBspSlotBlock->iSize : 0,
 			jkBspServes, jkBspBusyFallbacks, jkBspOversizeFallbacks, jkBspPeakPayload);
 	}
+	/* JK M5B7 Item 4: the hunk region's aggregate — the relief
+	 * witness the test card reads after the load. */
+	if (!jkArenaHunk.pBase)
+	{
+		Com_Printf("M5B17 HUNKREGION size=%d not-initialised live=0 peak=0 serves=%d bigserves=%d fallbacks=%d\n",
+			JK_HUNK_ARENA_BYTES, jkHunkServes, jkHunkBigServes, jkHunkFallbacks);
+	}
+	else
+	{
+		Com_Printf("M5B17 HUNKREGION size=%d live=%d peak=%d serves=%d bigserves=%d fallbacks=%d\n",
+			JK_HUNK_ARENA_BYTES, jkArenaHunk.iLivePayload, jkArenaHunk.iPeakPayload,
+			jkHunkServes, jkHunkBigServes, jkHunkFallbacks);
+	}
+	/* JK M5B7: the big-file slot's state, beside the BSP
+	 * slot's (same print family, same dumps). */
+	if (!jkBigFileSlotTried)
+	{
+		Com_Printf("M5B17 BIGSLOT size=%d not-initialised serves=0 busyfallbacks=0 oversizefallbacks=0 peakpayload=0\n", JK_BIGFILE_SLOT_BYTES);
+	}
+	else if (!jkBigFileSlotBase)
+	{
+		Com_Printf("M5B17 BIGSLOT size=%d init-failed serves=%d busyfallbacks=%d oversizefallbacks=%d peakpayload=%d\n",
+			JK_BIGFILE_SLOT_BYTES, jkBigFileServes, jkBigFileBusyFallbacks, jkBigFileOversizeFallbacks, jkBigFilePeakPayload);
+	}
+	else
+	{
+		Com_Printf("M5B17 BIGSLOT size=%d state=%s held=%d serves=%d busyfallbacks=%d oversizefallbacks=%d peakpayload=%d\n",
+			JK_BIGFILE_SLOT_BYTES, jkBigFileSlotBlock ? "held" : "free",
+			jkBigFileSlotBlock ? jkBigFileSlotBlock->iSize : 0,
+			jkBigFileServes, jkBigFileBusyFallbacks, jkBigFileOversizeFallbacks, jkBigFilePeakPayload);
+	}
+	/* JK M5B11 Item 1: the transient-read slot's state, beside
+	 * the other slots' (same print family, same dumps). A
+	 * state=held line at exit is the morph caveat's signature
+	 * (see the FSSLOT note) — it prints here so the verdict
+	 * can read it off any zone dump. */
+	if (!jkFSSlotTried)
+	{
+		Com_Printf("M5B17 FSSLOT size=%d not-initialised serves=0 busyfallbacks=0 oversizefallbacks=0 pinfallbacks=0 peakpayload=0 structbypass=%d\n", JK_FSSLOT_BYTES, jkFSStructuralBypass);
+	}
+	else if (!jkFSSlotBase)
+	{
+		Com_Printf("M5B17 FSSLOT size=%d init-failed serves=%d busyfallbacks=%d oversizefallbacks=%d pinfallbacks=%d peakpayload=%d structbypass=%d\n",
+			JK_FSSLOT_BYTES, jkFSServes, jkFSBusyFallbacks, jkFSOversizeFallbacks, jkFSPinFallbacks, jkFSPeakPayload, jkFSStructuralBypass);
+	}
+	else
+	{
+		Com_Printf("M5B17 FSSLOT size=%d state=%s held=%d serves=%d busyfallbacks=%d oversizefallbacks=%d pinfallbacks=%d peakpayload=%d structbypass=%d\n",
+			JK_FSSLOT_BYTES, jkFSSlotBlock ? "held" : "free",
+			jkFSSlotBlock ? jkFSSlotBlock->iSize : 0,
+			jkFSServes, jkFSBusyFallbacks, jkFSOversizeFallbacks, jkFSPinFallbacks, jkFSPeakPayload, jkFSStructuralBypass);
+	}
+	/* JK M5B12 Item 1: the per-map humanoid GLA slot's
+	 * state, beside the other slots' (same print family,
+	 * same dumps). A state=held line at exit is the
+	 * expected shape mid-session (the map's cinematic GLA
+	 * is a model pin); serves=0 on a run that reached Game
+	 * Initialization would mean the claim never fired. */
+	if (!jkMapGLASlotTried)
+	{
+		Com_Printf("M5B17 MAPGLA size=%d not-initialised serves=0 busyfallbacks=0 oversizefallbacks=0 peakpayload=0\n", JK_MAPGLA_SLOT_BYTES);
+	}
+	else if (!jkMapGLASlotBase)
+	{
+		Com_Printf("M5B17 MAPGLA size=%d init-failed serves=%d busyfallbacks=%d oversizefallbacks=%d peakpayload=%d\n",
+			JK_MAPGLA_SLOT_BYTES, jkMapGLAServes, jkMapGLABusyFallbacks, jkMapGLAOversizeFallbacks, jkMapGLAPeakPayload);
+	}
+	else
+	{
+		Com_Printf("M5B17 MAPGLA size=%d state=%s held=%d serves=%d busyfallbacks=%d oversizefallbacks=%d peakpayload=%d\n",
+			JK_MAPGLA_SLOT_BYTES, jkMapGLASlotBlock ? "held" : "free",
+			jkMapGLASlotBlock ? jkMapGLASlotBlock->iSize : 0,
+			jkMapGLAServes, jkMapGLABusyFallbacks, jkMapGLAOversizeFallbacks, jkMapGLAPeakPayload);
+	}
+	/* JK M5B13 Item 1: the image-decode slot's state, beside
+	 * the other slots' (same print family, same dumps).
+	 * busyroutes is the census overlap pattern's counter —
+	 * a nonzero value on a completed load is the mipmap
+	 * temp having been arena-served by design, not an
+	 * anomaly. */
+	if (!jkImageSlotTried)
+	{
+		Com_Printf("M5B17 IMAGESLOT size=%d not-initialised serves=0 busyroutes=0 oversizeroutes=0 peakpayload=0\n", JK_IMAGESLOT_BYTES);
+	}
+	else if (!jkImageSlotBase)
+	{
+		Com_Printf("M5B17 IMAGESLOT size=%d init-failed serves=%d busyroutes=%d oversizeroutes=%d peakpayload=%d\n",
+			JK_IMAGESLOT_BYTES, jkImageServes, jkImageBusyRoutes, jkImageOversizeRoutes, jkImagePeakPayload);
+	}
+	else
+	{
+		Com_Printf("M5B17 IMAGESLOT size=%d state=%s held=%d serves=%d busyroutes=%d oversizeroutes=%d peakpayload=%d\n",
+			JK_IMAGESLOT_BYTES, jkImageSlotBlock ? "held" : "free",
+			jkImageSlotBlock ? jkImageSlotBlock->iSize : 0,
+			jkImageServes, jkImageBusyRoutes, jkImageOversizeRoutes, jkImagePeakPayload);
+	}
+	/* JK M5B13: the geometry fix's skip counter (see
+	 * JKArena_Alloc) — one line for all five arenas, which
+	 * share the allocator. */
+	Com_Printf("M5B17 ARENAGEOM sub-header-remainder skips=%d (blocks skipped, not absorbed - extents stay exact)\n",
+		jkArenaGeomSkips);
+	/* JK M5B13: the linear heap's free space rides every
+	 * zone dump from this build on. The M5B13 layout is
+	 * priced against the load's linear demand (the texture
+	 * span — see phase2/m5-13-impl.md), and the M5B12 impl
+	 * already named a linearSpaceFree surprise as a
+	 * falsifier; this line makes every future dump —
+	 * including the post-load watchdog's — carry the
+	 * number instead of leaving it to init-time receipts. */
+	Com_Printf("M5B17 LINEAR free=%u\n", linearSpaceFree());
 }
 
 
@@ -847,15 +2398,151 @@ void *Z_Malloc(int iSize, memtag_t eTag, qboolean bZeroit, int /*unusedAlign*/)
 	 * tr_bsp raises the hint around its FS_ReadFile) claims
 	 * the dedicated BSP slot (see JKBSPSlot_Alloc). The hint
 	 * is one-shot: the attempt consumes it, served or not,
-	 * so no later allocation can claim the slot by accident. */
+	 * so no later allocation can claim the slot by accident.
+	 * M5B12 adds the per-map humanoid GLA route inside the
+	 * FILESYS branch below: a name-matched read claims the
+	 * MAPGLA slot before FSSLOT's pin-class refusal can send
+	 * it to the libc heap (see JKMapGLASlot_Alloc).
+	 * M5B13 adds the decode-band claim inside the
+	 * TAG_TEMP_WORKSPACE branch below: a request in
+	 * [JK_IMAGESLOT_MIN, JK_IMAGESLOT_MAX) claims the
+	 * IMAGESLOT before the workspace arena is consulted
+	 * (see JKImageSlot_Alloc), and the branch carries the
+	 * serve/miss lines the M5B12 verdict had to convict by
+	 * size + adjacency. */
+	/* JK M5B7: CM's cached disk image (TAG_BSP_DISKIMAGE,
+	 * cm_load.cpp's Z_Malloc at CM_LoadMap_Actual) claims
+	 * the slot FIRST — before the renderer's hinted read
+	 * below. The M5B6 note scoped this allocation out on
+	 * the belief that the image "provably was not resident
+	 * at either death"; Part I's dump in fact shows
+	 * BSP_DISKIMAGE 8,153,500 resident, and the M5B7 census
+	 * gate died on this very allocation (pool: 19,160,640 B
+	 * free in 4,745 blocks, no 8.15 MB hole). The design
+	 * intent was always a hand-off: CM keeps the buffer
+	 * "for the renderer's disk-load" (cm_load.cpp's own
+	 * comment), tr_bsp.cpp consumes gpvCachedMapDiskImage
+	 * directly when the names match, and the renderer
+	 * deliberately retains it afterwards as a respawn cache
+	 * (its free is commented out upstream). So on the SP
+	 * path the image is the slot's first and only claimant:
+	 * CM claims it at server init, the renderer parses from
+	 * it (no second read, no second claim), and it releases
+	 * when CM frees it — the next CM_LoadMap's ditch-old
+	 * step or CM_DeleteCachedMap, both plain Z_Free calls
+	 * that Zone_FreeBlock routes back here by pointer
+	 * identity. The renderer's hinted FS_ReadFile below is
+	 * the no-cache fallback (and logs a busy fallback if a
+	 * cached image still holds the slot). Sub-BSP image
+	 * reads (also TAG_BSP_DISKIMAGE, transient, inside
+	 * CM_LoadMap_Actual) find the slot busy and take the
+	 * pool route exactly as before, loudly. */
+	if (eTag == TAG_BSP_DISKIMAGE && iSize >= JK_BSP_HINT_MIN)
+	{
+		pMemory = JKBSPSlot_Alloc(iSize, iRealSize, bZeroit, "CM disk image");
+		if (pMemory)
+		{
+			/* JK M5B11 Item 3: a served CM disk-image claim
+			 * IS a load starting — fire the re-sited LOAD
+			 * STARTED witness (see M5_LoadStartedHook's
+			 * declaration note). Only a SERVED claim fires
+			 * it: a busy/oversize fallback means the image
+			 * did not take the slot, and the witness must
+			 * stay truthful about what it proves. */
+			M5_LoadStartedHook();
+			/* M5B14 integration (bottom UI map latch, impl
+			 * §6.2 #7): the current FS read name IS this
+			 * claim's BSP path — latch its display name
+			 * (path + extension stripped) for the LOADING /
+			 * INGAME strip and headline. */
+			{
+				const char *rn = JK_FS_CurrentReadName();
+				const char *base = strrchr( rn, '/' );
+				char disp[64];
+				size_t n;
+				base = base ? base + 1 : rn;
+				strncpy( disp, base, sizeof( disp ) - 1 );
+				disp[sizeof( disp ) - 1] = '\0';
+				n = strlen( disp );
+				if ( n > 4 && strcmp( disp + n - 4, ".bsp" ) == 0 )
+					disp[n - 4] = '\0';
+				JKBtm_SetMapName( disp );
+			}
+		}
+	}
 	if (eTag == TAG_FILESYS && jkBspSlotHint && iSize >= JK_BSP_HINT_MIN)
 	{
-		pMemory = JKBSPSlot_Alloc(iSize, iRealSize, bZeroit);
+		pMemory = JKBSPSlot_Alloc(iSize, iRealSize, bZeroit, "renderer BSP read");
 		jkBspSlotHint = 0;
+	}
+	/* JK M5B16: a structural (pk3 directory-build) allocation
+	 * inside the JK_FS_StructuralBegin/End bracket never
+	 * enters the FILESYS band route below — the branch's
+	 * condition excludes it, so it falls through to the
+	 * plain libc loop, the route this class took in every
+	 * build through M5B13 when it sat below the claim floor.
+	 * The bypass is accounted here, once per in-band
+	 * allocation, so the route's silence about it is a
+	 * decision on record, not an absence (see the bracket's
+	 * note at the read-name hooks). */
+	if (eTag == TAG_FILESYS && jkFSStructuralDepth > 0 && iSize >= JK_FS_ARENA_MIN)
+	{
+		jkFSStructuralBypass++;
+		Com_Printf("M5B17 FSSLOT structural bypass size=%d (pk3 directory build - resident, not a read; libc route by design)\n", iSize);
 	}
 	if (pMemory == NULL && eTag == TAG_TEMP_WORKSPACE)
 	{
-		pMemory = JKArena_Alloc(&jkArenaWorkspace, iSize, iRealSize, bZeroit);
+		/* JK M5B13 Item 1: the decode band claims the
+		 * IMAGESLOT first (see JKImageSlot_Alloc). A busy
+		 * or oversize claim returns NULL with its route
+		 * logged by the slot, and the request continues to
+		 * the arena below — busy is the census overlap
+		 * pattern's designed route, not an error. */
+		if (iSize >= JK_IMAGESLOT_MIN && iSize < JK_IMAGESLOT_MAX)
+		{
+			pMemory = JKImageSlot_Alloc(iSize, iRealSize, bZeroit);
+		}
+		if (pMemory == NULL)
+		{
+			pMemory = JKArena_Alloc(&jkArenaWorkspace, iSize, iRealSize, bZeroit);
+			if (pMemory)
+			{
+				if (iSize >= JK_IMAGESLOT_MIN)
+				{
+					/* Big workspace serves are named with
+					 * the arena's state — the serve half of
+					 * the attribution pair (the miss line
+					 * below is the other half). */
+					int iLargest;
+					JKArena_Measure(&jkArenaWorkspace, NULL, &iLargest, NULL);
+					Com_Printf("M5B17 workspace arena serve size=%d live=%d largest=%d\n",
+						iSize, jkArenaWorkspace.iLivePayload, iLargest);
+				}
+			}
+			else
+			{
+				/* JK M5B13: the workspace miss line: M5B12's
+				 * fatal requester had to be convicted by size
+				 * + adjacency because this route logged
+				 * nothing — never again. Printed for EVERY
+				 * miss while the arena has a backing (the
+				 * backed-but-cannot-serve case is the one a
+				 * verdict must attribute, and in that world
+				 * misses are rare by construction); if the
+				 * backing itself failed at init, the FAILED
+				 * line already named that world, so only
+				 * band-class misses print (the PNG route's
+				 * floor precedent) rather than one line per
+				 * churn allocation for the whole run. */
+				if (jkArenaWorkspace.pBase || iSize >= 65536)
+				{
+					int iLargest;
+					JKArena_Measure(&jkArenaWorkspace, NULL, &iLargest, NULL);
+					Com_Printf("M5B17 workspace arena miss size=%d live=%d largest=%d - libc fallback\n",
+						iSize, jkArenaWorkspace.iLivePayload, iLargest);
+				}
+			}
+		}
 	}
 	else if (eTag == TAG_TEMP_PNG)
 	{
@@ -867,7 +2554,7 @@ void *Z_Malloc(int iSize, memtag_t eTag, qboolean bZeroit, int /*unusedAlign*/)
 		}
 #endif
 	}
-	else if (eTag == TAG_FILESYS && pMemory == NULL && iSize >= JK_FS_ARENA_MIN)
+	else if (eTag == TAG_FILESYS && pMemory == NULL && iSize >= JK_FS_ARENA_MIN && jkFSStructuralDepth == 0)
 	{
 		/* JK M5B5: large FILESYS reads are served from their
 		 * own arena inside the [MIN, MAX) band (see the
@@ -876,12 +2563,65 @@ void *Z_Malloc(int iSize, memtag_t eTag, qboolean bZeroit, int /*unusedAlign*/)
 		 * behaviour is then exactly the pre-M5B5 route. (The
 		 * pMemory == NULL guard is M5B6's: a BSP-slot serve
 		 * above has already satisfied this request.) */
-		if (iSize < JK_FS_ARENA_MAX)
+		/* JK M5B12 Item 1: a per-map humanoid GLA read claims
+		 * the MAPGLA slot FIRST — before the band logic and,
+		 * critically, before FSSLOT's pin-class refusal,
+		 * which is name-blind to the per-map/session split
+		 * and is the exact rule that sent M5B11's fatal read
+		 * to the libc heap (see the JKMapGLASlot_Alloc note
+		 * and JK_FS_IsPerMapHumanoidRead). A declined claim
+		 * (busy / oversize / unbacked — each logged loudly
+		 * by the slot) falls through to the pre-M5B12 routes
+		 * unchanged, except that the pin-class refusal below
+		 * stays silent for this name: the slot's own line
+		 * already named the route. */
+		int bMapGLAHandled = 0;
+		if (JK_FS_IsPerMapHumanoidRead())
+		{
+			bMapGLAHandled = 1;
+			pMemory = JKMapGLASlot_Alloc(iSize, iRealSize, bZeroit);
+		}
+		if (pMemory == NULL && iSize >= JK_FSSLOT_MIN && iSize < JK_FS_ARENA_MAX)
+		{
+			/* JK M5B11 Item 1: the transient band claims the
+			 * FSSLOT first (see the JKFSSlot_Alloc note).
+			 * A busy/unbacked slot returns NULL with its
+			 * reason logged, and the request continues down
+			 * the pre-M5B11 routes unchanged. Pin-class
+			 * reads (model disk images — the morph class)
+			 * are refused BEFORE the claim: the slot exists
+			 * for transients, and a pin holding it is the
+			 * M5B5 disease in miniature (see
+			 * JK_FS_IsPinClassRead). The refusal is logged
+			 * with the name, and the read takes the libc
+			 * route it took in every build through M5B10,
+			 * where the early, young-heap GLM/GLA serves
+			 * never failed. */
+			if (bMapGLAHandled)
+			{
+				/* JK M5B12 Item 1: the MAPGLA claim above
+				 * declined (its line named the route); the
+				 * pin-class refusal stays silent for this
+				 * name so the log carries one route line
+				 * per read, not two. The request continues
+				 * to the arena attempt below. */
+			}
+			else if (JK_FS_IsPinClassRead())
+			{
+				jkFSPinFallbacks++;
+				Com_Printf("M5B17 FSSLOT pin-class fallback size=%d name=%s (model/animation read - slot reserved for transients) - libc route\n", iSize, JK_FS_CurrentReadName());
+			}
+			else
+			{
+				pMemory = JKFSSlot_Alloc(iSize, iRealSize, bZeroit);
+			}
+		}
+		if (pMemory == NULL && iSize < JK_FS_ARENA_MAX)
 		{
 			pMemory = JKArena_Alloc(&jkArenaFilesystem, iSize, iRealSize, bZeroit);
 			if (!pMemory)
 			{
-				Com_Printf("M5ZARENA filesystem arena miss size=%d - libc fallback\n", iSize);
+				Com_Printf("M5ZARENA filesystem arena miss size=%d name=%s - libc fallback\n", iSize, JK_FS_CurrentReadName());
 			}
 			else
 			{
@@ -898,9 +2638,85 @@ void *Z_Malloc(int iSize, memtag_t eTag, qboolean bZeroit, int /*unusedAlign*/)
 					iSize, jkArenaFilesystem.iLivePayload, iLargest);
 			}
 		}
+		else if (pMemory == NULL && iSize >= JK_FS_ARENA_MAX)
+		{
+			/* JK M5B7: band-class reads (>= the arena's band
+			 * top) claim the big-file slot first — the named
+			 * tenant is _humanoid.gla's 11,802,401 B precache
+			 * read (see JKBigFileSlot_Alloc). Only a busy /
+			 * oversize / unbacked slot falls through to the
+			 * libc path, with the M5B5-era line kept so the
+			 * fallback stays greppable. (M5B11: the else is
+			 * size-guarded, not a bare else — an FSSLOT serve
+			 * above satisfies the request with iSize < MAX and
+			 * must not fall into this branch. M5B12: the
+			 * pMemory guard is added for the same reason —
+			 * a MAPGLA serve above at >= MAX (no retail
+			 * member; the census max is 10,464,695 B) must
+			 * not be overwritten by a second serve.) */
+			pMemory = JKBigFileSlot_Alloc(iSize, iRealSize, bZeroit);
+			if (!pMemory)
+			{
+				Com_Printf("M5ZARENA filesystem band fallback size=%d name=%s (>= %d band top) - libc path\n", iSize, JK_FS_CurrentReadName(), JK_FS_ARENA_MAX);
+			}
+		}
+	}
+	/* JK M5B7 Item 4: TAG_HUNKALLOC is served from the hunk
+	 * region (see the jkArenaHunk note). ALL hunk traffic
+	 * routes here — the tag's small-block churn is exactly
+	 * what a coalescing free list is for, and quarantining it
+	 * keeps the world load's multi-MB residency requests off
+	 * the fragmented general pool. A region miss falls through
+	 * to the libc loop below, logged — never worse than M5B6. */
+	if (pMemory == NULL && eTag == TAG_HUNKALLOC)
+	{
+		pMemory = JKArena_Alloc(&jkArenaHunk, iSize, iRealSize, bZeroit);
+		if (pMemory)
+		{
+			jkHunkServes++;
+			if (iSize >= JK_HUNK_LOG_MIN)
+			{
+				jkHunkBigServes++;
+				int iLargest;
+				JKArena_Measure(&jkArenaHunk, NULL, &iLargest, NULL);
+				Com_Printf("M5B17 HUNKCENSUS serve size=%d live=%d peak=%d largest=%d\n",
+					iSize, jkArenaHunk.iLivePayload, jkArenaHunk.iPeakPayload, iLargest);
+			}
+		}
 		else
 		{
-			Com_Printf("M5ZARENA filesystem band fallback size=%d (>= %d band top) - libc path\n", iSize, JK_FS_ARENA_MAX);
+			jkHunkFallbacks++;
+			if (iSize >= 65536)
+			{
+				Com_Printf("M5B17 HUNKCENSUS fallback size=%d live=%d peak=%d - libc route\n",
+					iSize, jkArenaHunk.iLivePayload, jkArenaHunk.iPeakPayload);
+			}
+		}
+	}
+	/* JK M5B13 Item 1b: TAG_SND_DYNAMICMUSIC is served
+	 * from the music arena (see the jkArenaMusic note).
+	 * The tag has exactly one alloc site (a whole MP3 per
+	 * dynamic-music state, per set, level-lifetime), so
+	 * the route is unconditional for the tag; a miss falls
+	 * through to the libc loop below, logged — never
+	 * worse than M5B12. Every serve is accounted (the
+	 * census's receipts: per-file sizes are distinct in
+	 * its set tables, so a set's serves read by name off
+	 * the sizes, with the live total as the set total). */
+	if (pMemory == NULL && eTag == TAG_SND_DYNAMICMUSIC)
+	{
+		pMemory = JKArena_Alloc(&jkArenaMusic, iSize, iRealSize, bZeroit);
+		int iLargest;
+		JKArena_Measure(&jkArenaMusic, NULL, &iLargest, NULL);
+		if (pMemory)
+		{
+			Com_Printf("M5B17 MUSIC serve size=%d live=%d largest=%d\n",
+				iSize, jkArenaMusic.iLivePayload, iLargest);
+		}
+		else
+		{
+			Com_Printf("M5B17 MUSIC arena miss size=%d live=%d largest=%d - libc fallback\n",
+				iSize, jkArenaMusic.iLivePayload, iLargest);
 		}
 	}
 	while (pMemory == NULL)
@@ -1044,6 +2860,32 @@ void *Z_Malloc(int iSize, memtag_t eTag, qboolean bZeroit, int /*unusedAlign*/)
 		TheZone.Stats.iPeak	= TheZone.Stats.iCurrent;
 	}
 
+	/* JK M5B14: the TAG_HUNKMISCMODELS serve line (see the
+	 * jkMiscModelsLargest note at the hunk defines). It
+	 * lives in the shared tail so EVERY serve under the
+	 * tag is receipted, whichever route satisfied it —
+	 * the tag has no container route, so in practice this
+	 * is the libc/zone path its blocks have always taken.
+	 * Threshold and shape mirror the HUNKCENSUS serve
+	 * lines: >= 256 KiB prints size, live (the tag's live
+	 * payload, just updated above), peak and largest. */
+	if (eTag == TAG_HUNKMISCMODELS)
+	{
+		if (TheZone.Stats.iSizesPerTag[eTag] > jkMiscModelsPeak)
+		{
+			jkMiscModelsPeak = TheZone.Stats.iSizesPerTag[eTag];
+		}
+		if (iSize > jkMiscModelsLargest)
+		{
+			jkMiscModelsLargest = iSize;
+		}
+		if (iSize >= JK_MISCMODELS_LOG_MIN)
+		{
+			Com_Printf("M5B17 MISCMODELS serve size=%d live=%d peak=%d largest=%d\n",
+				iSize, TheZone.Stats.iSizesPerTag[eTag], jkMiscModelsPeak, jkMiscModelsLargest);
+		}
+	}
+
 #ifdef DETAILED_ZONE_DEBUG_CODE
 	mapAllocatedZones[pMemory]++;
 #endif
@@ -1141,6 +2983,38 @@ static int Zone_FreeBlock(zoneHeader_t *pMemory)
 		if (JKBSPSlot_FromPtr(pMemory))
 		{
 			JKBSPSlot_Release(pMemory);
+		}
+		else if (JKBigFileSlot_FromPtr(pMemory))
+		{
+			JKBigFileSlot_Release(pMemory);
+		}
+		else if (JKFSSlot_FromPtr(pMemory))
+		{
+			/* JK M5B11 Item 1: the transient-read slot's
+			 * block returns to the slot (pointer identity,
+			 * like the other slots — a morphed tag cannot
+			 * reroute it). */
+			JKFSSlot_Release(pMemory);
+		}
+		else if (JKMapGLASlot_FromPtr(pMemory))
+		{
+			/* JK M5B12 Item 1: the per-map humanoid GLA
+			 * slot's block returns to the slot (pointer
+			 * identity — the block's tag was morphed to
+			 * TAG_MODEL_GLA at registration, which is
+			 * exactly why routing is by pointer, not tag). */
+			JKMapGLASlot_Release(pMemory);
+		}
+		else if (JKImageSlot_FromPtr(pMemory))
+		{
+			/* JK M5B13 Item 1: the image-decode slot's
+			 * block returns to the slot (pointer identity,
+			 * like the other slots). Tested BEFORE the
+			 * arena range check: the slot's linear backing
+			 * is not inside any arena's range, but the
+			 * ordering keeps the rule uniform — slots by
+			 * identity first, arenas by range after. */
+			JKImageSlot_Release(pMemory);
 		}
 		else if (JKArena_t *pArena = JKArena_FromPtr(pMemory))
 		{
@@ -1360,6 +3234,13 @@ static void Z_MemRecoverTest_f(void)
 	Z_TagFree(TAG_SPECIAL_MEM_TEST);
 }
 #endif
+
+/* M5B14 integration (bottom-UI counts feed, impl §6.2 #8): the
+ * zone layer's live figure for the LOADING counts row. */
+int M5B14_ZoneLiveBytes( void )
+{
+	return TheZone.Stats.iCurrent;
+}
 
 // Gives a summary of the zone memory usage
 
@@ -1593,6 +3474,468 @@ void Com_ShutdownZoneMemory(void)
 	}
 }
 
+#ifdef JK_GATE_ARENACHURN
+/* JK M5B13 GATE — the arena churn proof. GATE TWIN ONLY:
+ * JK_GATE_ARENACHURN is defined solely by build-m5-13.sh's
+ * arenachurn variant (JKZDEF channel); the ship build never
+ * compiles this. It runs at the end of Com_InitZoneMemory,
+ * through the REAL Z_Malloc/Z_Free path — the shared tail's
+ * iSize stamp is part of the geometry under test, so calling
+ * JKArena_Alloc directly would lose fidelity. Service is
+ * discriminated by pointer: JKArena_FromPtr(header) names
+ * the serving arena, JKImageSlot_FromPtr(header) the slot.
+ *
+ * Legs:
+ *   0 baseline — each arena's free list is one block.
+ *   1 sequential churn — 300 mixed-size TAG_TEMP_WORKSPACE
+ *      alloc/free cycles (decode-like sizes, odd sizes
+ *      included, scrambled free order), plus abbreviated
+ *      churn for the PNG and hunk arenas (the uniformity
+ *      evidence: the geometry fix is in the shared
+ *      allocator, so all must re-coalesce), plus the music
+ *      arena's set pattern (the yavin1 set's 8 sizes held
+ *      simultaneously, freed scrambled). After everything
+ *      is freed, each arena must be back to ONE free
+ *      block — the pre-M5B13 allocator could never return
+ *      here (every seam stranded).
+ *   2 OVERLAP (the census pattern, temp-workspace-census.md):
+ *      a 4,194,304 B decode request holds the IMAGESLOT; a
+ *      1,048,576 B tenant (the R_MipMap2 shape) arrives
+ *      while the slot is held and must be arena-served by
+ *      design; 50 churn cycles run around both residents
+ *      and are then drained; a SECOND 4,194,304 B request
+ *      must be served by the workspace arena while the
+ *      tenant is resident — the exact serve M5B12's arena
+ *      refused at livepayload = 0 in a shattered list.
+ *   3 final audit — everything freed; all four arenas at
+ *      one free block, the workspace's spanning its full
+ *      backing. (Leg 3 executes LAST, after legs 4-5, so
+ *      the audit covers them too.)
+ *   4 TURNOVER (M5B14, music-arena-funding.md §6.3) — a
+ *      full music set is held, then a second set's sizes
+ *      are free-then-alloc'd PER SLOT against it (the
+ *      engine's own turnover shape: each slot frees
+ *      before it allocs, census §4); no set member may
+ *      route to the libc fallback, and after the second
+ *      set drains scrambled the arena must be back to
+ *      one free block.
+ *   5 SUB-BAND (M5B14, subband-filesys-census.md) — the
+ *      524,3xx spike pattern (seven 524,333 B FILESYS
+ *      requests, the gfx/menus frame-file shape that
+ *      killed M5B13) served through the LOWERED FSSLOT
+ *      floor (256 KiB), each bracketed with a read name
+ *      via JK_FS_ReadNameBegin/End exactly as FS_ReadFile
+ *      brackets its Z_Malloc; every serve must land in
+ *      FSSLOT (JKFSSlot_FromPtr) with zero busy fallbacks
+ *      added. (The gate twin's own menu/load drive after
+ *      this proof exercises the same class with real
+ *      reads; this leg proves the floor synthetically so
+ *      a regression names itself here, not at the menu.)
+ *   6 STRUCTURAL SEIZURE (M5B16) — the FS_Startup shape
+ *      that zeroed M5B15's slot service: a 780,099 B
+ *      TAG_FILESYS request inside the JK_FS_Structural
+ *      bracket (FS_LoadZipFile's buildBuffer — unnamed,
+ *      in-band, lifetime-resident) must NOT claim FSSLOT,
+ *      must leave the slot free, and must add exactly one
+ *      structural bypass; a same-shape control request
+ *      with no bracket and no name must claim the slot
+ *      (the suppression is the bracket, not the size or
+ *      the missing name); and the leg-5 spike shape must
+ *      still serve after both — the slot survived its
+ *      structural tenant.
+ * M5B14: leg 1's music set pattern is un-SKIPPED — the
+ * arena is funded now, so an unfunded arena FAILS the
+ * leg instead of skipping it.
+ * Every leg prints a PASS/FAIL line and the run ends with
+ * an ARENACHURN RESULT line; the gate fails the build
+ * unless it reads PASS. */
+static unsigned int jkChurnRandState = 0x4A4C2026u;
+static int JKChurnNext(int iMod)
+{
+	jkChurnRandState = jkChurnRandState * 1664525u + 1013904223u;
+	return (int)((jkChurnRandState >> 16) % (unsigned int)iMod);
+}
+
+static zoneHeader_t *JKChurnHeader(void *pv)
+{
+	return ((zoneHeader_t *)pv) - 1;
+}
+
+static void JKArenaChurnGate(void)
+{
+	static const int iSizes[] = { 1973547, 262144, 1048576, 524288, 333331, 65537,
+		245760, 199700, 32768, 123457, 2097152, 99999 };
+	const int iNumSizes = (int)(sizeof(iSizes) / sizeof(iSizes[0]));
+	int iFails = 0;
+	int iFree = 0, iLargest = 0, iBlocks = 0;
+
+	/* Leg 0 — baselines. The workspace arena is LAZY in
+	 * the shipped layout, so the gate wakes it through
+	 * the real path (one small alloc/free) before
+	 * measuring; every other arena here is eager. */
+	{
+		void *pvWake = Z_Malloc(1024, TAG_TEMP_WORKSPACE, qfalse);
+		if (pvWake) Z_Free(pvWake);
+	}
+	JKArena_Measure(&jkArenaWorkspace, &iFree, &iLargest, &iBlocks);
+	const int bLeg0 = (iBlocks == 1 && iFree == jkArenaWorkspace.iBytes);
+	Com_Printf("M5B17 ARENACHURN leg0 baseline workspace blocks=%d free=%d backing=%d %s\n",
+		iBlocks, iFree, jkArenaWorkspace.iBytes, bLeg0 ? "PASS" : "FAIL");
+	if (!bLeg0) iFails++;
+
+	/* Leg 1 — sequential churn, workspace + PNG + hunk. */
+	{
+		/* 3 held slots at the shipped 5 MiB backing: the
+		 * band sizes claim the IMAGESLOT first, so the
+		 * arena's held worst case is two band residents
+		 * (slot busy) plus one sub-band — 4,094,747 B,
+		 * inside the backing; the held-set worst case is
+		 * part of the proof's honesty. */
+		void *aHeld[3] = { NULL, NULL, NULL };
+		int bServiceOk = 1;
+		for (int iCycle = 0; iCycle < 300; iCycle++)
+		{
+			const int iSlot = JKChurnNext(3);
+			if (aHeld[iSlot])
+			{
+				Z_Free(aHeld[iSlot]);
+				aHeld[iSlot] = NULL;
+			}
+			void *pv = Z_Malloc(iSizes[JKChurnNext(iNumSizes)], TAG_TEMP_WORKSPACE, qfalse);
+			if (!pv) { bServiceOk = 0; break; }
+			zoneHeader_t *pHdr = JKChurnHeader(pv);
+			if (JKArena_FromPtr(pHdr) != &jkArenaWorkspace && !JKImageSlot_FromPtr(pHdr))
+			{
+				bServiceOk = 0;	/* fell off the containers entirely */
+			}
+			aHeld[iSlot] = pv;
+		}
+		for (int i = 0; i < 3; i++)
+		{
+			if (aHeld[i]) { Z_Free(aHeld[i]); aHeld[i] = NULL; }
+		}
+		/* abbreviated churn: PNG and hunk arenas */
+		static const int iSmallSizes[] = { 262144, 1048576, 333331, 65537 };
+		for (int iTag = 0; iTag < 2; iTag++)
+		{
+			const memtag_t eTag = iTag == 0 ? TAG_TEMP_PNG : TAG_HUNKALLOC;
+			JKArena_t *pArena = iTag == 0 ? &jkArenaPng : &jkArenaHunk;
+			void *aSmall[4] = { NULL, NULL, NULL, NULL };
+			for (int iCycle = 0; iCycle < 60; iCycle++)
+			{
+				const int iSlot = JKChurnNext(4);
+				if (aSmall[iSlot])
+				{
+					Z_Free(aSmall[iSlot]);
+					aSmall[iSlot] = NULL;
+				}
+				void *pv = Z_Malloc(iSmallSizes[JKChurnNext(4)], eTag, qfalse);
+				if (!pv || JKArena_FromPtr(JKChurnHeader(pv)) != pArena)
+				{
+					bServiceOk = 0;
+				}
+				aSmall[iSlot] = pv;
+			}
+			for (int i = 0; i < 4; i++)
+			{
+				if (aSmall[i]) { Z_Free(aSmall[i]); aSmall[i] = NULL; }
+			}
+		}
+		/* the music arena's set pattern (M5B13 Item 1b):
+		 * the yavin1 set's 8 sizes (snd-dynamicmusic-
+		 * census.md §5) held SIMULTANEOUSLY — the set
+		 * load's own shape — then freed in scrambled
+		 * order. All 8 must be arena-served. M5B14:
+		 * un-SKIPPED — the backing is funded (12 MiB,
+		 * linear), so the pattern MUST run; an unfunded
+		 * arena fails the leg outright instead of
+		 * skipping it (the brief §4 gate: legs PASS with
+		 * the music set pattern running, not SKIPPED). */
+		if (!jkArenaMusic.pBase)
+		{
+			Com_Printf("M5B17 ARENACHURN leg1 music set pattern FAIL (arena unfunded - backing missing)\n");
+			bServiceOk = 0;
+		}
+		else
+		{
+			static const int iSetSizes[] = { 1973547, 2047732, 82120, 151924,
+				330686, 229398, 146326, 245815 };
+			void *aSet[8] = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
+			for (int i = 0; i < 8; i++)
+			{
+				aSet[i] = Z_Malloc(iSetSizes[i], TAG_SND_DYNAMICMUSIC, qfalse);
+				if (!aSet[i] || JKArena_FromPtr(JKChurnHeader(aSet[i])) != &jkArenaMusic)
+				{
+					bServiceOk = 0;
+				}
+			}
+			static const int iFreeOrder[] = { 3, 0, 7, 1, 5, 2, 6, 4 };
+			for (int i = 0; i < 8; i++)
+			{
+				if (aSet[iFreeOrder[i]]) { Z_Free(aSet[iFreeOrder[i]]); aSet[iFreeOrder[i]] = NULL; }
+			}
+		}
+		int iWsBlocks = 0, iPngBlocks = 0, iHunkBlocks = 0, iMusicBlocks = 0;
+		JKArena_Measure(&jkArenaWorkspace, NULL, NULL, &iWsBlocks);
+		JKArena_Measure(&jkArenaPng, NULL, NULL, &iPngBlocks);
+		JKArena_Measure(&jkArenaHunk, NULL, NULL, &iHunkBlocks);
+		JKArena_Measure(&jkArenaMusic, NULL, NULL, &iMusicBlocks);
+		const int bLeg1 = bServiceOk && iWsBlocks == 1 && iPngBlocks == 1 && iHunkBlocks == 1
+			&& iMusicBlocks == 1 && jkImageSlotBlock == NULL;
+		Com_Printf("M5B17 ARENACHURN leg1 churn cycles=300 service=%s blocks workspace=%d png=%d hunk=%d music=%d imageslot=%s %s\n",
+			bServiceOk ? "containers" : "FELL-OUT", iWsBlocks, iPngBlocks, iHunkBlocks, iMusicBlocks,
+			jkImageSlotBlock ? "held" : "free", bLeg1 ? "PASS" : "FAIL");
+		if (!bLeg1) iFails++;
+	}
+
+	/* Leg 2 — the overlap pattern. */
+	{
+		void *pvDecode = Z_Malloc(4194304, TAG_TEMP_WORKSPACE, qfalse);
+		const int bDecodeSlot = pvDecode && JKImageSlot_FromPtr(JKChurnHeader(pvDecode));
+		void *pvTenant = Z_Malloc(1048576, TAG_TEMP_WORKSPACE, qfalse);
+		const int bTenantArena = pvTenant
+			&& JKArena_FromPtr(JKChurnHeader(pvTenant)) == &jkArenaWorkspace;
+		/* Tenant-class churn sizes only: the band class
+		 * (a 1,973,547 B churn resident) belongs to leg
+		 * 1's table and the slot's claim order; around
+		 * THIS leg's two residents it would test arena
+		 * capacity, not the overlap pattern. */
+		static const int iChurnSizes[] = { 524288, 333331, 131072, 65537, 245760 };
+		void *aHeld[4] = { NULL, NULL, NULL, NULL };
+		int bChurnOk = 1;
+		for (int iCycle = 0; iCycle < 50; iCycle++)
+		{
+			const int iSlot = JKChurnNext(4);
+			if (aHeld[iSlot])
+			{
+				Z_Free(aHeld[iSlot]);
+				aHeld[iSlot] = NULL;
+			}
+			void *pv = Z_Malloc(iChurnSizes[JKChurnNext(5)], TAG_TEMP_WORKSPACE, qfalse);
+			if (!pv || JKArena_FromPtr(JKChurnHeader(pv)) != &jkArenaWorkspace)
+			{
+				bChurnOk = 0;
+			}
+			aHeld[iSlot] = pv;
+		}
+		/* Drain the churn blocks, then free the TENANT,
+		 * before the second decode request. The census
+		 * pattern under proof is decode(slot) + tenant
+		 * (arena) CONCURRENT — proven above, with churn
+		 * running around both residents. A second decode
+		 * request joins only after the tenant leaves:
+		 * at the shipped 5 MiB backing, decode + tenant
+		 * + second-decode (9,437,256 B across slot +
+		 * arena) cannot coexist, and the real flow never
+		 * asks it to — R_LoadImage's decodes are
+		 * sequential; the concurrent pair is decode +
+		 * its own upload's temp, which is exactly the
+		 * slot + tenant shape proven here. The second
+		 * decode must then be arena-served with the
+		 * first decode still resident in the slot and
+		 * 50 churn cycles of seams in the arena. */
+		for (int i = 0; i < 4; i++)
+		{
+			if (aHeld[i]) { Z_Free(aHeld[i]); aHeld[i] = NULL; }
+		}
+		if (pvTenant) Z_Free(pvTenant);
+		void *pvDecode2 = Z_Malloc(4194304, TAG_TEMP_WORKSPACE, qfalse);
+		const int bSecondArena = pvDecode2
+			&& JKArena_FromPtr(JKChurnHeader(pvDecode2)) == &jkArenaWorkspace;
+		if (pvDecode2) Z_Free(pvDecode2);
+		if (pvDecode) Z_Free(pvDecode);
+		const int bLeg2 = bDecodeSlot && bTenantArena && bChurnOk && bSecondArena
+			&& jkImageSlotBlock == NULL;
+		Com_Printf("M5B17 ARENACHURN leg2 overlap decode=%s tenant=%s churn=%s second-decode=%s %s\n",
+			bDecodeSlot ? "slot" : "NOT-SLOT", bTenantArena ? "arena" : "NOT-ARENA",
+			bChurnOk ? "arena" : "FELL-OUT", bSecondArena ? "arena" : "NOT-ARENA",
+			bLeg2 ? "PASS" : "FAIL");
+		if (!bLeg2) iFails++;
+	}
+
+	/* Leg 4 — TURNOVER (M5B14, music-arena-funding.md
+	 * §6.3): hold a full set, then free-then-alloc a
+	 * second set's sizes PER SLOT against it — the
+	 * engine's own turnover shape (census §4: at a set
+	 * turnover each slot frees before it allocs, so the
+	 * two sets never fully coexist; the transient peak is
+	 * the old set minus the freed slot plus the incoming
+	 * file). First set: yavin1's 8 sizes again (leg 1
+	 * drained the arena; this leg re-fills it and KEEPS
+	 * it filled). Second set: a synthetic 8-slot set
+	 * built from census numbers — t2_rogue's explore
+	 * (3,756,931 B, the largest single file in any set,
+	 * census §6) in the explore slot, the remaining
+	 * slots in yavin1's slot shapes permuted — total
+	 * 6,990,932 B, in the t2_rogue/kor live-total class
+	 * (6,967,030 / 7,006,710 B). Every serve in both
+	 * sets must be arena-served (pointer identity): a
+	 * member routing to the libc fallback is exactly
+	 * the failure the arena exists to eliminate, and it
+	 * also prints the MUSIC arena miss line. After the
+	 * turnover the second set drains scrambled and the
+	 * arena must be back to ONE free block. */
+	{
+		static const int iSet1Sizes[] = { 1973547, 2047732, 82120, 151924,
+			330686, 229398, 146326, 245815 };
+		static const int iSet2Sizes[] = { 3756931, 151924, 229398, 2047732,
+			146326, 330686, 82120, 245815 };
+		void *aSet[8] = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
+		int bTurnoverOk = 1;
+		if (!jkArenaMusic.pBase)
+		{
+			bTurnoverOk = 0;
+		}
+		for (int i = 0; i < 8 && bTurnoverOk; i++)
+		{
+			aSet[i] = Z_Malloc(iSet1Sizes[i], TAG_SND_DYNAMICMUSIC, qfalse);
+			if (!aSet[i] || JKArena_FromPtr(JKChurnHeader(aSet[i])) != &jkArenaMusic)
+			{
+				bTurnoverOk = 0;
+			}
+		}
+		/* per-slot turnover: free slot i, then alloc the
+		 * second set's size i into the same slot */
+		for (int i = 0; i < 8 && bTurnoverOk; i++)
+		{
+			Z_Free(aSet[i]);
+			aSet[i] = Z_Malloc(iSet2Sizes[i], TAG_SND_DYNAMICMUSIC, qfalse);
+			if (!aSet[i] || JKArena_FromPtr(JKChurnHeader(aSet[i])) != &jkArenaMusic)
+			{
+				bTurnoverOk = 0;
+			}
+		}
+		static const int iFreeOrder2[] = { 5, 2, 7, 0, 4, 6, 1, 3 };
+		for (int i = 0; i < 8; i++)
+		{
+			if (aSet[iFreeOrder2[i]]) { Z_Free(aSet[iFreeOrder2[i]]); aSet[iFreeOrder2[i]] = NULL; }
+		}
+		int iMusicBlocks = 0;
+		JKArena_Measure(&jkArenaMusic, NULL, NULL, &iMusicBlocks);
+		const int bLeg4 = bTurnoverOk && iMusicBlocks == 1;
+		Com_Printf("M5B17 ARENACHURN leg4 turnover set1=5207548 set2=6990932 service=%s music blocks=%d %s\n",
+			bTurnoverOk ? "arena" : "FELL-OUT", iMusicBlocks, bLeg4 ? "PASS" : "FAIL");
+		if (!bLeg4) iFails++;
+	}
+
+	/* Leg 5 — SUB-BAND (M5B14, subband-filesys-census.md
+	 * Option A): the 524,3xx spike pattern through the
+	 * lowered FSSLOT floor. Seven sequential 524,333 B
+	 * TAG_FILESYS requests — the FS_ReadFile request
+	 * shape (524,332 B file + 1) of the seven identical
+	 * gfx/menus frame files, the class that killed
+	 * M5B13 in phase 5's tail — each bracketed with the
+	 * read-name hooks exactly as FS_ReadFile brackets
+	 * its Z_Malloc, so the route sees the same name
+	 * context a real read presents (a .tga name: not
+	 * pin-class, not a per-map GLA). Under the M5B13
+	 * floor (1 MiB) every one of these fell to the FS
+	 * arena attempt and then libc; at the M5B14 floor
+	 * (256 KiB) each must claim FSSLOT, and the slot
+	 * must be free again after each free — zero busy
+	 * fallbacks added across the leg. */
+	{
+		const int iBusyBefore = jkFSBusyFallbacks;
+		int bSubBandOk = 1;
+		for (int i = 0; i < 7; i++)
+		{
+			JK_FS_ReadNameBegin("gfx/menus/main_background.tga");
+			void *pv = Z_Malloc(524333, TAG_FILESYS, qfalse);
+			JK_FS_ReadNameEnd();
+			if (!pv || !JKFSSlot_FromPtr(JKChurnHeader(pv)))
+			{
+				bSubBandOk = 0;
+			}
+			if (pv) Z_Free(pv);
+			if (jkFSSlotBlock != NULL)
+			{
+				bSubBandOk = 0;	/* the slot did not release */
+			}
+		}
+		const int bLeg5 = bSubBandOk && jkFSBusyFallbacks == iBusyBefore;
+		Com_Printf("M5B17 ARENACHURN leg5 sub-band spike serves=7 size=524333 service=%s busyfallbacks added=%d %s\n",
+			bSubBandOk ? "fsslot" : "NOT-FSSLOT", jkFSBusyFallbacks - iBusyBefore,
+			bLeg5 ? "PASS" : "FAIL");
+		if (!bLeg5) iFails++;
+	}
+
+	/* Leg 6 — STRUCTURAL SEIZURE (M5B16): the FS_Startup
+	 * shape. (i) The buildBuffer shape — 780,099 B,
+	 * TAG_FILESYS, no read name — inside the structural
+	 * bracket must take the libc route: not FSSLOT-served,
+	 * the slot left free, exactly one bypass added.
+	 * (ii) Control: a 524,333 B request with NO bracket
+	 * and NO read name must claim FSSLOT and release on
+	 * free — the suppression is the bracket, not the size
+	 * or the missing name. (iii) The leg-5 spike shape
+	 * (three named reads) must still serve 3/3 after both:
+	 * the slot survived its structural tenant. */
+	{
+		const int iBypassBefore = jkFSStructuralBypass;
+		int bStructOk = 1;
+		JK_FS_StructuralBegin();
+		void *pvStruct = Z_Malloc(780099, TAG_FILESYS, qfalse);
+		JK_FS_StructuralEnd();
+		if (!pvStruct || JKFSSlot_FromPtr(JKChurnHeader(pvStruct)) || jkFSSlotBlock != NULL)
+		{
+			bStructOk = 0;
+		}
+		if (jkFSStructuralBypass != iBypassBefore + 1)
+		{
+			bStructOk = 0;
+		}
+		if (pvStruct) { Z_Free(pvStruct); pvStruct = NULL; }
+		void *pvCtl = Z_Malloc(524333, TAG_FILESYS, qfalse);
+		if (!pvCtl || !JKFSSlot_FromPtr(JKChurnHeader(pvCtl)))
+		{
+			bStructOk = 0;
+		}
+		if (pvCtl) { Z_Free(pvCtl); pvCtl = NULL; }
+		if (jkFSSlotBlock != NULL)
+		{
+			bStructOk = 0;
+		}
+		for (int i = 0; i < 3; i++)
+		{
+			JK_FS_ReadNameBegin("gfx/menus/main_background.tga");
+			void *pv = Z_Malloc(524333, TAG_FILESYS, qfalse);
+			JK_FS_ReadNameEnd();
+			if (!pv || !JKFSSlot_FromPtr(JKChurnHeader(pv)))
+			{
+				bStructOk = 0;
+			}
+			if (pv) Z_Free(pv);
+			if (jkFSSlotBlock != NULL)
+			{
+				bStructOk = 0;
+			}
+		}
+		const int bLeg6 = bStructOk;
+		Com_Printf("M5B17 ARENACHURN leg6 structural seizure bypass added=%d service=%s %s\n",
+			jkFSStructuralBypass - iBypassBefore, bStructOk ? "fsslot-after-tenant" : "NOT-FSSLOT",
+			bLeg6 ? "PASS" : "FAIL");
+		if (!bLeg6) iFails++;
+	}
+
+	/* Leg 3 — final coalesce audit. */
+	{
+		int iWsFree = 0, iWsBlocks = 0, iPngBlocks = 0, iHunkBlocks = 0, iMusicBlocks = 0;
+		JKArena_Measure(&jkArenaWorkspace, &iWsFree, NULL, &iWsBlocks);
+		JKArena_Measure(&jkArenaPng, NULL, NULL, &iPngBlocks);
+		JKArena_Measure(&jkArenaHunk, NULL, NULL, &iHunkBlocks);
+		JKArena_Measure(&jkArenaMusic, NULL, NULL, &iMusicBlocks);
+		const int bLeg3 = iWsBlocks == 1 && iWsFree == jkArenaWorkspace.iBytes
+			&& iPngBlocks == 1 && iHunkBlocks == 1 && iMusicBlocks == 1;
+		Com_Printf("M5B17 ARENACHURN leg3 final workspace blocks=%d free=%d png blocks=%d hunk blocks=%d music blocks=%d %s\n",
+			iWsBlocks, iWsFree, iPngBlocks, iHunkBlocks, iMusicBlocks, bLeg3 ? "PASS" : "FAIL");
+		if (!bLeg3) iFails++;
+	}
+
+	Com_Printf("M5B17 ARENACHURN RESULT %s (fails=%d skips=%d)\n",
+		iFails == 0 ? "PASS" : "FAIL", iFails, jkArenaGeomSkips);
+}
+#endif /* JK_GATE_ARENACHURN */
+
 // Initialises the zone memory system
 
 void Com_InitZoneMemory( void )
@@ -1614,9 +3957,68 @@ void Com_InitZoneMemory( void )
 	 * M5B6: the BSP slot's 18 MiB backing is larger still and
 	 * is taken FIRST, ahead of the arena's, for the same
 	 * reason — both eager, in size order, at the heap's
-	 * youngest moment. */
-	JKBSPSlot_Init();
+	 * youngest moment.
+	 * M5B7: the hunk region's 13 MiB and the big-file slot's
+	 * 12 MiB join the eager set (size order: 18, 13, 12 —
+	 * the filesystem arena's backing is retired to 0 in
+	 * this build, see its note; its init call stays so the
+	 * disabled line and the accounting print).
+	 * M5B11: the transient-read slot's 5 MiB joins the eager
+	 * set (size order: 18, 13, 12, 5, 0 — see the FSSLOT
+	 * note for its funding trade).
+	 * M5B12: the per-map humanoid GLA slot's 11 MiB joins
+	 * the eager set (size order: 18, 13, 12, 11, 5, 0 —
+	 * see the MAPGLA note for its census and funding
+	 * trade).
+	 * M5B13: the layout is re-priced (see the resize notes
+	 * at the defines and phase2/m5-13-impl.md). Eager set,
+	 * size order: BSP slot 18, hunk region 13, big-file
+	 * slot 12, music arena 0 (NEW container, backing
+	 * WITHHELD — the dynamic-music
+	 * census's container, eager so it never competes with
+	 * the fragmented pool at load time), FSSLOT 5, FS
+	 * arena 0; the linear-heap carves (MAPGLA 11,
+	 * IMAGESLOT 8) init alongside. The workspace and PNG
+	 * arenas keep their lazy timing, proven since rungs
+	 * 1-2.
+	 * M5B14: process layout byte-for-byte M5B13's; the one
+	 * change is the music arena's backing — 12 MiB, now
+	 * funded from the LINEAR heap (see the jkArenaMusic
+	 * note). The three linear carves init as a group, in
+	 * the order MAPGLA -> IMAGESLOT -> MUSIC, so their
+	 * init receipts read as a descending free ladder
+	 * (45,442,048 -> 33,907,712 -> 25,519,104 ->
+	 * 12,936,192 expected on hardware numbers). The music
+	 * init therefore moves after MAPGLA/IMAGESLOT below;
+	 * the process-heap eager set (BSP 18, hunk 13,
+	 * big-file 12, FSSLOT 5, FS arena 0) keeps its order
+	 * and sizes untouched.
+	 * M5B17: the BSP slot LEAVES the eager set — the one
+	 * carve whose first use is provably late (see the
+	 * deferral note at JKBSPSlot_Init's design block and
+	 * m5b17-brief.md SS0.1). Its init call is removed
+	 * below; JKBSPSlot_Alloc's internal init call is the
+	 * carve point, and the deferred-carve receipt line
+	 * proves when it fires. The process eager set is now:
+	 * hunk region 13, big-file slot 12, FSSLOT 5, FS arena
+	 * 0 — order and sizes untouched; the linear group
+	 * (MAPGLA -> IMAGESLOT -> MUSIC) is untouched. */
+	/* JK M5B17: no JKBSPSlot_Init() here — deferred to
+	 * first BSP-class claim by design (see above). */
+	JKArena_Init(&jkArenaHunk);
+	JKBigFileSlot_Init();
+	JKFSSlot_Init();
+	JKMapGLASlot_Init();
+	JKImageSlot_Init();
+	JKArena_Init(&jkArenaMusic);
 	JKArena_Init(&jkArenaFilesystem);
+#ifdef JK_GATE_ARENACHURN
+	/* JK M5B13 gate twin only: the churn proof runs here,
+	 * on the real Z_Malloc/Z_Free path, before any engine
+	 * traffic exists (see JKArenaChurnGate above). The
+	 * ship build never defines JK_GATE_ARENACHURN. */
+	JKArenaChurnGate();
+#endif
 }
 
 void Com_InitZoneMemoryVars( void)

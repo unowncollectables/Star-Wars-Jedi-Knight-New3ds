@@ -1342,6 +1342,21 @@ void R_LoadEntities( lump_t *l, world_t &worldData ) {
 }
 
 
+/* JK M5B6: the whole-BSP read below (FS_ReadFile of the map
+ * file, freed at the end of this function) is served from a
+ * dedicated static slot in the zone layer, not from any
+ * allocator — M5B4 died on this request in the general heap
+ * and M5B5 in the FILESYS arena that was built to protect
+ * it (hardware-verdict-m5-5.md). The zone layer cannot tell
+ * this read from any other TAG_FILESYS traffic by size
+ * alone (the _humanoid.gla session pin is also a large
+ * FS_ReadFile), so this call site raises a one-shot hint
+ * around the read; z_memman_pc.cpp claims the slot only
+ * for a hinted request. Defined in code/qcommon/
+ * z_memman_pc.cpp. */
+extern void JK_BSP_HintBegin( void );
+extern void JK_BSP_HintEnd( void );
+
 /*
 =================
 RE_LoadWorldMap
@@ -1406,7 +1421,17 @@ void RE_LoadWorldMap_Actual( const char *name, world_t &worldData, int index ) {
 	{
 		// still needs loading...
 		//
+		/* JK M5B6: claim the zone layer's BSP slot for this
+		 * read (see the note at the head of this function).
+		 * The hint is one-shot and is consumed by the read's
+		 * Z_Malloc; HintEnd clears it if the file was not
+		 * found and no allocation ever happened. The cached-
+		 * image path above never reaches here, and the
+		 * FS_FreeFile at the end of this function releases
+		 * the slot. */
+		JK_BSP_HintBegin();
 		ri.FS_ReadFile( name, (void **)&buffer );
+		JK_BSP_HintEnd();
 		if ( !buffer ) {
 			Com_Error (ERR_DROP, "RE_LoadWorldMap: %s not found", name);
 		}
