@@ -34,6 +34,29 @@ void jkaGL_PlatformShutdown(void);
 /* Frame counter / timing for test harnesses. */
 unsigned jkaGL_PlatformFrameCount(void);
 
+/* M5B14 Lane D — bottom-screen spec UI seam (bottom-ui-impl-spec
+ * §3.2/§3.3, kit §7): a second citro3d target (GFX_BOTTOM) created
+ * beside the top target in gl_core.c, drawn ONLY inside the
+ * renderer's already-open frame. The host registers the UI module's
+ * draw hook + dirty query after PlatformInit; the backend's present
+ * path invokes the hook before frame close, only when the dirty
+ * query reads 1, switching C3D_FrameDrawOn to the bottom target and
+ * restoring the top target after. The layer includes no host header
+ * and the hook adds ZERO C3D_FrameBegin/FrameEnd/FrameSync/
+ * gxCmdQueueWait sites (registry class 80 stays absent). */
+typedef void (*jkaGLBottomDrawHook)(void);
+typedef int  (*jkaGLBottomDirtyFn)(void);
+void jkaGL_SetBottomDrawHook(jkaGLBottomDrawHook fn);
+void jkaGL_SetBottomDirtyFn(jkaGLBottomDirtyFn fn);
+/* 1 when the bottom target was created (UI may draw); 0 = creation
+ * failed (logged once in the layer) and the UI module stays inert —
+ * the bottom screen is never a boot blocker. */
+int  jkaGL_BottomTargetReady(void);
+/* M5B14 Lane D: 1 once any character-preview-class submit (the
+ * PREVIEWDRAW sub-rect-viewport signature) has been seen — the
+ * CREATION discriminator the host's frame-loop poll reads. */
+int  jkaGLDebugPreviewSeen(void);
+
 /* Debug: arm a one-shot log at the next draw submission — vertex
  * count, emitted cull/depth state, and the clip coordinates of the
  * first vertices as the layer's own matrix code computes them.
@@ -150,6 +173,16 @@ void jkaGLDebugResetSubmitStats(void);
  * waited for the GPU before reusing in-flight space. */
 void jkaGLDebugRingStats(unsigned *vHigh, unsigned *iHigh, unsigned *flushes);
 
+/* M5B12 (THE WITNESS): the ring's CURRENT state for the
+ * witness sampler — staged bytes (vertex cursor x vertex
+ * size + index cursor x 2), the vertex-ring cursor in bytes
+ * (the W31 ringoff field), the vertex cursor and capacity in
+ * vertices (the W31 gxq pair), and the since-boot flush
+ * count (the W31 gxsub field). Plain loads only; called from
+ * the sampler thread. */
+void jkaGLDebugWitnessRing(unsigned *stagedBytes, unsigned *ringOffBytes,
+                           unsigned *gxqNum, unsigned *gxqMax, unsigned *flushes);
+
 /* M5B4 CPU-copy release: count of retained level-0 CPU copies
  * freed at build (mip-chain and ETC builds only — see
  * texBuildPending in gl_texture.c) and their total bytes. The
@@ -177,6 +210,44 @@ unsigned jkaGLDebugTexSubDropped(void);
  * frozen counter is the log-side proof the arm caught calls. */
 void jkaGLDebugSetTexSubFreeze(int on);
 unsigned jkaGLDebugTexSubFrozen(void);
+
+/* M5B14 Lane G (ingame-perf-plan §3 / present-path-research §5 /
+ * backdrop-floorhunt-prep §§1-2):
+ * - CpuCopyFnv: D2's ONE shared debug accessor — FNV-1a 32 over a
+ *   texture's retained CPU copy (decode+merge output, caller
+ *   order, above the upload row-flip). Device TEXSUBCHK and the
+ *   host m5roq tool call this same function over this same
+ *   buffer, so the two sides cannot drift. Returns 0 and
+ *   *bytesOut=0 when the texture/copy is gone.
+ * - CinTexName: GL name of the cinematic (backdrop) texture —
+ *   the first texture a TexSubImage2D sub is applied to (the
+ *   cinematic is the only TexSub caller class). 0 until then.
+ * - TexFrameStats: TEXFRAME window counters — texture level
+ *   uploads (C3D_TexLoadImage calls on both upload paths) since
+ *   the last reset: count, bytes, CPU ticks spent inside the
+ *   load call. The client resets at MAP REACHED and per FRAMET
+ *   window, so a nonzero read in-game is a first-use upload.
+ * - GpuTimes: citro3d's own timers for the last completed frame,
+ *   captured in jkaBackend_BeginFrame after the SYNCDRAW begin
+ *   fenced it: C3D_GetDrawingTime / C3D_GetProcessingTime (ms).
+ * - FrameBeginAsync: optimisation #1(a) A/B — 0 (default) =
+ *   shipped C3D_FRAME_SYNCDRAW begin; 1 = C3D_FRAME_NONBLOCK
+ *   begin (on a busy return the layer falls back to SYNCDRAW so
+ *   a frame always opens, and counts the miss in *asyncMisses
+ *   via jkaGLDebugFrameBeginAsync). Falsifiable in one FRAMET
+ *   window: the FRAMET line carries async= + the GPU times.
+ * - SetStateChk: D3 STATECHK re-arm (auto-arms once per run when
+ *   the cinematic reaches 10 applied subs; this setter follows
+ *   the jkaGLDebugSetTexSubFreeze pattern for later re-arms). */
+unsigned jkaGLDebugCpuCopyFnv(unsigned name, size_t *bytesOut);
+unsigned jkaGLDebugCinTexName(void);
+void jkaGLDebugTexFrameStats(unsigned *uploads, unsigned *bytes,
+                             unsigned long long *ticks);
+void jkaGLDebugResetTexFrameStats(void);
+void jkaGLDebugGpuTimes(float *drawingMs, float *processingMs);
+void jkaGLDebugSetFrameBeginAsync(int on);
+int  jkaGLDebugFrameBeginAsync(unsigned *misses);
+void jkaGLDebugSetStateChk(int on);
 
 /* M4-7: the M4-5 demote A/B switch (jkaGLDebugSetDemoteEnabled /
  * jkaGLDebugDemoteEnabled) and the M4-6 sentinel arm

@@ -31,6 +31,26 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 #include "game_version.h"
 #include "../shared/sys/sys_local.h"
 #include "../../platform3ds/error_bridge.h" /* M4 PATCH EB: renderer error bridge pads (night-shift-m4-errorbridge.md) */
+#include "jka_witness.h" /* M5B12: THE WITNESS engine stamps (wp 1-3) */
+/* M5B14 Lane G LOGICT (ingame-perf-plan §3.4): game-logic tick
+ * accumulators, read+reset per FRAMET window by the client host
+ * (client_boot.cpp). jkaLogicSvTicks brackets SV_Frame in
+ * Com_Frame below; jkaLogicGameTicks brackets the game module's
+ * ge->RunFrame loop inside SV_Frame (sv_main.cpp). The collide
+ * counters stay 0 in M5B14: saber/G2 traces dispatch through
+ * gi.trace into sv_world.cpp, which is outside this lane's
+ * files — the gap is named in the lane report, not papered over
+ * with a proxy counter. Ticks are
+ * svcGetSystemTick units (268123480 Hz) on device. */
+#ifdef __3DS__
+#include <3ds.h>
+extern "C" {
+volatile unsigned long long jkaLogicSvTicks = 0;
+volatile unsigned long long jkaLogicGameTicks = 0;
+volatile unsigned int jkaLogicCollideEvents = 0;
+volatile unsigned long long jkaLogicCollideTicks = 0;
+}
+#endif
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -1225,7 +1245,34 @@ void Com_Init( char *commandLine ) {
 void Com_WriteConfigToFile( const char *filename ) {
 	fileHandle_t	f;
 
-	f = FS_FOpenFileWrite( filename );
+	/* JK M5B13 F1 (phase2/save-config-audit.md §8): write
+	 * to a temp name, close, then rename over the live
+	 * file — the save path's own pattern (SavedGame writes
+	 * "current", then renames). The pre-M5B13 code
+	 * truncated openjk_sp.cfg in place and rewrote it; a
+	 * crash inside that window (and the write runs whenever
+	 * an archived cvar changes, many times per session)
+	 * left a truncated config — the one persistent file in
+	 * the programme a routine crash could damage. The
+	 * consequence was bounded (the engine defaults what it
+	 * cannot parse, and the file self-heals on the next
+	 * settings change), but the fix is the audit's cheapest
+	 * and it kills the window entirely. The rename is
+	 * FS_MoveUserGenFile, the move the saves themselves
+	 * use; its own remove-then-rename window (the audit's
+	 * A1) was a separate, smaller item — closed by
+	 * M5B14 F2 in FS_MoveUserGenFile itself, which this
+	 * rename inherits automatically. */
+	char tmpname[MAX_QPATH];
+	Com_sprintf( tmpname, sizeof(tmpname), "%s", filename );
+	char *ext = strrchr( tmpname, '.' );
+	if ( ext && !strchr( ext, '/' ) && !strchr( ext, '\\' ) ) {
+		Com_sprintf( ext, sizeof(tmpname) - (size_t)(ext - tmpname), ".tmp" );
+	} else {
+		Q_strcat( tmpname, sizeof(tmpname), ".tmp" );
+	}
+
+	f = FS_FOpenFileWrite( tmpname );
 	if ( !f ) {
 		Com_Printf ("Couldn't write %s.\n", filename );
 		return;
@@ -1235,6 +1282,10 @@ void Com_WriteConfigToFile( const char *filename ) {
 	Key_WriteBindings (f);
 	Cvar_WriteVariables (f);
 	FS_FCloseFile( f );
+
+	if ( !FS_MoveUserGenFile( tmpname, filename ) ) {
+		Com_Printf ("Couldn't rename %s to %s.\n", tmpname, filename );
+	}
 }
 
 
@@ -1390,6 +1441,7 @@ void G2Time_ReportTimers(void);
 void Com_Frame( void ) {
 	try
 	{
+		JKWitnessStamp(JK_WP_FRAME_BEGIN); /* M5B12 witness wp 1 (THE WITNESS) */
 		EB_PAD_TRY(); /* M4 PATCH EB: arm the renderer-error landing pad inside this try */
 		int		timeBeforeFirstEvents = 0, timeBeforeServer = 0, timeBeforeEvents = 0, timeBeforeClient = 0, timeAfter = 0;
 		int		msec, minMsec;
@@ -1454,7 +1506,13 @@ void Com_Frame( void ) {
 			timeBeforeServer = Sys_Milliseconds ();
 		}
 
+#ifdef __3DS__
+		const u64 jkaLogicT0 = svcGetSystemTick();
+#endif
 		SV_Frame (msec, fractionMsec);
+#ifdef __3DS__
+		jkaLogicSvTicks += svcGetSystemTick() - jkaLogicT0; /* M5B14 LOGICT */
+#endif
 
 
 		//
@@ -1482,7 +1540,9 @@ void Com_Frame( void ) {
 				timeBeforeClient = Sys_Milliseconds ();
 			}
 
+			JKWitnessStamp(JK_WP_RENDER_START); /* M5B12 witness wp 2 */
 			CL_Frame (msec, fractionMsec);
+			JKWitnessStamp(JK_WP_RENDER_END); /* M5B12 witness wp 3 */
 
 			if ( com_speeds->integer ) {
 				timeAfter = Sys_Milliseconds ();

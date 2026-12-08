@@ -14,6 +14,7 @@
 
 #include "jka_gl.h"
 #include "jka_gl_platform.h"
+#include "jka_witness.h" /* M5B12: THE WITNESS swap stamps (wp 4-5) */
 #include "../source/harness_log.h"
 
 /* Frame discipline: the harness loop called jkaGL_PlatformBeginFrame
@@ -22,7 +23,18 @@
  * frame, then immediately open the next one — the client's GL calls
  * for frame N+1 (RE_BeginFrame onward) always land inside a begun
  * citro3d frame. The very first present (R_Init splash, tr_init.cpp)
- * opens a frame first since none is in flight yet. */
+ * opens a frame first since none is in flight yet.
+ *
+ * M4-4 (registry class 13): the layer's begin is now idempotent and
+ * return-tested (gl_core.c jkaBackend_BeginFrame), so this is a
+ * SINGLE begin after the present. M4-1..M4-3 issued a second,
+ * deliberate begin inside the already-open frame (mirroring the
+ * LoadScreen interleave that Azahar's present path seemed to need);
+ * that re-entrant call depended on the layer discarding
+ * C3D_FrameBegin's FALSE return — Sam's queue-accumulation shape —
+ * and is removed. LoadScreen's begin/present/begin interleave is
+ * unaffected in effect: its re-entrant begins are now well-defined
+ * no-ops when a frame is already open. */
 static int s_presentCount = 0;
 static bool s_frameBegun = false;
 
@@ -53,16 +65,11 @@ window_t WIN_Init(const windowDesc_t *desc, glconfig_t *glConfig) {
 void WIN_Present(window_t *window) {
 	(void)window;
 	if (!s_frameBegun) jkaGL_PlatformBeginFrame(); /* R_Init splash path */
+	JKWitnessStamp(JK_WP_SWAP_CALL); /* M5B12 witness wp 4 */
 	jkaGL_PlatformPresent(0);
+	JKWitnessStamp(JK_WP_SWAP_RET); /* M5B12 witness wp 5 */
 	s_presentCount++;
-	jkaGL_PlatformBeginFrame(); /* open the next frame */
-	/* Cadence fix (Azahar runs 3-10 evidence): frames only reached the
-	 * display when a second BeginFrame landed inside the already-begun
-	 * frame (the LoadScreen interleave — a redundant C3D_FrameDrawOn).
-	 * Mirror that interleave here so renderer-presented frames carry
-	 * the same in-frame DrawOn. Harmless on the layer's bookkeeping
-	 * (BeginFrame is a state re-emit when a frame is open). */
-	jkaGL_PlatformBeginFrame();
+	jkaGL_PlatformBeginFrame(); /* open the next frame (single begin — M4-4 class 13) */
 	s_frameBegun = true;
 }
 
