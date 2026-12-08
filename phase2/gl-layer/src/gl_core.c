@@ -620,7 +620,7 @@ void jkaBackend_Clear(GLbitfield mask)
         jkaState.depthFunc = saveDF;
         jkaState.blend = saveBlend; jkaState.cullFace = saveCull;
         jkaState.depthNear = saveDN; jkaState.depthFar = saveDFar;
-        JKA_LOG_ONCE("jkaGL M5B17 sub-rect depth clear: in-queue far triangle issued alongside the GX fill");
+        JKA_LOG_ONCE("jkaGL M5B19 sub-rect depth clear: in-queue far triangle issued alongside the GX fill");
     }
 }
 
@@ -828,7 +828,7 @@ static void stateChkMaybeArm(void)
         jkaStateChkArmed = 1;
         jkaStateChkFramesLeft = 3;
         jkaStateChkUiDone = 1; /* no ui line until a backdrop line opens a frame */
-        jkaGL_Log("jkaGL M5B17 STATECHK attr v2=float2 v3=float2 perm=0x3210 (init-fixed control)");
+        jkaGL_Log("jkaGL M5B19 STATECHK attr v2=float2 v3=float2 perm=0x3210 (init-fixed control)");
     }
 }
 static void stateChkLog(const char *kind)
@@ -845,7 +845,7 @@ static void stateChkLog(const char *kind)
         param[u] = ct ? ct->param : 0;
         maxlvl[u] = ct ? (int)ct->maxLevel : -1;
     }
-    jkaGL_Log("jkaGL M5B17 STATECHK draw=%s frame=%u u0 tex=%u en=%d img=%d fmt=%d param=%08x maxlvl=%d mode=0x%x u1 tex=%u en=%d img=%d fmt=%d param=%08x maxlvl=%d mode=0x%x tev=%08x/%08x",
+    jkaGL_Log("jkaGL M5B19 STATECHK draw=%s frame=%u u0 tex=%u en=%d img=%d fmt=%d param=%08x maxlvl=%d mode=0x%x u1 tex=%u en=%d img=%d fmt=%d param=%08x maxlvl=%d mode=0x%x tev=%08x/%08x",
               kind, jkaFrames,
               tex[0], en[0], img[0], fmt[0], param[0], maxlvl[0], (unsigned)jkaState.texEnvMode[0],
               tex[1], en[1], img[1], fmt[1], param[1], maxlvl[1], (unsigned)jkaState.texEnvMode[1],
@@ -1942,7 +1942,7 @@ static void jkaSubmitInternal(const JkaVertex *verts, int count,
 #endif
 #endif
         if (jkaPreviewSubmits <= 8 || (jkaPreviewSubmits % 500) == 0)
-            jkaGL_Log("jkaGL M5B17 PREVIEWDRAW #%u vp=%d,%d %dx%d class=%d verts=%d",
+            jkaGL_Log("jkaGL M5B19 PREVIEWDRAW #%u vp=%d,%d %dx%d class=%d verts=%d",
                       jkaPreviewSubmits,
                       jkaState.viewport[0], jkaState.viewport[1],
                       jkaState.viewport[2], jkaState.viewport[3],

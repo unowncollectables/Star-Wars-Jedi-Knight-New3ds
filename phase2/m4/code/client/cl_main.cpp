@@ -1042,7 +1042,7 @@ void QDECL CL_RefPrintf( int print_level, const char *fmt, ...) {
 		w0 = va_arg (peek, unsigned int);
 		w1 = va_arg (peek, unsigned int);
 		va_end (peek);
-		HLog("M5B17 FUNNEL level=%d fmt=%p w0=%08x w1=%08x", print_level, (const void *)fmt, w0, w1);
+		HLog("M5B19 FUNNEL level=%d fmt=%p w0=%08x w1=%08x", print_level, (const void *)fmt, w0, w1);
 	}
 	Q_vsnprintf(msg, sizeof(msg), fmt, argptr);
 	va_end (argptr);

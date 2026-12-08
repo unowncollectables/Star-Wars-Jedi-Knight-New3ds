@@ -993,16 +993,16 @@ static int JKArena_Init(JKArena_t *a)
 		a->pBase = (unsigned char *)linearAlloc(a->iBytes);
 		if (a->pBase)
 		{
-			Com_Printf("M5B17 MUSIC arena init OK backing=%d (linear heap, free before=%u after=%u)\n",
+			Com_Printf("M5B19 MUSIC arena init OK backing=%d (linear heap, free before=%u after=%u)\n",
 				a->iBytes, uiLinFreeBefore, linearSpaceFree());
 		}
 		else
 		{
-			Com_Printf("M5B17 MUSIC arena linearAlloc failed (free=%u) - falling back to the process heap\n", uiLinFreeBefore);
+			Com_Printf("M5B19 MUSIC arena linearAlloc failed (free=%u) - falling back to the process heap\n", uiLinFreeBefore);
 			a->pBase = (unsigned char *)malloc(a->iBytes);
 			if (a->pBase)
 			{
-				Com_Printf("M5B17 MUSIC arena init OK backing=%d (process heap fallback)\n", a->iBytes);
+				Com_Printf("M5B19 MUSIC arena init OK backing=%d (process heap fallback)\n", a->iBytes);
 			}
 		}
 	}
@@ -1024,7 +1024,7 @@ static int JKArena_Init(JKArena_t *a)
 		{
 			/* JK M5B14: the music arena's own FAILED line,
 			 * MAPGLA's shape (see the music branch above). */
-			Com_Printf("M5B17 MUSIC arena init FAILED (backing %d bytes) - dynamic music stays on the libc path\n", a->iBytes);
+			Com_Printf("M5B19 MUSIC arena init FAILED (backing %d bytes) - dynamic music stays on the libc path\n", a->iBytes);
 		}
 		else
 		{
@@ -1039,6 +1039,38 @@ static int JKArena_Init(JKArena_t *a)
 	p->pNext  = NULL;
 	p->pPrev  = NULL;
 	a->pFreeList = p;
+	return 1;
+}
+
+/* JK M5B18 SS2: return an EMPTY arena's backing to the
+ * pool. The precondition is the arena's own accounting:
+ * a backing present, livepayload == 0, and the free list
+ * measured as exactly one block spanning the backing —
+ * no tenant exists, so nothing can point into the range.
+ * The struct returns to its pre-init state (bTried
+ * cleared), so the next claim re-carves lazily through
+ * JKArena_Init, the arenas' original proven timing.
+ * Returns 1 if the backing was released. Used by the
+ * creation->load boundary reset (see the BSPSLOT design
+ * block's M5B18 SS2 paragraph); the eager carves (hunk,
+ * music, filesystem) are never passed here. */
+static int JKArena_ReleaseBacking(JKArena_t *a)
+{
+	if (!a->pBase || a->iLivePayload != 0)
+	{
+		return 0;
+	}
+	int iFree = 0, iBlocks = 0;
+	JKArena_Measure(a, &iFree, NULL, &iBlocks);
+	if (iBlocks != 1 || iFree != a->iBytes)
+	{
+		return 0;
+	}
+	Com_Printf("M5B19 BOUNDARY RESET %s arena backing released (%d bytes, livepayload=0, one free block) - re-carves lazily on next claim\n", a->psName, a->iBytes);
+	free(a->pBase);
+	a->pBase = NULL;
+	a->pFreeList = NULL;
+	a->bTried = 0;
 	return 1;
 }
 
@@ -1185,7 +1217,7 @@ static void JKArena_Free(JKArena_t *a, zoneHeader_t *pMemory)
 		 * note) — the lifetimes half of the census. */
 		int iLargest;
 		JKArena_Measure(a, NULL, &iLargest, NULL);
-		Com_Printf("M5B17 HUNKCENSUS free size=%d live=%d largest=%d\n",
+		Com_Printf("M5B19 HUNKCENSUS free size=%d live=%d largest=%d\n",
 			iFreedSize, a->iLivePayload, iLargest);
 	}
 }
@@ -1283,17 +1315,110 @@ static void JKArena_Free(JKArena_t *a, zoneHeader_t *pMemory)
  * eager init did. (m5b17-brief.md SS0.1/SS0.2 carries the
  * full audit: every other init-time carve serves through
  * creation or sits on the linear heap, and keeps its
- * timing.) */
+ * timing.)
+ *
+ * JK M5B18 — THE TAKE IS CLAIM-SIZED. The M5B17 Azahar
+ * gate (m5b17-azahar-visual-gate.md, stage 4) measured
+ * the deferral's other side: at BEGIN the 18,874,368 B
+ * take FAILED on the fragmented heap — and the claim
+ * that triggered it (CM's disk image, 8,153,500 B) then
+ * SUCCEEDED through the libc fallback, the load running
+ * ~2,800 lines deeper on fallback routes. The yavin1
+ * claim fits at the boundary; the census-bound take
+ * does not. So the take is now sized to the claim that
+ * asks for it: take = the claim's iNeed rounded up to a
+ * 256 KiB quantum (absorbing header/tail and the +1 B
+ * renderer-read sibling shape), capped at the census
+ * bound JK_BSP_SLOT_BYTES, which remains the slot's
+ * ceiling — a claim past it keeps the oversize
+ * fallback, decided before any carve attempt. Growth is
+ * named and priced (campaign-container-table.md SS1:
+ * yavin1 8,153,500 -> take 8,388,608; taspir2
+ * 18,006,317 -> take 18,087,936): a claim larger than
+ * the current backing, arriving while the slot is FREE,
+ * mallocs the new take FIRST and frees the old backing
+ * only on success (the backing is never surrendered
+ * for a growth that has not already succeeded; a failed
+ * growth keeps the old backing and falls the claim back
+ * loudly). A claim larger than the backing while the
+ * slot is HELD cannot grow under a live block and takes
+ * a named held-undersize fallback — unreachable on the
+ * SP path (one claimant per map, sized by the same
+ * file), receipted so the shape can never arrive
+ * silently. A failed take is latched PER TAKE SIZE: a
+ * later claim needing a different take retries, a
+ * same-take claim falls back without re-printing. The
+ * blocking budget line for every take/growth is the
+ * process heap's contiguous span at the claim instant,
+ * and each attempt receipts its price. The first
+ * BSP-class claim also prints a one-shot BOUNDARY
+ * census (mallinfo + the zone tag table — the death-
+ * dump evidence taken at BEGIN), the scoping instrument
+ * for the creation->load heap boundary (m5b18-brief.md
+ * SS1/SS2).
+ *
+ * JK M5B18 SS2 — THE BOUNDARY RESET + RETURN-AT-RELEASE
+ * (the same rung's second spend, on its own gate's
+ * evidence). The claim-sized build's first gate run
+ * took the carve at BEGIN (backing=8388608, serve
+ * 8153500, LOAD STARTED) and the load STILL died at
+ * M5B17's exact request — 65,581 B TAG_FILESYS — with
+ * the arena at the 96 MiB extent ceiling and
+ * fordblks=3,410,552 in 7,954 blocks: a contiguity
+ * death, not a totals death. The boundary census
+ * scoped what a reset may touch: the zone held only
+ * 23.2 MB of the 83.7 MB in use, and its creation-leg
+ * tags are either permanent (FILESYS identical at the
+ * death) or session caches (MODEL_GLM is the
+ * renderer's, not the UI's, to free). The provably
+ * dead weight was in the containers: (a) the two lazy
+ * arenas the creation leg woke — workspace and PNG —
+ * both read livepayload=0 in the census, 5,242,880 B
+ * of EMPTY backing apiece; the boundary reset returns
+ * them (JKArena_ReleaseBacking, one-shot at the first
+ * claim, after the census prints), and they re-carve
+ * lazily on their next claim, their original timing.
+ * (b) This slot's own backing: CM released the image
+ * early in the load and the backing sat idle to the
+ * death (state=free in the dump) — JKBSPSlot_Release
+ * now returns it, and the next claim re-carves its own
+ * size. Together the reset puts 18,874,368 B of large
+ * contiguous blocks back into the pool across the
+ * boundary and the load's first minutes, in place of
+ * the shredded small-block free list the death dump
+ * recorded.
+ *
+ * JK M5B19 — THE CORRECTED SCOPE (this rung's only
+ * spend, priced by the M5B18 gate doc's decision
+ * space). SS2's machinery stands exactly as written;
+ * its scope does not. The M5B18 gate convicted the
+ * PNG half: PNG is load-bearing during the load, its
+ * released backing's re-carve failed in the churned
+ * pool, and the load died on a TAG_TEMP_PNG claim
+ * instead. The boundary reset therefore releases
+ * the WORKSPACE ARENA ONLY — PNG keeps its backing
+ * for the whole load — and this slot keeps
+ * return-at-release. Expected yield: +13,631,488 B
+ * in two large blocks (workspace 5,242,880 + slot
+ * 8,388,608) against a death that needed a 65,581 B
+ * contiguous span. If the load still dies at the
+ * extent ceiling under this scope, the remaining
+ * answers are structural (extent re-price / the
+ * hardware read), not another scope iteration. */
 #define JK_BSP_SLOT_BYTES	(18 * 1024 * 1024)
 #define JK_BSP_HINT_MIN		(256 * 1024)
+#define JK_BSP_TAKE_QUANTUM	(256 * 1024)
 
 static unsigned char *jkBspSlotBase = NULL;
-static int            jkBspSlotTried = 0;
+static int            jkBspSlotBacking = 0;	/* current take in bytes (0 = no backing) */
+static int            jkBspSlotFailedTake = 0;	/* take size whose malloc last failed (0 = none) */
+static int            jkBspBoundaryCensusDone = 0;
 static zoneHeader_t  *jkBspSlotBlock = NULL;	/* non-NULL while a read holds the slot */
 static int            jkBspSlotHint = 0;		/* raised by tr_bsp around its FS_ReadFile */
 static int            jkBspServes = 0;
 static int            jkBspBusyFallbacks = 0;
 static int            jkBspOversizeFallbacks = 0;
+static int            jkBspHeldUndersizeFallbacks = 0;
 static int            jkBspPeakPayload = 0;
 
 /* Called by rd-vanilla/tr_bsp.cpp around its whole-BSP
@@ -1302,27 +1427,137 @@ static int            jkBspPeakPayload = 0;
 void JK_BSP_HintBegin(void) { jkBspSlotHint = 1; }
 void JK_BSP_HintEnd(void)   { jkBspSlotHint = 0; }
 
-static int JKBSPSlot_Init(void)
+/* JK M5B18: the one-shot boundary census, printed at
+ * the first BSP-class claim attempt — the creation->load
+ * boundary, before the carve asks the heap for anything.
+ * mallinfo + the zone tag table: the same evidence the
+ * death dumps carry, taken at BEGIN instead. */
+static void JKBSPSlot_BoundaryCensus(int iSize, const char *psClaimant)
 {
-	if (jkBspSlotTried)
+	if (jkBspBoundaryCensusDone)
 	{
-		return jkBspSlotBase != NULL;
+		return;
 	}
-	jkBspSlotTried = 1;
-	jkBspSlotBase = (unsigned char *)malloc(JK_BSP_SLOT_BYTES);
-	if (!jkBspSlotBase)
+	jkBspBoundaryCensusDone = 1;
+	Com_Printf("M5B19 BOUNDARY first BSP-class claim size=%d (%s) - creation->load heap census follows\n", iSize, psClaimant);
 	{
-		Com_Printf("M5B17 BSPSLOT init FAILED (backing %d bytes) - renderer BSP reads stay on the arena/libc route\n", JK_BSP_SLOT_BYTES);
+		struct mallinfo jkMi = mallinfo();
+		Com_Printf("M5ZMALLINFO arena=%d uordblks=%d fordblks=%d ordblks=%d keepcost=%d\n",
+			jkMi.arena, jkMi.uordblks, jkMi.fordblks, jkMi.ordblks, jkMi.keepcost);
+	}
+	Z_Details_f();
+	/* JK M5B18 SS2 — THE BOUNDARY RESET, run once, right
+	 * here, between the census above (the pre-reset state
+	 * of record) and the carve this claim is about to
+	 * take: the two lazy arenas the creation leg woke are
+	 * EMPTY at this boundary (the census's own M5ZARENA
+	 * lines read livepayload=0 for both in the M5B18
+	 * gate run), so their backings — 5,242,880 B each,
+	 * one contiguous block apiece — return to the pool
+	 * before the load spends anything. An arena that is
+	 * not provably empty is kept, and says so. The eager
+	 * carves are not candidates: the hunk region carries
+	 * live tenants and is the load's own home; BIGSLOT
+	 * holds the session GLA; FSSLOT is mid-service.
+	 * JK M5B19 — THE CORRECTED SCOPE: the M5B18 gate's
+	 * run 3 convicted the PNG half of that scope. The
+	 * PNG arena is load-bearing during the load (its
+	 * census peak grew 1,050,624 -> 2,099,200 B across
+	 * the load leg); released at the boundary, its
+	 * 5,242,880 B re-carve found no contiguous home in
+	 * the churned pool, PNG rode libc, and the load
+	 * died at a 2,097,152 B TAG_TEMP_PNG claim. The
+	 * workspace release was benign in the same run
+	 * (re-carved mid-load, drained clean). So the
+	 * reset now releases the WORKSPACE ARENA ONLY;
+	 * the PNG arena is never passed here and keeps
+	 * its backing for the whole load. Together with
+	 * this slot's return-at-release the boundary now
+	 * yields +13,631,488 B in two large blocks. */
+	{
+		if (!JKArena_ReleaseBacking(&jkArenaWorkspace))
+		{
+			Com_Printf("M5B19 BOUNDARY RESET %s arena backing kept (not provably empty: base=%p livepayload=%d)\n",
+				jkArenaWorkspace.psName, (void *)jkArenaWorkspace.pBase, jkArenaWorkspace.iLivePayload);
+		}
+		struct mallinfo jkMi2 = mallinfo();
+		Com_Printf("M5B19 BOUNDARY RESET done - post-reset mallinfo arena=%d uordblks=%d fordblks=%d ordblks=%d keepcost=%d\n",
+			jkMi2.arena, jkMi2.uordblks, jkMi2.fordblks, jkMi2.ordblks, jkMi2.keepcost);
+	}
+}
+
+/* JK M5B18: the claim-sized take for a claim of iNeed
+ * bytes — iNeed rounded up to the take quantum, capped
+ * at the census bound. */
+static int JKBSPSlot_TakeFor(int iNeed)
+{
+	int iTake = (iNeed + JK_BSP_TAKE_QUANTUM - 1) & ~(JK_BSP_TAKE_QUANTUM - 1);
+	if (iTake > JK_BSP_SLOT_BYTES)
+	{
+		iTake = JK_BSP_SLOT_BYTES;
+	}
+	return iTake;
+}
+
+/* Ensure the backing covers iNeed, carving claim-sized
+ * or growing as needed (see the M5B18 paragraph at the
+ * slot's design block). The caller has already decided
+ * the busy / held-undersize / oversize shapes; this is
+ * only ever called with the slot FREE and iNeed inside
+ * the census bound. Returns 1 with the backing ready,
+ * 0 with the reason receipted (the claim then falls
+ * back to the arena/libc routes, loudly, as before). */
+static int JKBSPSlot_EnsureBacking(int iNeed, int iSize, const char *psClaimant)
+{
+	if (jkBspSlotBase && jkBspSlotBacking >= iNeed)
+	{
+		return 1;
+	}
+	const int iTake = JKBSPSlot_TakeFor(iNeed);
+	if (iTake == jkBspSlotFailedTake)
+	{
+		/* This exact take already failed once; fall back
+		 * without re-printing (the FAILED line for this
+		 * size is on record). A claim needing a different
+		 * take retries below. */
 		return 0;
 	}
-	/* JK M5B17: since this rung the init is only ever
-	 * reached lazily, from JKBSPSlot_Alloc at the first
-	 * BSP-class claim (see the deferral note at the slot's
-	 * design block). This line is the carve's receipt: its
-	 * position in the log — inside the load, never at zone
-	 * init — is the deferral's proof. */
-	Com_Printf("M5B17 BSPSLOT deferred carve taken at first BSP-class claim (claimant follows)\n");
-	Com_Printf("M5B17 BSPSLOT init OK backing=%d\n", JK_BSP_SLOT_BYTES);
+	unsigned char *pNew = (unsigned char *)malloc(iTake);
+	if (!pNew)
+	{
+		jkBspSlotFailedTake = iTake;
+		if (jkBspSlotBase)
+		{
+			Com_Printf("M5B19 BSPSLOT growth FAILED (take %d bytes over backing %d, claim %d) - backing kept, claim stays on the arena/libc route\n", iTake, jkBspSlotBacking, iSize);
+		}
+		else
+		{
+			Com_Printf("M5B19 BSPSLOT init FAILED (take %d bytes, claim %d) - renderer BSP reads stay on the arena/libc route\n", iTake, iSize);
+		}
+		return 0;
+	}
+	if (jkBspSlotBase)
+	{
+		Com_Printf("M5B19 BSPSLOT backing grown %d -> %d bytes at claim size=%d (%s)\n", jkBspSlotBacking, iTake, iSize, psClaimant);
+		free(jkBspSlotBase);
+	}
+	else
+	{
+		/* JK M5B17: since that rung the carve is only ever
+		 * reached lazily, from JKBSPSlot_Alloc at a
+		 * BSP-class claim (see the deferral note at the
+		 * slot's design block). These lines are the carve's
+		 * receipt: their position in the log — inside the
+		 * load, never at zone init — is the deferral's
+		 * proof. M5B18 sizes the take to the claim, and
+		 * (SS2) takes it again at every claim, the backing
+		 * being returned at release. */
+		Com_Printf("M5B19 BSPSLOT claim-sized carve taken for claim size=%d (%s)\n", iSize, psClaimant);
+		Com_Printf("M5B19 BSPSLOT init OK backing=%d (claim-sized take; census bound %d)\n", iTake, JK_BSP_SLOT_BYTES);
+	}
+	jkBspSlotBase = pNew;
+	jkBspSlotBacking = iTake;
+	jkBspSlotFailedTake = 0;
 	return 1;
 }
 
@@ -1336,21 +1571,35 @@ static int JKBSPSlot_Init(void)
  * routing note at JKBSPSlot_Init's caller in Z_Malloc). */
 static zoneHeader_t *JKBSPSlot_Alloc(int iSize, int iRealSize, qboolean bZeroit, const char *psClaimant)
 {
-	if (!JKBSPSlot_Init())
-	{
-		return NULL;
-	}
+	const int iNeed = (iRealSize + 7) & ~7;
+	/* JK M5B18: the first claim attempt of the session
+	 * is the creation->load boundary — census it before
+	 * anything is decided (see JKBSPSlot_BoundaryCensus). */
+	JKBSPSlot_BoundaryCensus(iSize, psClaimant);
 	if (jkBspSlotBlock)
 	{
+		if (iNeed > jkBspSlotBacking)
+		{
+			/* JK M5B18: the backing cannot grow under a
+			 * live block. Unreachable on the SP path (one
+			 * claimant per map, sized by the same file);
+			 * receipted so it can never arrive silently. */
+			jkBspHeldUndersizeFallbacks++;
+			Com_Printf("M5B19 BSPSLOT held-undersize fallback size=%d (held %d, backing %d - cannot grow under a live block) - arena/libc route\n", iSize, jkBspSlotBlock->iSize, jkBspSlotBacking);
+			return NULL;
+		}
 		jkBspBusyFallbacks++;
-		Com_Printf("M5B17 BSPSLOT busy fallback size=%d (a BSP image already holds the slot) - arena/libc route\n", iSize);
+		Com_Printf("M5B19 BSPSLOT busy fallback size=%d (a BSP image already holds the slot) - arena/libc route\n", iSize);
 		return NULL;
 	}
-	const int iNeed = (iRealSize + 7) & ~7;
 	if (iNeed > JK_BSP_SLOT_BYTES)
 	{
 		jkBspOversizeFallbacks++;
-		Com_Printf("M5B17 BSPSLOT oversize fallback size=%d (slot %d) - arena/libc route\n", iSize, JK_BSP_SLOT_BYTES);
+		Com_Printf("M5B19 BSPSLOT oversize fallback size=%d (slot %d) - arena/libc route\n", iSize, JK_BSP_SLOT_BYTES);
+		return NULL;
+	}
+	if (!JKBSPSlot_EnsureBacking(iNeed, iSize, psClaimant))
+	{
 		return NULL;
 	}
 	zoneHeader_t *p = (zoneHeader_t *)jkBspSlotBase;
@@ -1367,7 +1616,7 @@ static zoneHeader_t *JKBSPSlot_Alloc(int iSize, int iRealSize, qboolean bZeroit,
 	{
 		jkBspPeakPayload = iSize;
 	}
-	Com_Printf("M5B17 BSPSLOT serve size=%d (%s)\n", iSize, psClaimant);
+	Com_Printf("M5B19 BSPSLOT serve size=%d (%s)\n", iSize, psClaimant);
 	return p;
 }
 
@@ -1378,8 +1627,27 @@ static int JKBSPSlot_FromPtr(const void *p)
 
 static void JKBSPSlot_Release(zoneHeader_t *pMemory)
 {
-	Com_Printf("M5B17 BSPSLOT release size=%d\n", pMemory->iSize);
+	Com_Printf("M5B19 BSPSLOT release size=%d\n", pMemory->iSize);
 	jkBspSlotBlock = NULL;
+	/* JK M5B18 SS2: the backing returns to the pool at
+	 * release — it does not sit idle through the load.
+	 * The M5B18 gate's first run convicted the held
+	 * shape: CM released the image early in the load and
+	 * the load died ~2,800 lines later at a 65,581 B
+	 * request while the slot's 8,388,608 B backing sat
+	 * empty (death dump: BSPSLOT state=free). Under the
+	 * claim-sized design the backing has no tenant
+	 * between claims by definition; the next claim
+	 * re-carves its own size through JKBSPSlot_
+	 * EnsureBacking (receipted), which is the same
+	 * mechanism that took this one. */
+	if (jkBspSlotBase)
+	{
+		Com_Printf("M5B19 BSPSLOT backing returned to the pool (%d bytes) - next claim re-carves claim-sized\n", jkBspSlotBacking);
+		free(jkBspSlotBase);
+		jkBspSlotBase = NULL;
+		jkBspSlotBacking = 0;
+	}
 }
 
 /* JK M5B7 — the big-file slot: the named-tenant reservation
@@ -1448,10 +1716,10 @@ static int JKBigFileSlot_Init(void)
 	jkBigFileSlotBase = (unsigned char *)malloc(JK_BIGFILE_SLOT_BYTES);
 	if (!jkBigFileSlotBase)
 	{
-		Com_Printf("M5B17 BIGSLOT init FAILED (backing %d bytes) - band-class FILESYS reads stay on the libc route\n", JK_BIGFILE_SLOT_BYTES);
+		Com_Printf("M5B19 BIGSLOT init FAILED (backing %d bytes) - band-class FILESYS reads stay on the libc route\n", JK_BIGFILE_SLOT_BYTES);
 		return 0;
 	}
-	Com_Printf("M5B17 BIGSLOT init OK backing=%d\n", JK_BIGFILE_SLOT_BYTES);
+	Com_Printf("M5B19 BIGSLOT init OK backing=%d\n", JK_BIGFILE_SLOT_BYTES);
 	return 1;
 }
 
@@ -1469,14 +1737,14 @@ static zoneHeader_t *JKBigFileSlot_Alloc(int iSize, int iRealSize, qboolean bZer
 	if (jkBigFileSlotBlock)
 	{
 		jkBigFileBusyFallbacks++;
-		Com_Printf("M5B17 BIGSLOT busy fallback size=%d (a band-class read already holds the slot) - libc route\n", iSize);
+		Com_Printf("M5B19 BIGSLOT busy fallback size=%d (a band-class read already holds the slot) - libc route\n", iSize);
 		return NULL;
 	}
 	const int iNeed = (iRealSize + 7) & ~7;
 	if (iNeed > JK_BIGFILE_SLOT_BYTES)
 	{
 		jkBigFileOversizeFallbacks++;
-		Com_Printf("M5B17 BIGSLOT oversize fallback size=%d (slot %d) - libc route\n", iSize, JK_BIGFILE_SLOT_BYTES);
+		Com_Printf("M5B19 BIGSLOT oversize fallback size=%d (slot %d) - libc route\n", iSize, JK_BIGFILE_SLOT_BYTES);
 		return NULL;
 	}
 	zoneHeader_t *p = (zoneHeader_t *)jkBigFileSlotBase;
@@ -1493,7 +1761,7 @@ static zoneHeader_t *JKBigFileSlot_Alloc(int iSize, int iRealSize, qboolean bZer
 	{
 		jkBigFilePeakPayload = iSize;
 	}
-	Com_Printf("M5B17 BIGSLOT serve size=%d (band-class FILESYS read)\n", iSize);
+	Com_Printf("M5B19 BIGSLOT serve size=%d (band-class FILESYS read)\n", iSize);
 	return p;
 }
 
@@ -1504,7 +1772,7 @@ static int JKBigFileSlot_FromPtr(const void *p)
 
 static void JKBigFileSlot_Release(zoneHeader_t *pMemory)
 {
-	Com_Printf("M5B17 BIGSLOT release size=%d\n", pMemory->iSize);
+	Com_Printf("M5B19 BIGSLOT release size=%d\n", pMemory->iSize);
 	jkBigFileSlotBlock = NULL;
 }
 
@@ -1655,10 +1923,10 @@ static int JKFSSlot_Init(void)
 	jkFSSlotBase = (unsigned char *)malloc(JK_FSSLOT_BYTES);
 	if (!jkFSSlotBase)
 	{
-		Com_Printf("M5B17 FSSLOT init FAILED (backing %d bytes) - transient band reads stay on the libc route\n", JK_FSSLOT_BYTES);
+		Com_Printf("M5B19 FSSLOT init FAILED (backing %d bytes) - transient band reads stay on the libc route\n", JK_FSSLOT_BYTES);
 		return 0;
 	}
-	Com_Printf("M5B17 FSSLOT init OK backing=%d\n", JK_FSSLOT_BYTES);
+	Com_Printf("M5B19 FSSLOT init OK backing=%d\n", JK_FSSLOT_BYTES);
 	return 1;
 }
 
@@ -1676,14 +1944,14 @@ static zoneHeader_t *JKFSSlot_Alloc(int iSize, int iRealSize, qboolean bZeroit)
 	if (jkFSSlotBlock)
 	{
 		jkFSBusyFallbacks++;
-		Com_Printf("M5B17 FSSLOT busy fallback size=%d name=%s (a band read already holds the slot) - libc route\n", iSize, JK_FS_CurrentReadName());
+		Com_Printf("M5B19 FSSLOT busy fallback size=%d name=%s (a band read already holds the slot) - libc route\n", iSize, JK_FS_CurrentReadName());
 		return NULL;
 	}
 	const int iNeed = (iRealSize + 7) & ~7;
 	if (iNeed > JK_FSSLOT_BYTES)
 	{
 		jkFSOversizeFallbacks++;
-		Com_Printf("M5B17 FSSLOT oversize fallback size=%d name=%s (slot %d) - libc route\n", iSize, JK_FS_CurrentReadName(), JK_FSSLOT_BYTES);
+		Com_Printf("M5B19 FSSLOT oversize fallback size=%d name=%s (slot %d) - libc route\n", iSize, JK_FS_CurrentReadName(), JK_FSSLOT_BYTES);
 		return NULL;
 	}
 	zoneHeader_t *p = (zoneHeader_t *)jkFSSlotBase;
@@ -1700,7 +1968,7 @@ static zoneHeader_t *JKFSSlot_Alloc(int iSize, int iRealSize, qboolean bZeroit)
 	{
 		jkFSPeakPayload = iSize;
 	}
-	Com_Printf("M5B17 FSSLOT serve size=%d name=%s\n", iSize, JK_FS_CurrentReadName());
+	Com_Printf("M5B19 FSSLOT serve size=%d name=%s\n", iSize, JK_FS_CurrentReadName());
 	return p;
 }
 
@@ -1711,7 +1979,7 @@ static int JKFSSlot_FromPtr(const void *p)
 
 static void JKFSSlot_Release(zoneHeader_t *pMemory)
 {
-	Com_Printf("M5B17 FSSLOT release size=%d\n", pMemory->iSize);
+	Com_Printf("M5B19 FSSLOT release size=%d\n", pMemory->iSize);
 	jkFSSlotBlock = NULL;
 }
 
@@ -1851,18 +2119,18 @@ static int JKMapGLASlot_Init(void)
 	jkMapGLASlotBase = (unsigned char *)linearAlloc(JK_MAPGLA_SLOT_BYTES);
 	if (jkMapGLASlotBase)
 	{
-		Com_Printf("M5B17 MAPGLA init OK backing=%d (linear heap, free before=%u after=%u)\n",
+		Com_Printf("M5B19 MAPGLA init OK backing=%d (linear heap, free before=%u after=%u)\n",
 			JK_MAPGLA_SLOT_BYTES, uiLinFreeBefore, linearSpaceFree());
 		return 1;
 	}
-	Com_Printf("M5B17 MAPGLA linearAlloc failed (free=%u) - falling back to the process heap\n", uiLinFreeBefore);
+	Com_Printf("M5B19 MAPGLA linearAlloc failed (free=%u) - falling back to the process heap\n", uiLinFreeBefore);
 	jkMapGLASlotBase = (unsigned char *)malloc(JK_MAPGLA_SLOT_BYTES);
 	if (!jkMapGLASlotBase)
 	{
-		Com_Printf("M5B17 MAPGLA init FAILED (backing %d bytes) - per-map humanoid GLA reads stay on the libc route\n", JK_MAPGLA_SLOT_BYTES);
+		Com_Printf("M5B19 MAPGLA init FAILED (backing %d bytes) - per-map humanoid GLA reads stay on the libc route\n", JK_MAPGLA_SLOT_BYTES);
 		return 0;
 	}
-	Com_Printf("M5B17 MAPGLA init OK backing=%d (process heap fallback)\n", JK_MAPGLA_SLOT_BYTES);
+	Com_Printf("M5B19 MAPGLA init OK backing=%d (process heap fallback)\n", JK_MAPGLA_SLOT_BYTES);
 	return 1;
 }
 
@@ -1881,14 +2149,14 @@ static zoneHeader_t *JKMapGLASlot_Alloc(int iSize, int iRealSize, qboolean bZero
 	if (jkMapGLASlotBlock)
 	{
 		jkMapGLABusyFallbacks++;
-		Com_Printf("M5B17 MAPGLA busy fallback size=%d name=%s (a per-map GLA already holds the slot) - libc route\n", iSize, JK_FS_CurrentReadName());
+		Com_Printf("M5B19 MAPGLA busy fallback size=%d name=%s (a per-map GLA already holds the slot) - libc route\n", iSize, JK_FS_CurrentReadName());
 		return NULL;
 	}
 	const int iNeed = (iRealSize + 7) & ~7;
 	if (iNeed > JK_MAPGLA_SLOT_BYTES)
 	{
 		jkMapGLAOversizeFallbacks++;
-		Com_Printf("M5B17 MAPGLA oversize fallback size=%d name=%s (slot %d) - libc route\n", iSize, JK_FS_CurrentReadName(), JK_MAPGLA_SLOT_BYTES);
+		Com_Printf("M5B19 MAPGLA oversize fallback size=%d name=%s (slot %d) - libc route\n", iSize, JK_FS_CurrentReadName(), JK_MAPGLA_SLOT_BYTES);
 		return NULL;
 	}
 	zoneHeader_t *p = (zoneHeader_t *)jkMapGLASlotBase;
@@ -1905,7 +2173,7 @@ static zoneHeader_t *JKMapGLASlot_Alloc(int iSize, int iRealSize, qboolean bZero
 	{
 		jkMapGLAPeakPayload = iSize;
 	}
-	Com_Printf("M5B17 MAPGLA serve size=%d name=%s\n", iSize, JK_FS_CurrentReadName());
+	Com_Printf("M5B19 MAPGLA serve size=%d name=%s\n", iSize, JK_FS_CurrentReadName());
 	return p;
 }
 
@@ -1916,7 +2184,7 @@ static int JKMapGLASlot_FromPtr(const void *p)
 
 static void JKMapGLASlot_Release(zoneHeader_t *pMemory)
 {
-	Com_Printf("M5B17 MAPGLA release size=%d\n", pMemory->iSize);
+	Com_Printf("M5B19 MAPGLA release size=%d\n", pMemory->iSize);
 	jkMapGLASlotBlock = NULL;
 }
 
@@ -2007,18 +2275,18 @@ static int JKImageSlot_Init(void)
 	jkImageSlotBase = (unsigned char *)linearAlloc(JK_IMAGESLOT_BYTES);
 	if (jkImageSlotBase)
 	{
-		Com_Printf("M5B17 IMAGESLOT init OK backing=%d (linear heap, free before=%u after=%u)\n",
+		Com_Printf("M5B19 IMAGESLOT init OK backing=%d (linear heap, free before=%u after=%u)\n",
 			JK_IMAGESLOT_BYTES, uiLinFreeBefore, linearSpaceFree());
 		return 1;
 	}
-	Com_Printf("M5B17 IMAGESLOT linearAlloc failed (free=%u) - falling back to the process heap\n", uiLinFreeBefore);
+	Com_Printf("M5B19 IMAGESLOT linearAlloc failed (free=%u) - falling back to the process heap\n", uiLinFreeBefore);
 	jkImageSlotBase = (unsigned char *)malloc(JK_IMAGESLOT_BYTES);
 	if (!jkImageSlotBase)
 	{
-		Com_Printf("M5B17 IMAGESLOT init FAILED (backing %d bytes) - decode band stays on the workspace arena route\n", JK_IMAGESLOT_BYTES);
+		Com_Printf("M5B19 IMAGESLOT init FAILED (backing %d bytes) - decode band stays on the workspace arena route\n", JK_IMAGESLOT_BYTES);
 		return 0;
 	}
-	Com_Printf("M5B17 IMAGESLOT init OK backing=%d (process heap fallback)\n", JK_IMAGESLOT_BYTES);
+	Com_Printf("M5B19 IMAGESLOT init OK backing=%d (process heap fallback)\n", JK_IMAGESLOT_BYTES);
 	return 1;
 }
 
@@ -2038,14 +2306,14 @@ static zoneHeader_t *JKImageSlot_Alloc(int iSize, int iRealSize, qboolean bZeroi
 	if (jkImageSlotBlock)
 	{
 		jkImageBusyRoutes++;
-		Com_Printf("M5B17 IMAGESLOT busy route size=%d (decode slot held - arena serves by design)\n", iSize);
+		Com_Printf("M5B19 IMAGESLOT busy route size=%d (decode slot held - arena serves by design)\n", iSize);
 		return NULL;
 	}
 	const int iNeed = (iRealSize + 7) & ~7;
 	if (iNeed > JK_IMAGESLOT_BYTES)
 	{
 		jkImageOversizeRoutes++;
-		Com_Printf("M5B17 IMAGESLOT oversize route size=%d (slot %d) - arena route\n", iSize, JK_IMAGESLOT_BYTES);
+		Com_Printf("M5B19 IMAGESLOT oversize route size=%d (slot %d) - arena route\n", iSize, JK_IMAGESLOT_BYTES);
 		return NULL;
 	}
 	zoneHeader_t *p = (zoneHeader_t *)jkImageSlotBase;
@@ -2062,7 +2330,7 @@ static zoneHeader_t *JKImageSlot_Alloc(int iSize, int iRealSize, qboolean bZeroi
 	{
 		jkImagePeakPayload = iSize;
 	}
-	Com_Printf("M5B17 IMAGESLOT serve size=%d\n", iSize);
+	Com_Printf("M5B19 IMAGESLOT serve size=%d\n", iSize);
 	return p;
 }
 
@@ -2073,7 +2341,7 @@ static int JKImageSlot_FromPtr(const void *p)
 
 static void JKImageSlot_Release(zoneHeader_t *pMemory)
 {
-	Com_Printf("M5B17 IMAGESLOT release size=%d\n", pMemory->iSize);
+	Com_Printf("M5B19 IMAGESLOT release size=%d\n", pMemory->iSize);
 	jkImageSlotBlock = NULL;
 }
 
@@ -2098,32 +2366,44 @@ static void JKArena_PrintStats(void)
 		Com_Printf("M5ZARENA %s size=%d free=%d largest=%d freeblocks=%d livepayload=%d peakpayload=%d\n",
 			a->psName, a->iBytes, iFree, iLargest, iBlocks, a->iLivePayload, a->iPeakPayload);
 	}
-	if (!jkBspSlotTried)
+	/* JK M5B18: size= is the current claim-sized take
+	 * (0 = no backing held); bound= is the census ceiling
+	 * the take is capped by. With SS2's return-at-release,
+	 * a slot that has served and emptied reads "released",
+	 * not "not-initialised". */
+	if (!jkBspSlotBase && !jkBspSlotFailedTake && jkBspServes == 0)
 	{
-		Com_Printf("M5B17 BSPSLOT size=%d not-initialised serves=0 busyfallbacks=0 oversizefallbacks=0 peakpayload=0\n", JK_BSP_SLOT_BYTES);
+		Com_Printf("M5B19 BSPSLOT size=0 bound=%d not-initialised serves=0 busyfallbacks=0 oversizefallbacks=0 heldundersize=0 peakpayload=0\n", JK_BSP_SLOT_BYTES);
+	}
+	else if (!jkBspSlotBase && !jkBspSlotFailedTake)
+	{
+		Com_Printf("M5B19 BSPSLOT size=0 bound=%d released (backing returned at release; next claim re-carves) serves=%d busyfallbacks=%d oversizefallbacks=%d heldundersize=%d peakpayload=%d\n",
+			JK_BSP_SLOT_BYTES,
+			jkBspServes, jkBspBusyFallbacks, jkBspOversizeFallbacks, jkBspHeldUndersizeFallbacks, jkBspPeakPayload);
 	}
 	else if (!jkBspSlotBase)
 	{
-		Com_Printf("M5B17 BSPSLOT size=%d init-failed serves=%d busyfallbacks=%d oversizefallbacks=%d peakpayload=%d\n",
-			JK_BSP_SLOT_BYTES, jkBspServes, jkBspBusyFallbacks, jkBspOversizeFallbacks, jkBspPeakPayload);
+		Com_Printf("M5B19 BSPSLOT size=0 bound=%d init-failed (take %d) serves=%d busyfallbacks=%d oversizefallbacks=%d heldundersize=%d peakpayload=%d\n",
+			JK_BSP_SLOT_BYTES, jkBspSlotFailedTake,
+			jkBspServes, jkBspBusyFallbacks, jkBspOversizeFallbacks, jkBspHeldUndersizeFallbacks, jkBspPeakPayload);
 	}
 	else
 	{
-		Com_Printf("M5B17 BSPSLOT size=%d state=%s held=%d serves=%d busyfallbacks=%d oversizefallbacks=%d peakpayload=%d\n",
-			JK_BSP_SLOT_BYTES, jkBspSlotBlock ? "held" : "free",
+		Com_Printf("M5B19 BSPSLOT size=%d bound=%d state=%s held=%d serves=%d busyfallbacks=%d oversizefallbacks=%d heldundersize=%d peakpayload=%d\n",
+			jkBspSlotBacking, JK_BSP_SLOT_BYTES, jkBspSlotBlock ? "held" : "free",
 			jkBspSlotBlock ? jkBspSlotBlock->iSize : 0,
-			jkBspServes, jkBspBusyFallbacks, jkBspOversizeFallbacks, jkBspPeakPayload);
+			jkBspServes, jkBspBusyFallbacks, jkBspOversizeFallbacks, jkBspHeldUndersizeFallbacks, jkBspPeakPayload);
 	}
 	/* JK M5B7 Item 4: the hunk region's aggregate — the relief
 	 * witness the test card reads after the load. */
 	if (!jkArenaHunk.pBase)
 	{
-		Com_Printf("M5B17 HUNKREGION size=%d not-initialised live=0 peak=0 serves=%d bigserves=%d fallbacks=%d\n",
+		Com_Printf("M5B19 HUNKREGION size=%d not-initialised live=0 peak=0 serves=%d bigserves=%d fallbacks=%d\n",
 			JK_HUNK_ARENA_BYTES, jkHunkServes, jkHunkBigServes, jkHunkFallbacks);
 	}
 	else
 	{
-		Com_Printf("M5B17 HUNKREGION size=%d live=%d peak=%d serves=%d bigserves=%d fallbacks=%d\n",
+		Com_Printf("M5B19 HUNKREGION size=%d live=%d peak=%d serves=%d bigserves=%d fallbacks=%d\n",
 			JK_HUNK_ARENA_BYTES, jkArenaHunk.iLivePayload, jkArenaHunk.iPeakPayload,
 			jkHunkServes, jkHunkBigServes, jkHunkFallbacks);
 	}
@@ -2131,16 +2411,16 @@ static void JKArena_PrintStats(void)
 	 * slot's (same print family, same dumps). */
 	if (!jkBigFileSlotTried)
 	{
-		Com_Printf("M5B17 BIGSLOT size=%d not-initialised serves=0 busyfallbacks=0 oversizefallbacks=0 peakpayload=0\n", JK_BIGFILE_SLOT_BYTES);
+		Com_Printf("M5B19 BIGSLOT size=%d not-initialised serves=0 busyfallbacks=0 oversizefallbacks=0 peakpayload=0\n", JK_BIGFILE_SLOT_BYTES);
 	}
 	else if (!jkBigFileSlotBase)
 	{
-		Com_Printf("M5B17 BIGSLOT size=%d init-failed serves=%d busyfallbacks=%d oversizefallbacks=%d peakpayload=%d\n",
+		Com_Printf("M5B19 BIGSLOT size=%d init-failed serves=%d busyfallbacks=%d oversizefallbacks=%d peakpayload=%d\n",
 			JK_BIGFILE_SLOT_BYTES, jkBigFileServes, jkBigFileBusyFallbacks, jkBigFileOversizeFallbacks, jkBigFilePeakPayload);
 	}
 	else
 	{
-		Com_Printf("M5B17 BIGSLOT size=%d state=%s held=%d serves=%d busyfallbacks=%d oversizefallbacks=%d peakpayload=%d\n",
+		Com_Printf("M5B19 BIGSLOT size=%d state=%s held=%d serves=%d busyfallbacks=%d oversizefallbacks=%d peakpayload=%d\n",
 			JK_BIGFILE_SLOT_BYTES, jkBigFileSlotBlock ? "held" : "free",
 			jkBigFileSlotBlock ? jkBigFileSlotBlock->iSize : 0,
 			jkBigFileServes, jkBigFileBusyFallbacks, jkBigFileOversizeFallbacks, jkBigFilePeakPayload);
@@ -2152,16 +2432,16 @@ static void JKArena_PrintStats(void)
 	 * can read it off any zone dump. */
 	if (!jkFSSlotTried)
 	{
-		Com_Printf("M5B17 FSSLOT size=%d not-initialised serves=0 busyfallbacks=0 oversizefallbacks=0 pinfallbacks=0 peakpayload=0 structbypass=%d\n", JK_FSSLOT_BYTES, jkFSStructuralBypass);
+		Com_Printf("M5B19 FSSLOT size=%d not-initialised serves=0 busyfallbacks=0 oversizefallbacks=0 pinfallbacks=0 peakpayload=0 structbypass=%d\n", JK_FSSLOT_BYTES, jkFSStructuralBypass);
 	}
 	else if (!jkFSSlotBase)
 	{
-		Com_Printf("M5B17 FSSLOT size=%d init-failed serves=%d busyfallbacks=%d oversizefallbacks=%d pinfallbacks=%d peakpayload=%d structbypass=%d\n",
+		Com_Printf("M5B19 FSSLOT size=%d init-failed serves=%d busyfallbacks=%d oversizefallbacks=%d pinfallbacks=%d peakpayload=%d structbypass=%d\n",
 			JK_FSSLOT_BYTES, jkFSServes, jkFSBusyFallbacks, jkFSOversizeFallbacks, jkFSPinFallbacks, jkFSPeakPayload, jkFSStructuralBypass);
 	}
 	else
 	{
-		Com_Printf("M5B17 FSSLOT size=%d state=%s held=%d serves=%d busyfallbacks=%d oversizefallbacks=%d pinfallbacks=%d peakpayload=%d structbypass=%d\n",
+		Com_Printf("M5B19 FSSLOT size=%d state=%s held=%d serves=%d busyfallbacks=%d oversizefallbacks=%d pinfallbacks=%d peakpayload=%d structbypass=%d\n",
 			JK_FSSLOT_BYTES, jkFSSlotBlock ? "held" : "free",
 			jkFSSlotBlock ? jkFSSlotBlock->iSize : 0,
 			jkFSServes, jkFSBusyFallbacks, jkFSOversizeFallbacks, jkFSPinFallbacks, jkFSPeakPayload, jkFSStructuralBypass);
@@ -2174,16 +2454,16 @@ static void JKArena_PrintStats(void)
 	 * Initialization would mean the claim never fired. */
 	if (!jkMapGLASlotTried)
 	{
-		Com_Printf("M5B17 MAPGLA size=%d not-initialised serves=0 busyfallbacks=0 oversizefallbacks=0 peakpayload=0\n", JK_MAPGLA_SLOT_BYTES);
+		Com_Printf("M5B19 MAPGLA size=%d not-initialised serves=0 busyfallbacks=0 oversizefallbacks=0 peakpayload=0\n", JK_MAPGLA_SLOT_BYTES);
 	}
 	else if (!jkMapGLASlotBase)
 	{
-		Com_Printf("M5B17 MAPGLA size=%d init-failed serves=%d busyfallbacks=%d oversizefallbacks=%d peakpayload=%d\n",
+		Com_Printf("M5B19 MAPGLA size=%d init-failed serves=%d busyfallbacks=%d oversizefallbacks=%d peakpayload=%d\n",
 			JK_MAPGLA_SLOT_BYTES, jkMapGLAServes, jkMapGLABusyFallbacks, jkMapGLAOversizeFallbacks, jkMapGLAPeakPayload);
 	}
 	else
 	{
-		Com_Printf("M5B17 MAPGLA size=%d state=%s held=%d serves=%d busyfallbacks=%d oversizefallbacks=%d peakpayload=%d\n",
+		Com_Printf("M5B19 MAPGLA size=%d state=%s held=%d serves=%d busyfallbacks=%d oversizefallbacks=%d peakpayload=%d\n",
 			JK_MAPGLA_SLOT_BYTES, jkMapGLASlotBlock ? "held" : "free",
 			jkMapGLASlotBlock ? jkMapGLASlotBlock->iSize : 0,
 			jkMapGLAServes, jkMapGLABusyFallbacks, jkMapGLAOversizeFallbacks, jkMapGLAPeakPayload);
@@ -2196,16 +2476,16 @@ static void JKArena_PrintStats(void)
 	 * anomaly. */
 	if (!jkImageSlotTried)
 	{
-		Com_Printf("M5B17 IMAGESLOT size=%d not-initialised serves=0 busyroutes=0 oversizeroutes=0 peakpayload=0\n", JK_IMAGESLOT_BYTES);
+		Com_Printf("M5B19 IMAGESLOT size=%d not-initialised serves=0 busyroutes=0 oversizeroutes=0 peakpayload=0\n", JK_IMAGESLOT_BYTES);
 	}
 	else if (!jkImageSlotBase)
 	{
-		Com_Printf("M5B17 IMAGESLOT size=%d init-failed serves=%d busyroutes=%d oversizeroutes=%d peakpayload=%d\n",
+		Com_Printf("M5B19 IMAGESLOT size=%d init-failed serves=%d busyroutes=%d oversizeroutes=%d peakpayload=%d\n",
 			JK_IMAGESLOT_BYTES, jkImageServes, jkImageBusyRoutes, jkImageOversizeRoutes, jkImagePeakPayload);
 	}
 	else
 	{
-		Com_Printf("M5B17 IMAGESLOT size=%d state=%s held=%d serves=%d busyroutes=%d oversizeroutes=%d peakpayload=%d\n",
+		Com_Printf("M5B19 IMAGESLOT size=%d state=%s held=%d serves=%d busyroutes=%d oversizeroutes=%d peakpayload=%d\n",
 			JK_IMAGESLOT_BYTES, jkImageSlotBlock ? "held" : "free",
 			jkImageSlotBlock ? jkImageSlotBlock->iSize : 0,
 			jkImageServes, jkImageBusyRoutes, jkImageOversizeRoutes, jkImagePeakPayload);
@@ -2213,7 +2493,7 @@ static void JKArena_PrintStats(void)
 	/* JK M5B13: the geometry fix's skip counter (see
 	 * JKArena_Alloc) — one line for all five arenas, which
 	 * share the allocator. */
-	Com_Printf("M5B17 ARENAGEOM sub-header-remainder skips=%d (blocks skipped, not absorbed - extents stay exact)\n",
+	Com_Printf("M5B19 ARENAGEOM sub-header-remainder skips=%d (blocks skipped, not absorbed - extents stay exact)\n",
 		jkArenaGeomSkips);
 	/* JK M5B13: the linear heap's free space rides every
 	 * zone dump from this build on. The M5B13 layout is
@@ -2223,7 +2503,7 @@ static void JKArena_PrintStats(void)
 	 * falsifier; this line makes every future dump —
 	 * including the post-load watchdog's — carry the
 	 * number instead of leaving it to init-time receipts. */
-	Com_Printf("M5B17 LINEAR free=%u\n", linearSpaceFree());
+	Com_Printf("M5B19 LINEAR free=%u\n", linearSpaceFree());
 }
 
 
@@ -2488,7 +2768,7 @@ void *Z_Malloc(int iSize, memtag_t eTag, qboolean bZeroit, int /*unusedAlign*/)
 	if (eTag == TAG_FILESYS && jkFSStructuralDepth > 0 && iSize >= JK_FS_ARENA_MIN)
 	{
 		jkFSStructuralBypass++;
-		Com_Printf("M5B17 FSSLOT structural bypass size=%d (pk3 directory build - resident, not a read; libc route by design)\n", iSize);
+		Com_Printf("M5B19 FSSLOT structural bypass size=%d (pk3 directory build - resident, not a read; libc route by design)\n", iSize);
 	}
 	if (pMemory == NULL && eTag == TAG_TEMP_WORKSPACE)
 	{
@@ -2515,7 +2795,7 @@ void *Z_Malloc(int iSize, memtag_t eTag, qboolean bZeroit, int /*unusedAlign*/)
 					 * below is the other half). */
 					int iLargest;
 					JKArena_Measure(&jkArenaWorkspace, NULL, &iLargest, NULL);
-					Com_Printf("M5B17 workspace arena serve size=%d live=%d largest=%d\n",
+					Com_Printf("M5B19 workspace arena serve size=%d live=%d largest=%d\n",
 						iSize, jkArenaWorkspace.iLivePayload, iLargest);
 				}
 			}
@@ -2538,7 +2818,7 @@ void *Z_Malloc(int iSize, memtag_t eTag, qboolean bZeroit, int /*unusedAlign*/)
 				{
 					int iLargest;
 					JKArena_Measure(&jkArenaWorkspace, NULL, &iLargest, NULL);
-					Com_Printf("M5B17 workspace arena miss size=%d live=%d largest=%d - libc fallback\n",
+					Com_Printf("M5B19 workspace arena miss size=%d live=%d largest=%d - libc fallback\n",
 						iSize, jkArenaWorkspace.iLivePayload, iLargest);
 				}
 			}
@@ -2609,7 +2889,7 @@ void *Z_Malloc(int iSize, memtag_t eTag, qboolean bZeroit, int /*unusedAlign*/)
 			else if (JK_FS_IsPinClassRead())
 			{
 				jkFSPinFallbacks++;
-				Com_Printf("M5B17 FSSLOT pin-class fallback size=%d name=%s (model/animation read - slot reserved for transients) - libc route\n", iSize, JK_FS_CurrentReadName());
+				Com_Printf("M5B19 FSSLOT pin-class fallback size=%d name=%s (model/animation read - slot reserved for transients) - libc route\n", iSize, JK_FS_CurrentReadName());
 			}
 			else
 			{
@@ -2679,7 +2959,7 @@ void *Z_Malloc(int iSize, memtag_t eTag, qboolean bZeroit, int /*unusedAlign*/)
 				jkHunkBigServes++;
 				int iLargest;
 				JKArena_Measure(&jkArenaHunk, NULL, &iLargest, NULL);
-				Com_Printf("M5B17 HUNKCENSUS serve size=%d live=%d peak=%d largest=%d\n",
+				Com_Printf("M5B19 HUNKCENSUS serve size=%d live=%d peak=%d largest=%d\n",
 					iSize, jkArenaHunk.iLivePayload, jkArenaHunk.iPeakPayload, iLargest);
 			}
 		}
@@ -2688,7 +2968,7 @@ void *Z_Malloc(int iSize, memtag_t eTag, qboolean bZeroit, int /*unusedAlign*/)
 			jkHunkFallbacks++;
 			if (iSize >= 65536)
 			{
-				Com_Printf("M5B17 HUNKCENSUS fallback size=%d live=%d peak=%d - libc route\n",
+				Com_Printf("M5B19 HUNKCENSUS fallback size=%d live=%d peak=%d - libc route\n",
 					iSize, jkArenaHunk.iLivePayload, jkArenaHunk.iPeakPayload);
 			}
 		}
@@ -2710,12 +2990,12 @@ void *Z_Malloc(int iSize, memtag_t eTag, qboolean bZeroit, int /*unusedAlign*/)
 		JKArena_Measure(&jkArenaMusic, NULL, &iLargest, NULL);
 		if (pMemory)
 		{
-			Com_Printf("M5B17 MUSIC serve size=%d live=%d largest=%d\n",
+			Com_Printf("M5B19 MUSIC serve size=%d live=%d largest=%d\n",
 				iSize, jkArenaMusic.iLivePayload, iLargest);
 		}
 		else
 		{
-			Com_Printf("M5B17 MUSIC arena miss size=%d live=%d largest=%d - libc fallback\n",
+			Com_Printf("M5B19 MUSIC arena miss size=%d live=%d largest=%d - libc fallback\n",
 				iSize, jkArenaMusic.iLivePayload, iLargest);
 		}
 	}
@@ -2881,7 +3161,7 @@ void *Z_Malloc(int iSize, memtag_t eTag, qboolean bZeroit, int /*unusedAlign*/)
 		}
 		if (iSize >= JK_MISCMODELS_LOG_MIN)
 		{
-			Com_Printf("M5B17 MISCMODELS serve size=%d live=%d peak=%d largest=%d\n",
+			Com_Printf("M5B19 MISCMODELS serve size=%d live=%d peak=%d largest=%d\n",
 				iSize, TheZone.Stats.iSizesPerTag[eTag], jkMiscModelsPeak, jkMiscModelsLargest);
 		}
 	}
@@ -3543,12 +3823,62 @@ void Com_ShutdownZoneMemory(void)
  *      the missing name); and the leg-5 spike shape must
  *      still serve after both — the slot survived its
  *      structural tenant.
+ *   7 CLAIM-SIZED BSP CARVE (M5B18, SS1+SS2) — the
+ *      BSPSLOT claim ladder through the real
+ *      Z_Malloc/Z_Free path (TAG_BSP_DISKIMAGE claims):
+ *      yavin1's claim (8,153,500 B) serves with a
+ *      claim-sized take of 8,388,608 B (not the
+ *      18,874,368 B census bound); release RETURNS the
+ *      backing (SS2 — jkBspSlotBacking reads 0 after);
+ *      taspir2's claim (18,006,317 B) takes a fresh
+ *      18,087,936 B and serves; a second claim while
+ *      held takes the busy fallback; after release, a
+ *      small claim (academy5's 1,601,177 B) takes its
+ *      own 1,835,008 B. The leg ends with a gate-only
+ *      reset (JKBSPSlot_TestReset) zeroing the slot's
+ *      counters, plus wake alloc/frees — the boundary
+ *      reset (fired by this leg's first claim) returns
+ *      the WORKSPACE backing only (M5B19's corrected
+ *      scope; the PNG arena is never boundary-released
+ *      and keeps its backing), so the workspace wake
+ *      re-carves it and the PNG wake is a service
+ *      touch; leg 3's audit needs both arenas whole.
+ *      Known leg artifacts in the twin's log:
+ *      the served claims fire the LoadStarted witness
+ *      hook, and the first claim prints the M5B18
+ *      BOUNDARY census + RESET lines — all this leg's
+ *      doing, not a load's.
  * M5B14: leg 1's music set pattern is un-SKIPPED — the
  * arena is funded now, so an unfunded arena FAILS the
  * leg instead of skipping it.
  * Every leg prints a PASS/FAIL line and the run ends with
  * an ARENACHURN RESULT line; the gate fails the build
  * unless it reads PASS. */
+/* JK M5B18 gate-only: return the BSP slot to its
+ * pre-claim state (backing freed, counters zeroed) so
+ * leg 7's ladder leaves the twin's continued boot
+ * receipts comparable to a build that never claimed.
+ * Valid only while the slot is unheld. The boundary
+ * census latch deliberately stays set — the census is
+ * a once-per-boot receipt and the leg already printed
+ * it. */
+static void JKBSPSlot_TestReset(void)
+{
+	if (jkBspSlotBlock)
+	{
+		return;
+	}
+	free(jkBspSlotBase);
+	jkBspSlotBase = NULL;
+	jkBspSlotBacking = 0;
+	jkBspSlotFailedTake = 0;
+	jkBspServes = 0;
+	jkBspBusyFallbacks = 0;
+	jkBspOversizeFallbacks = 0;
+	jkBspHeldUndersizeFallbacks = 0;
+	jkBspPeakPayload = 0;
+}
+
 static unsigned int jkChurnRandState = 0x4A4C2026u;
 static int JKChurnNext(int iMod)
 {
@@ -3579,7 +3909,7 @@ static void JKArenaChurnGate(void)
 	}
 	JKArena_Measure(&jkArenaWorkspace, &iFree, &iLargest, &iBlocks);
 	const int bLeg0 = (iBlocks == 1 && iFree == jkArenaWorkspace.iBytes);
-	Com_Printf("M5B17 ARENACHURN leg0 baseline workspace blocks=%d free=%d backing=%d %s\n",
+	Com_Printf("M5B19 ARENACHURN leg0 baseline workspace blocks=%d free=%d backing=%d %s\n",
 		iBlocks, iFree, jkArenaWorkspace.iBytes, bLeg0 ? "PASS" : "FAIL");
 	if (!bLeg0) iFails++;
 
@@ -3653,7 +3983,7 @@ static void JKArenaChurnGate(void)
 		 * the music set pattern running, not SKIPPED). */
 		if (!jkArenaMusic.pBase)
 		{
-			Com_Printf("M5B17 ARENACHURN leg1 music set pattern FAIL (arena unfunded - backing missing)\n");
+			Com_Printf("M5B19 ARENACHURN leg1 music set pattern FAIL (arena unfunded - backing missing)\n");
 			bServiceOk = 0;
 		}
 		else
@@ -3682,7 +4012,7 @@ static void JKArenaChurnGate(void)
 		JKArena_Measure(&jkArenaMusic, NULL, NULL, &iMusicBlocks);
 		const int bLeg1 = bServiceOk && iWsBlocks == 1 && iPngBlocks == 1 && iHunkBlocks == 1
 			&& iMusicBlocks == 1 && jkImageSlotBlock == NULL;
-		Com_Printf("M5B17 ARENACHURN leg1 churn cycles=300 service=%s blocks workspace=%d png=%d hunk=%d music=%d imageslot=%s %s\n",
+		Com_Printf("M5B19 ARENACHURN leg1 churn cycles=300 service=%s blocks workspace=%d png=%d hunk=%d music=%d imageslot=%s %s\n",
 			bServiceOk ? "containers" : "FELL-OUT", iWsBlocks, iPngBlocks, iHunkBlocks, iMusicBlocks,
 			jkImageSlotBlock ? "held" : "free", bLeg1 ? "PASS" : "FAIL");
 		if (!bLeg1) iFails++;
@@ -3746,7 +4076,7 @@ static void JKArenaChurnGate(void)
 		if (pvDecode) Z_Free(pvDecode);
 		const int bLeg2 = bDecodeSlot && bTenantArena && bChurnOk && bSecondArena
 			&& jkImageSlotBlock == NULL;
-		Com_Printf("M5B17 ARENACHURN leg2 overlap decode=%s tenant=%s churn=%s second-decode=%s %s\n",
+		Com_Printf("M5B19 ARENACHURN leg2 overlap decode=%s tenant=%s churn=%s second-decode=%s %s\n",
 			bDecodeSlot ? "slot" : "NOT-SLOT", bTenantArena ? "arena" : "NOT-ARENA",
 			bChurnOk ? "arena" : "FELL-OUT", bSecondArena ? "arena" : "NOT-ARENA",
 			bLeg2 ? "PASS" : "FAIL");
@@ -3813,7 +4143,7 @@ static void JKArenaChurnGate(void)
 		int iMusicBlocks = 0;
 		JKArena_Measure(&jkArenaMusic, NULL, NULL, &iMusicBlocks);
 		const int bLeg4 = bTurnoverOk && iMusicBlocks == 1;
-		Com_Printf("M5B17 ARENACHURN leg4 turnover set1=5207548 set2=6990932 service=%s music blocks=%d %s\n",
+		Com_Printf("M5B19 ARENACHURN leg4 turnover set1=5207548 set2=6990932 service=%s music blocks=%d %s\n",
 			bTurnoverOk ? "arena" : "FELL-OUT", iMusicBlocks, bLeg4 ? "PASS" : "FAIL");
 		if (!bLeg4) iFails++;
 	}
@@ -3853,7 +4183,7 @@ static void JKArenaChurnGate(void)
 			}
 		}
 		const int bLeg5 = bSubBandOk && jkFSBusyFallbacks == iBusyBefore;
-		Com_Printf("M5B17 ARENACHURN leg5 sub-band spike serves=7 size=524333 service=%s busyfallbacks added=%d %s\n",
+		Com_Printf("M5B19 ARENACHURN leg5 sub-band spike serves=7 size=524333 service=%s busyfallbacks added=%d %s\n",
 			bSubBandOk ? "fsslot" : "NOT-FSSLOT", jkFSBusyFallbacks - iBusyBefore,
 			bLeg5 ? "PASS" : "FAIL");
 		if (!bLeg5) iFails++;
@@ -3911,10 +4241,109 @@ static void JKArenaChurnGate(void)
 			}
 		}
 		const int bLeg6 = bStructOk;
-		Com_Printf("M5B17 ARENACHURN leg6 structural seizure bypass added=%d service=%s %s\n",
+		Com_Printf("M5B19 ARENACHURN leg6 structural seizure bypass added=%d service=%s %s\n",
 			jkFSStructuralBypass - iBypassBefore, bStructOk ? "fsslot-after-tenant" : "NOT-FSSLOT",
 			bLeg6 ? "PASS" : "FAIL");
 		if (!bLeg6) iFails++;
+	}
+
+	/* Leg 7 — CLAIM-SIZED BSP CARVE (M5B18 SS1+SS2): the
+	 * claim ladder described at the gate's head comment,
+	 * driven through the real Z_Malloc/Z_Free path. The
+	 * take assertions are the rung's mechanism in
+	 * numbers: take(claim) = roundup256K(iNeed), capped
+	 * at the 18,874,368 B census bound — yavin1
+	 * 8,388,608, taspir2 18,087,936, academy5 1,835,008 —
+	 * and SS2's return-at-release reads backing == 0
+	 * after every release. */
+	{
+		int bBspOk = 1;
+		int iTake1 = 0, iTake2 = 0, iTake3 = 0;
+		/* (i) yavin1's claim serves, claim-sized take. */
+		void *pvYavin = Z_Malloc(8153500, TAG_BSP_DISKIMAGE, qfalse);
+		if (!pvYavin || !JKBSPSlot_FromPtr(JKChurnHeader(pvYavin)))
+		{
+			bBspOk = 0;
+		}
+		iTake1 = jkBspSlotBacking;
+		if (iTake1 != 8388608)
+		{
+			bBspOk = 0;
+		}
+		/* (ii) release RETURNS the backing (SS2). */
+		if (pvYavin) { Z_Free(pvYavin); pvYavin = NULL; }
+		if (jkBspSlotBlock != NULL || jkBspSlotBacking != 0)
+		{
+			bBspOk = 0;
+		}
+		/* (iii) taspir2's claim takes a fresh claim-sized
+		 * backing and serves. */
+		void *pvTaspir = Z_Malloc(18006317, TAG_BSP_DISKIMAGE, qfalse);
+		if (!pvTaspir || !JKBSPSlot_FromPtr(JKChurnHeader(pvTaspir)))
+		{
+			bBspOk = 0;
+		}
+		iTake2 = jkBspSlotBacking;
+		if (iTake2 != 18087936)
+		{
+			bBspOk = 0;
+		}
+		/* (iv) a second claim while held: busy fallback,
+		 * NOT slot-served (it lands on the libc route). */
+		const int iBusyBefore = jkBspBusyFallbacks;
+		void *pvBusy = Z_Malloc(8153500, TAG_BSP_DISKIMAGE, qfalse);
+		if (!pvBusy || JKBSPSlot_FromPtr(JKChurnHeader(pvBusy)))
+		{
+			bBspOk = 0;
+		}
+		if (jkBspBusyFallbacks != iBusyBefore + 1)
+		{
+			bBspOk = 0;
+		}
+		if (pvBusy) { Z_Free(pvBusy); pvBusy = NULL; }
+		/* (v) release returns this backing too. */
+		if (pvTaspir) { Z_Free(pvTaspir); pvTaspir = NULL; }
+		if (jkBspSlotBlock != NULL || jkBspSlotBacking != 0)
+		{
+			bBspOk = 0;
+		}
+		/* (vi) a small claim takes its OWN size — no
+		 * residue of the taspir2 take survives. */
+		void *pvSmall = Z_Malloc(1601177, TAG_BSP_DISKIMAGE, qfalse);
+		if (!pvSmall || !JKBSPSlot_FromPtr(JKChurnHeader(pvSmall)))
+		{
+			bBspOk = 0;
+		}
+		iTake3 = jkBspSlotBacking;
+		if (iTake3 != 1835008)
+		{
+			bBspOk = 0;
+		}
+		if (pvSmall) { Z_Free(pvSmall); pvSmall = NULL; }
+		if (jkBspSlotBacking != 0)
+		{
+			bBspOk = 0;
+		}
+		const int bLeg7 = bBspOk;
+		Com_Printf("M5B19 ARENACHURN leg7 claim-sized bsp carve take1=%d take2=%d take3=%d busyadded=%d service=%s %s\n",
+			iTake1, iTake2, iTake3, jkBspBusyFallbacks - iBusyBefore,
+			bBspOk ? "slot-ladder" : "NOT-SLOT", bLeg7 ? "PASS" : "FAIL");
+		if (!bLeg7) iFails++;
+		/* Gate-only reset: the twin's continued boot must
+		 * read as a build that never claimed. */
+		JKBSPSlot_TestReset();
+		/* The boundary reset (fired by this leg's first
+		 * claim) returned the workspace backing only
+		 * (M5B19 corrected scope — PNG is never
+		 * boundary-released); re-carve the workspace
+		 * through the real path and touch PNG service
+		 * so leg 3's audit measures both whole. */
+		{
+			void *pvWakeWs = Z_Malloc(1024, TAG_TEMP_WORKSPACE, qfalse);
+			if (pvWakeWs) Z_Free(pvWakeWs);
+			void *pvWakePng = Z_Malloc(1024, TAG_TEMP_PNG, qfalse);
+			if (pvWakePng) Z_Free(pvWakePng);
+		}
 	}
 
 	/* Leg 3 — final coalesce audit. */
@@ -3926,12 +4355,12 @@ static void JKArenaChurnGate(void)
 		JKArena_Measure(&jkArenaMusic, NULL, NULL, &iMusicBlocks);
 		const int bLeg3 = iWsBlocks == 1 && iWsFree == jkArenaWorkspace.iBytes
 			&& iPngBlocks == 1 && iHunkBlocks == 1 && iMusicBlocks == 1;
-		Com_Printf("M5B17 ARENACHURN leg3 final workspace blocks=%d free=%d png blocks=%d hunk blocks=%d music blocks=%d %s\n",
+		Com_Printf("M5B19 ARENACHURN leg3 final workspace blocks=%d free=%d png blocks=%d hunk blocks=%d music blocks=%d %s\n",
 			iWsBlocks, iWsFree, iPngBlocks, iHunkBlocks, iMusicBlocks, bLeg3 ? "PASS" : "FAIL");
 		if (!bLeg3) iFails++;
 	}
 
-	Com_Printf("M5B17 ARENACHURN RESULT %s (fails=%d skips=%d)\n",
+	Com_Printf("M5B19 ARENACHURN RESULT %s (fails=%d skips=%d)\n",
 		iFails == 0 ? "PASS" : "FAIL", iFails, jkArenaGeomSkips);
 }
 #endif /* JK_GATE_ARENACHURN */

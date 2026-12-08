@@ -710,7 +710,7 @@ qboolean FS_MoveUserGenFile( const char *filename_src, const char *filename_dst 
 			return qfalse;
 		}
 
-		Com_Printf( "M5B17 FSMOVE fallback remove+rename dst=%s errno=%d\n",
+		Com_Printf( "M5B19 FSMOVE fallback remove+rename dst=%s errno=%d\n",
 				to_ospath, rename_errno );
 		remove( to_ospath );
 		return (qboolean)!rename( from_ospath, to_ospath );

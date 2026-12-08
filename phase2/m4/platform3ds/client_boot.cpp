@@ -180,7 +180,7 @@ void M5_LoadStartedHook(void) {
 	if (s_parachute) {
 		free(s_parachute);
 		s_parachute = NULL;
-		HLog("M5B17 PARACHUTE released at load start (CM disk-image claim witness, frames=%u)", s_frameNow);
+		HLog("M5B19 PARACHUTE released at load start (CM disk-image claim witness, frames=%u)", s_frameNow);
 	}
 	HLog("M5 LOAD STARTED (menu-initiated) frames=%u (CM-claim witness, M5B12)", s_frameNow);
 	JKBtm_SetState(JKBTM_LOADING); /* M5B14 Lane D step 5 landmark */
@@ -220,7 +220,7 @@ void SNDDMA_Shutdown(void);
 int SNDDMA_HasShutdownRun(void);
 
 static void M4_ClientExitReceipts(const char *why) {
-	HLog("M5B17 exit receipts via %s", why ? why : "loop_exit");
+	HLog("M5B19 exit receipts via %s", why ? why : "loop_exit");
 	/* 1. Witness first — unchanged call, unchanged semantics. */
 	JKWitnessShutdown();
 	/* 2. Sound receipt — only if the engine sequence never ran
@@ -404,7 +404,7 @@ void M4_RunClient(void) {
 				HLog("M5 MAPZONE post-load zone dump follows (zone_details)");
 				Cbuf_AddText("zone_details\n");
 				Cbuf_Execute();
-				HLog("M5 SOUND CENSUS CG_S_REGISTERSOUND calls during load = %d (M5B17: s_initsound 1, NDSP backend)",
+				HLog("M5 SOUND CENSUS CG_S_REGISTERSOUND calls during load = %d (M5B19: s_initsound 1, NDSP backend)",
 					 M5_CGRegisterSoundCount());
 				/* M5B4 RING: the staging ring's since-boot record at
 				 * the moment the level is up — high-waters prove
@@ -438,7 +438,7 @@ void M4_RunClient(void) {
 				JKA_SkinChkRearmInGame();
 				BundleSnapReset();
 				s_lastBundleFrame = frames;
-				HLog("M5B17 INSTRUMENTS in-game bundle armed (FRAMET G2COST SKINFRAME/SKINCHK ctx=ingame LOGICT TEXFRAME RE FRAMEHIST; async A/B + r_lodbias preseed windows cycle per window)");
+				HLog("M5B19 INSTRUMENTS in-game bundle armed (FRAMET G2COST SKINFRAME/SKINCHK ctx=ingame LOGICT TEXFRAME RE FRAMEHIST; async A/B + r_lodbias preseed windows cycle per window)");
 			} else if (!mapMissLogged && s_loadStarted && frames - s_loadStartFrame >= M5_MAP_FRAME_BUDGET) {
 				mapMissLogged = true;
 				HLog("M5 MAP NOT REACHED lastState=%d frames=%u (budget %d from LOAD START exhausted; loop continues)",
@@ -602,7 +602,7 @@ void M4_RunClient(void) {
 					const int asyncWas = jkaGLDebugFrameBeginAsync(&asyncMiss);
 					cvar_t *lodBias = Cvar_Get("r_lodbias", "0", 0);
 					cvar_t *lodScale = Cvar_Get("r_lodscale", "10", 0);
-					HLog("M5B17 FRAMET win=%uf wall=%.2f front=%.2f world=%.2f ghoul2=%.2f other=%.2f present=%.2f harness=%.2f resid=%.2f surfs(w/g/o)=%.1f/%.1f/%.1f g2surf=%.2f g2flush=%.2f wflush=%.2f shade=%.2f draws=%u gpudraw=%.2f gpuproc=%.2f async=%d asyncmiss=%u",
+					HLog("M5B19 FRAMET win=%uf wall=%.2f front=%.2f world=%.2f ghoul2=%.2f other=%.2f present=%.2f harness=%.2f resid=%.2f surfs(w/g/o)=%.1f/%.1f/%.1f g2surf=%.2f g2flush=%.2f wflush=%.2f shade=%.2f draws=%u gpudraw=%.2f gpuproc=%.2f async=%d asyncmiss=%u",
 						 wf, wallMs, sec[JKA_FT_FRONT], sec[JKA_FT_WORLD], sec[JKA_FT_GHOUL2], sec[JKA_FT_OTHER], sec[JKA_FT_PRESENT], sec[JKA_FT_HARNESS], resid,
 						 (double)(jkaFtSurfs[JKA_FT_WORLD] - s_ftSurfSnap[JKA_FT_WORLD]) / (double)wf,
 						 (double)(jkaFtSurfs[JKA_FT_GHOUL2] - s_ftSurfSnap[JKA_FT_GHOUL2]) / (double)wf,
@@ -612,24 +612,24 @@ void M4_RunClient(void) {
 					for (int sl = 0; sl < JKA_G2_MAX_SLOTS; sl++) {
 						const char *model = jkaG2SlotModel(sl);
 						if (!model || !model[0]) continue;
-						HLog("M5B17 G2COST slot=%d model=%s skel=%.3f ms/f skin=%.3f ms/f verts=%.0f/f skelcalls=%u lodbias=%d lodscale=%.1f",
+						HLog("M5B19 G2COST slot=%d model=%s skel=%.3f ms/f skin=%.3f ms/f verts=%.0f/f skelcalls=%u lodbias=%d lodscale=%.1f",
 							 sl, model,
 							 (double)jkaG2SkelTicks[sl] / 268123.480 / (double)wf,
 							 (double)jkaG2SkinTicks[sl] / 268123.480 / (double)wf,
 							 (double)jkaG2SkinVerts[sl] / (double)wf,
 							 (unsigned)jkaG2SkelCalls[sl], lodBias->integer, lodScale->value);
 					}
-					HLog("M5B17 LOGICT sv=%.2f game=%.2f collide_events=%u collide_ms=%.2f",
+					HLog("M5B19 LOGICT sv=%.2f game=%.2f collide_events=%u collide_ms=%.2f",
 						 (double)(jkaLogicSvTicks - s_logicSvSnap) / 268123.480 / (double)wf,
 						 (double)(jkaLogicGameTicks - s_logicGameSnap) / 268123.480 / (double)wf,
 						 (unsigned)jkaLogicCollideEvents, (double)jkaLogicCollideTicks / 268123.480 / (double)wf);
 					{ unsigned tu = 0, tb = 0; unsigned long long tt = 0;
 					  jkaGLDebugTexFrameStats(&tu, &tb, &tt);
-					  HLog("M5B17 TEXFRAME uploads=%u bytes=%u ms=%.2f", tu, tb, (double)tt / 268123.480); }
-					HLog("M5B17 RE submits=%u verts=%u fetchVerts=%u fetchUnique=%u emits=%u",
+					  HLog("M5B19 TEXFRAME uploads=%u bytes=%u ms=%.2f", tu, tb, (double)tt / 268123.480); }
+					HLog("M5B19 RE submits=%u verts=%u fetchVerts=%u fetchUnique=%u emits=%u",
 						 ls.submits[0] + ls.submits[1], ls.verts[0] + ls.verts[1],
 						 ls.fetchVerts, ls.fetchUniqueVerts, ls.emits[0] + ls.emits[1]);
-					HLog("M5B17 FRAMEHIST le16=%u le33=%u le50=%u gt50=%u worst=%.2f",
+					HLog("M5B19 FRAMEHIST le16=%u le33=%u le50=%u gt50=%u worst=%.2f",
 						 s_frameHist[0], s_frameHist[1], s_frameHist[2], s_frameHist[3], s_frameWorstMs);
 					BundleSnapReset();
 					s_lastBundleFrame = frames;
@@ -648,7 +648,7 @@ void M4_RunClient(void) {
 					  char cmd[64];
 					  snprintf(cmd, sizeof(cmd), "set r_lodbias %d\nset r_lodscale %d\n", armBias[arm], armScale[arm]);
 					  Cbuf_AddText(cmd); Cbuf_Execute();
-					  HLog("M5B17 PRESEED win=%u async=%d lodarm=%d (r_lodbias=%d r_lodscale=%d for the next window)", s_bundleWin, s_asyncCur, arm, armBias[arm], armScale[arm]); }
+					  HLog("M5B19 PRESEED win=%u async=%d lodarm=%d (r_lodbias=%d r_lodscale=%d for the next window)", s_bundleWin, s_asyncCur, arm, armBias[arm], armScale[arm]); }
 				}
 			}
 		}
