@@ -238,38 +238,67 @@ int jkaEtc1EncodeBlock(const unsigned char px[16][4], unsigned char out[8])
             }
         }
     }
-    memcpy(out, bestBytes, 8);
+    /* The device stores the colour block as a little-endian u64
+     * word (KAT resolution (1)): emit the canonical block
+     * byte-reversed. */
+    for (i = 0; i < 8; i++) out[i] = bestBytes[7 - i];
     return bestSse;
 }
 
-/* Pack the two subblocks' selectors into bytes 4..7 of a block:
- * scan index of pixel (x,y) is x*4+y (column-major); bytes 4-5
- * hold the selector high bits, bytes 6-7 the low bits. */
+/* Pack the two subblocks' selectors into bytes 4..7 of a block,
+ * in the DEVICE's packing as convicted by the M5B17 known-answer
+ * test (phase2/scratch/m5etc1/kat/DIFF-REPORT.md, verdict
+ * PACK-PIXIDX; the arm-B Azahar read is the hardware side of the
+ * same conviction):
+ *  - the selector for pixel (x,y) is written at scan position
+ *    i = (3-x)*4 + (3-y): the selector scan runs in
+ *    180-degree-rotated order within the block;
+ *  - the two bits are NOT the raw modifier-table index. With v
+ *    the index into the table's {-a,-b,+b,+a} order, the emitted
+ *    bits are p1 = 1 - (v >> 1) (bytes 4/5 plane) and
+ *    p2 = p1 ^ (v & 1) (bytes 6/7 plane); equivalently a decoder
+ *    recovers v = ((1-p1) << 1) | (p1 ^ p2).
+ * The pre-fix packing (raw index, natural scan) agreed with this
+ * codec's own decoder and with the Jak TEXTURE-SPEC.md reading,
+ * which is why the fault was invisible until the KAT: the spec
+ * was the outlier (plan SS6 case 2). */
 static void packSelectors(unsigned char b[8], const int subIdx[2][8], const SubEval ev[2])
 {
     unsigned char selAll[16];
-    unsigned char scan[16];
     int s, i, x, y;
     for (s = 0; s < 2; s++)
         for (i = 0; i < 8; i++)
             selAll[subIdx[s][i]] = ev[s].sel[i];
     for (y = 0; y < 4; y++)
         for (x = 0; x < 4; x++)
-            scan[x * 4 + y] = selAll[y * 4 + x];
-    for (i = 0; i < 16; i++)
-    {
-        int hi = (scan[i] >> 1) & 1, lo = scan[i] & 1;
-        if (i < 8) { b[4] |= (unsigned char)(hi << (7 - i)); b[6] |= (unsigned char)(lo << (7 - i)); }
-        else       { b[5] |= (unsigned char)(hi << (15 - i)); b[7] |= (unsigned char)(lo << (15 - i)); }
-    }
+        {
+            int v = selAll[y * 4 + x];
+            int p1 = 1 - (v >> 1);
+            int p2 = p1 ^ (v & 1);
+            int idx = (3 - x) * 4 + (3 - y);
+            int bit = (idx < 8) ? (7 - idx) : (15 - idx);
+            if (idx < 8)
+            {
+                if (p1) b[4] |= (unsigned char)(1 << bit);
+                if (p2) b[6] |= (unsigned char)(1 << bit);
+            } else {
+                if (p1) b[5] |= (unsigned char)(1 << bit);
+                if (p2) b[7] |= (unsigned char)(1 << bit);
+            }
+        }
 }
 
 /* ------------------------------------------------------------------ */
 /* Block decoder (verification)                                        */
 /* ------------------------------------------------------------------ */
 
-void jkaEtc1DecodeBlock(const unsigned char b[8], unsigned char rgb[16][3])
+void jkaEtc1DecodeBlock(const unsigned char in[8], unsigned char rgb[16][3])
 {
+    /* Device order -> canonical: the colour block is stored as a
+     * little-endian u64 word (see jkaEtc1EncodeBlock). */
+    unsigned char b[8];
+    int i0;
+    for (i0 = 0; i0 < 8; i0++) b[i0] = in[7 - i0];
     int diff = (b[3] >> 1) & 1;
     int flip = b[3] & 1;
     int t0 = (b[3] >> 5) & 7, t1 = (b[3] >> 2) & 7;
@@ -297,8 +326,12 @@ void jkaEtc1DecodeBlock(const unsigned char b[8], unsigned char rgb[16][3])
         int byteHi = (i < 8) ? b[4] : b[5];
         int byteLo = (i < 8) ? b[6] : b[7];
         int bit = (i < 8) ? (7 - i) : (15 - i);
-        int sel = (((byteHi >> bit) & 1) << 1) | ((byteLo >> bit) & 1);
-        int x = i / 4, y = i % 4; /* scan index is column-major */
+        /* Device selector definition (M5B17 KAT): the bits are
+         * not the raw index, and scan position i belongs to the
+         * rotated pixel (3 - i/4, 3 - i%4). */
+        int p1 = (byteHi >> bit) & 1, p2 = (byteLo >> bit) & 1;
+        int sel = ((1 - p1) << 1) | (p1 ^ p2);
+        int x = 3 - (i / 4), y = 3 - (i % 4);
         int s = flip ? (y >= 2 ? 1 : 0) : (x >= 2 ? 1 : 0);
         int t = s ? t1 : t0;
         for (c = 0; c < 3; c++)

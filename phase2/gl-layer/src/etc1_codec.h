@@ -6,13 +6,26 @@
  * (phase2/scratch/m5etc1/etc1_verify.c) so the bytes the host
  * measures are the bytes the device uploads.
  *
- * Conventions (all hardware-validated by the Jak programme on the
- * same PICA200 — jak-3ds-port/phase1/textures/TEXTURE-SPEC.md and
- * etc1a4-alpha-audit.md):
+ * Conventions:
  *  - Texel input order is the layer's CPU-copy order: [A,B,G,R]
  *    per texel, row-major.
- *  - ETC1 block: standard Khronos 8-byte block, big-endian bit
- *    order within the block.
+ *  - ETC1 colour block, DEVICE byte definition (pinned by the
+ *    M5B17 known-answer test against tex3ds, verdict PACK-PIXIDX
+ *    — phase2/scratch/m5etc1/kat/DIFF-REPORT.md; the arm-B
+ *    Azahar read is the same conviction from the hardware side):
+ *    the block is stored as a little-endian u64 word; within the
+ *    canonical (big-endian-read) block, the mode/flip/table/base
+ *    fields follow the standard Khronos layout, but the selector
+ *    bits are NOT the raw modifier index and the selector scan
+ *    runs 180-degree-rotated within the block: scan position i
+ *    belongs to pixel (3 - i/4, 3 - i%4), and the index is
+ *    v = ((1-p1) << 1) | (p1 ^ p2) over the two selector planes.
+ *    The earlier "standard Khronos, big-endian" reading — shared
+ *    with the Jak programme's TEXTURE-SPEC.md — was the outlier
+ *    (KAT SS6 hand-encode leg: hand == layer != tex3ds); a
+ *    correction is owed against TEXTURE-SPEC.md and the Jak
+ *    converter audited for the same convention. The ALPHA
+ *    conventions below were Jak-validated and are unaffected.
  *  - Level layout in texture memory: 4x4 blocks grouped into
  *    8x8-pixel tiles (2x2 blocks); tiles in raster order; blocks
  *    within a tile in Morton order (bx + 2*by).
