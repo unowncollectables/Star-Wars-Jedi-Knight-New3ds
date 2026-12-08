@@ -147,8 +147,10 @@
  * states the texture's resulting bind state either way.
  */
 #include "jka_gl_internal.h"
+#include "jka_witness.h" /* M5B12: THE WITNESS upload stamp (wp 8) */
 
 #include <math.h>
+#include <stdint.h> /* M5B14 integration: uintptr_t in jkaPtrIsVRAM (hostcheck) */
 #include "etc1_codec.h"
 
 /* M5 rung 3: ETC1 master switch + the level-0 round-trip RMSE
@@ -234,8 +236,35 @@ static unsigned texFnv1a(const unsigned char *p, size_t n)
     for (i = 0; i < n; i++) { h ^= p[i]; h *= 16777619u; }
     return h;
 }
+
+/* M5B14 Lane G TEXFRAME (ingame-perf-plan §3.5): window counters
+ * for texture level uploads. Both C3D_TexLoadImage paths call
+ * texFrameNoteUpload() so first-use in-game uploads cannot hide
+ * in wall time. Ticks are svcGetSystemTick units on device, 0 on
+ * host builds. Reset/read via jkaGLDebug(TexFrame|ResetTexFrame)Stats. */
+static volatile unsigned jkaTexFrameUploads = 0;
+static volatile unsigned jkaTexFrameBytes = 0;
+static volatile unsigned long long jkaTexFrameTicks = 0;
+static void texFrameNoteUpload(size_t bytes, unsigned long long ticks)
+{
+    jkaTexFrameUploads++;
+    jkaTexFrameBytes += (unsigned)bytes;
+    jkaTexFrameTicks += ticks;
+}
+void jkaGLDebugTexFrameStats(unsigned *uploads, unsigned *bytes, unsigned long long *ticks)
+{
+    if (uploads) *uploads = jkaTexFrameUploads;
+    if (bytes) *bytes = jkaTexFrameBytes;
+    if (ticks) *ticks = jkaTexFrameTicks;
+}
+void jkaGLDebugResetTexFrameStats(void)
+{
+    jkaTexFrameUploads = 0; jkaTexFrameBytes = 0; jkaTexFrameTicks = 0;
+}
+
 static int jkaTexsumGate = 0; /* textures admitted so far (cap 64 — Build 14: the old cap of 20 was exhausted by the 22 lightmaps before the world diffuses were reached, leaving tex 2097 (floor1b) with no coverage; 64 covers defaults + all lightmaps + the first ~40 diffuses) */
 
+static GLuint  jkaCinTexName = 0; /* M5B14 D3: defined here so jkaTexReset can clear it */
 static JkaTex  jkaTexTable[JKA_TEX_SLOTS];
 static GLuint  jkaTexBound[JKA_MAX_UNITS];
 static int     jkaTexHighWater;
@@ -434,6 +463,7 @@ void jkaTexReset(void)
         }
         free(t->cpuCopy);
     }
+    jkaCinTexName = 0; /* M5B14 D3: cinematic identity dies with the table (accessor defined below) */
     memset(jkaTexTable, 0, sizeof(jkaTexTable));
     for (u = 0; u < JKA_MAX_UNITS; u++) jkaTexBound[u] = 0;
     jkaTexHighWater = 0;
@@ -898,7 +928,10 @@ static int uploadStagedLevel(JkaTex *t, int level, const unsigned char *src, int
     if (level < 9) { t->lvlFnv[level] = texFnv1a(stage, bytes); t->lvlBytes[level] = bytes; } /* Build 15 TEXLIVE record */
     /* M4-7: the M4-6 sentinel staged-bytes capture that hooked here
      * is deleted with the sentinel section. */
-    C3D_TexLoadImage(tex, stage, GPU_TEXFACE_2D, level);
+    { const u64 jkaUpT0 = svcGetSystemTick();
+      C3D_TexLoadImage(tex, stage, GPU_TEXFACE_2D, level);
+      texFrameNoteUpload(bytes, svcGetSystemTick() - jkaUpT0); }
+    JKWitnessStamp(JK_WP_UPLOAD); /* M5B12 witness wp 8 */
     /* M4-5: for a VRAM destination the load above may be a QUEUED
      * GX texture copy (frame open — see the retire-list note at the
      * top of this file): the DMA reads `stage` whenever the GPU
@@ -957,7 +990,10 @@ static int uploadEncodedLevel(JkaTex *t, int level, const unsigned char *enc, si
     C3D_Tex *tex = (C3D_Tex*)t->c3dTex;
     if (!tex) return 0;
     if (level < 9) { t->lvlFnv[level] = texFnv1a(enc, bytes); t->lvlBytes[level] = bytes; }
-    C3D_TexLoadImage(tex, (const void*)enc, GPU_TEXFACE_2D, level);
+    { const u64 jkaUpT0 = svcGetSystemTick();
+      C3D_TexLoadImage(tex, (const void*)enc, GPU_TEXFACE_2D, level);
+      texFrameNoteUpload(bytes, svcGetSystemTick() - jkaUpT0); }
+    JKWitnessStamp(JK_WP_UPLOAD); /* M5B12 witness wp 8 */
     return 1;
 #else
     (void)t; (void)level; (void)enc; (void)bytes;
@@ -1075,6 +1111,43 @@ static void texApplyParams(JkaTex *t) { (void)t; }
 /* M4-7: jkaForceLinearOnce (the M4-6 sentinel's one-shot route into
  * this function's linear branch) is deleted with the sentinel. */
 
+#if JKA_GL_ETC1
+/* JK M5B13 — the etc= A/B arm (texture-corruption-audit2.md
+ * §6, specified in hardware-verdict-m5-3.md §7.1 and deferred
+ * until the staging race died; the deferral reason is spent).
+ * ONE binary, arm selected once per boot by a marker file on
+ * the SD card — sdmc:/jka/etc-ab-armb present = Arm B — and
+ * the arm acts at EXACTLY ONE point: texBuild's format
+ * decision below. Arm A is the shipped ETC1/ETC1A4 policy;
+ * Arm B adds one conjunct that makes the same textures fall
+ * through to the existing uncompressed RGBA8 mipmap build —
+ * deferred build, the maxLevel pin, the staging pool, the
+ * row flip and the reassert are byte-identical in both arms.
+ * JKA_GL_ETC1=0 is NOT a substitute (compile-time, two
+ * binaries, and it removes the codec from paths the arm must
+ * hold constant). The arm is read once, cached, and logged
+ * at the first format decision, so a run's log names its arm
+ * before any texture verdict is read from it; the per-texture
+ * fmt= lines (ETC1/ETC1A4 vs RGBA8) then carry the arm's
+ * effect texture by texture. On the host build the marker
+ * path simply never exists and the arm is A. */
+static int jkaEtcABArmB(void)
+{
+    static int sArmB = -1;
+    if (sArmB < 0)
+    {
+        FILE *pf = fopen("sdmc:/jka/etc-ab-armb", "rb");
+        sArmB = pf ? 1 : 0;
+        if (pf) fclose(pf);
+        jkaGL_Log("jkaGL M5B17 ETCAB arm=%c (%s)",
+                  sArmB ? 'B' : 'A',
+                  sArmB ? "bypass: mipmapped RGBA8 textures build uncompressed RGBA8"
+                        : "shipped ETC1 policy");
+    }
+    return sArmB;
+}
+#endif /* JKA_GL_ETC1 */
+
 /* (Re)build the GPU texture from the retained CPU level-0 copy.
  * M4-7: called ONLY from the TexImage upload paths — no filter
  * parameter change anywhere in this file reaches this function. */
@@ -1113,7 +1186,12 @@ static int texBuild(JkaTex *t, int wantMips)
      * the retained level-0 copy: any texel with alpha != 255
      * makes the texture ETC1A4 (1/4 the RGBA8 chain), everything
      * else ETC1 (1/8). */
-    if (wantMips && !t->gpuFmt565 && t->bpp == 4 && t->cpuCopy)
+    /* M5B13: the etc= A/B's single added conjunct —
+     * !jkaEtcABArmB() — is the ONLY place the arm acts
+     * (audit2 §6). In Arm B the condition fails and the
+     * texture falls through to the uncompressed RGBA8
+     * mipmap build below, everything else identical. */
+    if (wantMips && !t->gpuFmt565 && t->bpp == 4 && t->cpuCopy && !jkaEtcABArmB())
     {
         size_t npix = (size_t)t->w * (size_t)t->h, i;
         int etcAlpha = 0;
@@ -1661,6 +1739,25 @@ volatile unsigned int jkaGlTexSubDropped = 0;
 unsigned jkaGLDebugTexSubApplied(void) { return jkaGlTexSubApplied; }
 unsigned jkaGLDebugTexSubDropped(void) { return jkaGlTexSubDropped; }
 
+/* M5B14 D2 (backdrop-floorhunt-prep §1.1): the ONE shared debug
+ * accessor for the cinematic content checksum — FNV-1a 32 over
+ * the retained CPU copy (decode+merge output in caller order,
+ * above the upload row-flip). The host m5roq tool calls this
+ * same function over this same buffer. */
+unsigned jkaGLDebugCpuCopyFnv(GLuint name, size_t *bytesOut)
+{
+    JkaTex *t = texFind(name, 0);
+    if (bytesOut) *bytesOut = 0;
+    if (!t || !t->cpuCopy) return 0;
+    if (bytesOut) *bytesOut = t->cpuCopyBytes;
+    return texFnv1a(t->cpuCopy, t->cpuCopyBytes);
+}
+
+/* M5B14 D3 (backdrop-floorhunt-prep §2.1): the cinematic texture's
+ * identity — recorded at the first applied TexSub (the cinematic
+ * is the only TexSub caller class). 0 until then. */
+unsigned jkaGLDebugCinTexName(void) { return jkaCinTexName; }
+
 /* ------------------------------------------------------------------ */
 /* M5B5 TEXSUBCHK — staged-vs-readback witness for the cinematic    */
 /* backdrop texture (hardware-verdict-m5-4.md §7a: Nate's menu      */
@@ -1690,6 +1787,7 @@ typedef struct
     void    *c3dTex;     /* identity check: the object must not have been rebuilt */
     unsigned sub;        /* jkaGlTexSubApplied value this check belongs to */
     unsigned stagedFnv;  /* snapshot of lvlFnv[0] at sub time */
+    unsigned cpuCopyFnv; /* M5B14 D2: snapshot of jkaGLDebugCpuCopyFnv at arm time (the copy holds exactly this sub's merged content then; at tick time it already holds a later frame) */
     size_t   bytes;      /* snapshot of lvlBytes[0] */
     unsigned armFrame;   /* jkaFrameCounter at sub time */
 } JkaTexSubChk;
@@ -1710,6 +1808,7 @@ static void texSubChkArm(JkaTex *t, unsigned sub)
     c->c3dTex = t->c3dTex;
     c->sub = sub;
     c->stagedFnv = t->lvlFnv[0];
+    { size_t cb = 0; c->cpuCopyFnv = jkaGLDebugCpuCopyFnv(t->name, &cb); (void)cb; } /* M5B14 D2 */
     c->bytes = t->lvlBytes[0];
     c->armFrame = jkaFrameCounter;
 }
@@ -1727,7 +1826,7 @@ static void texSubChkTick(void)
         t = texFind(c->name, 0);
         if (!t || !t->c3dTex || t->c3dTex != c->c3dTex)
         {
-            jkaGL_Log("jkaGL M5B5 TEXSUBCHK tex=%u sub=%u GONE (texture deleted or rebuilt before readback) superseded=%u",
+            jkaGL_Log("jkaGL M5B17 TEXSUBCHK tex=%u sub=%u GONE (texture deleted or rebuilt before readback) superseded=%u",
                       c->name, c->sub, jkaTexSubChkSuperseded);
             continue;
         }
@@ -1738,18 +1837,18 @@ static void texSubChkTick(void)
             if (!base) base = (const unsigned char *)t->dataPtr;
             if (!base)
             {
-                jkaGL_Log("jkaGL M5B5 TEXSUBCHK tex=%u sub=%u NOREAD (no destination pointer) superseded=%u",
+                jkaGL_Log("jkaGL M5B17 TEXSUBCHK tex=%u sub=%u NOREAD (no destination pointer) superseded=%u",
                           c->name, c->sub, jkaTexSubChkSuperseded);
                 continue;
             }
             live = texFnv1a(base, c->bytes);
-            jkaGL_Log("jkaGL M5B5 TEXSUBCHK tex=%u sub=%u staged=%08x readback=%08x %s bytes=%u superseded=%u",
+            jkaGL_Log("jkaGL M5B17 TEXSUBCHK tex=%u sub=%u staged=%08x readback=%08x %s bytes=%u cpucopy=%08x superseded=%u",
                       c->name, c->sub, c->stagedFnv, live,
                       live == c->stagedFnv ? "MATCH" : "DIFF",
-                      (unsigned)c->bytes, jkaTexSubChkSuperseded);
+                      (unsigned)c->bytes, c->cpuCopyFnv, jkaTexSubChkSuperseded);
         }
 #else
-        jkaGL_Log("jkaGL M5B5 TEXSUBCHK tex=%u sub=%u SKIPPED (host build, no C3D)", c->name, c->sub);
+        jkaGL_Log("jkaGL M5B17 TEXSUBCHK tex=%u sub=%u SKIPPED (host build, no C3D)", c->name, c->sub);
 #endif
     }
 }
@@ -1858,6 +1957,7 @@ void jkaGLTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset
      * (see the witness block above jkaGLTexSubImage2D). The
      * staged record was just rewritten by this sub's upload. */
     if (jkaGlTexSubApplied <= 3 || (jkaGlTexSubApplied % 60) == 0)
+        if (!jkaCinTexName) jkaCinTexName = t->name; /* M5B14 D3: first applied sub names the cinematic texture */
         texSubChkArm(t, jkaGlTexSubApplied);
     if ((jkaGlTexSubApplied % 120) == 0)
         jkaGL_Log("jkaGL: TexSubImage2D applied=%u dropped=%u (level-0 merge + full-level re-upload)",

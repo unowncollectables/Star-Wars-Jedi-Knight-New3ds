@@ -2213,6 +2213,14 @@ void RB_StageIteratorGeneric( void )
 void RB_EndSurface( void ) {
 	shaderCommands_t *input;
 
+	/* JK3DS M5B7: second-core skinning drain. Every tess reader
+	 * (stage iteration, deform, colours, shadow end) lives below
+	 * this point, so draining the skin-job queue here — before
+	 * the early returns — guarantees split-skinned ranges are
+	 * complete before anything consumes them. No-op when the
+	 * split never engaged (jka_framet.h). */
+	JKA_SkinDrain();
+
 	input = &tess;
 
 	if (input->numIndexes == 0) {

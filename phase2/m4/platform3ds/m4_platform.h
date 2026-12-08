@@ -60,4 +60,42 @@ void M5_CMProbe(void);
  * the never-started sound system since boot. */
 int M5_CGRegisterSoundCount(void);
 
+/* M5B7 (second-core build) — C-linkage block shared by the host
+ * (source/main.cpp), the client boot loop (client_boot.cpp) and
+ * the renderer (rd-vanilla/tr_ghoul2.cpp).
+ *
+ * g_jkCoreGranted: the raw svcCreateThread probe results from
+ * main.cpp's boot probe (Sam's B22 pattern — a core counts only
+ * when a probe thread was created on it AND ran). Index 0 is the
+ * boot core (always 1); 1/2 are set by the probe before the
+ * client starts. The renderer's skin worker reads these to pick
+ * its core; nothing else interprets them.
+ *
+ * g_m4BuildTag: the build tag string (BUILD_TAG from the build
+ * script — the single source of truth the log filename, the log
+ * header and the bottom-screen status all derive from).
+ *
+ * JKLogThreadCensus: host-side thread/core census (every thread,
+ * its core, its role), called at boot, at MENU REACHED and at
+ * MAP REACHED.
+ *
+ * JKA_SkinWorkerCore / JKA_SkinWorkerCounts: renderer-side
+ * getters for the census (implemented in tr_ghoul2.cpp). Core
+ * returns -2 when the worker was never attempted, -1 when the
+ * split is disabled (no proven core / create failed), else the
+ * core the worker runs on. */
+#ifdef __cplusplus
+extern "C" {
+#endif
+extern volatile int g_jkCoreGranted[3];
+extern const char *g_m4BuildTag;
+void JKLogThreadCensus(const char *when);
+int JKA_SkinWorkerCore(void);
+void JKA_SkinWorkerCounts(int *pEnqueued, int *pDone,
+						   unsigned long long *pWorkerTicks,
+						   unsigned long long *pSnapTicks);
+#ifdef __cplusplus
+}
+#endif
+
 #endif /* M4_PLATFORM_H */

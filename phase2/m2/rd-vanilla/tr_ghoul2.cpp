@@ -2877,6 +2877,549 @@ void G2_ConstructGhoulSkeleton( CGhoul2Info_v &ghoul2,const int frameNum,bool ch
 	}
 }
 
+// ==== JK3DS M5B7: second-core Ghoul2 skinning (Phase-1 A5, built) ====
+// M5B8 addendum (hardware-verdict-m5-7.md): (1) every ri.Printf in
+// this block now passes PRINT_ALL — as shipped in M5B7 they omitted
+// the print_level argument, so the format string landed in the level
+// slot and the first integer argument in the format slot: the exact
+// dump-38 crash class (an integer consumed where a pointer belongs),
+// live landmines even though this run never executed them (zero
+// SKIN lines in m5b7.log; the block was never entered). (2) The
+// worker core preference is core 2 FIRST: M5B7's hardware run proved
+// this console refuses core 1 (rc=0xe0a01839) and grants core 2;
+// Azahar grants both, which masked the order in the gate.
+// phase1/skinning-architecture.md item A5 specified: "bone-snapshot
+// + per-character skin jobs on the second core (JAVITA/JK2VITA
+// shape, snapshot discipline first; degrade-to-LOD on overflow,
+// not drop)", priced at moving ~half the skinning off the
+// frame-critical core. This block builds it, with two documented
+// reconciliations against the current tree (m5-7-impl.md):
+//
+//   * GRANULARITY is per-SURFACE, not per-character. The spec was
+//     written when A1 was still an asm-loop plan and a crowd-LOD
+//     layer (A2/A4) was expected to group work by character; what
+//     shipped instead (M3 PATCH 04) is the per-surface EvalRender
+//     hoist, and RB_SurfaceGhoul consumes surfaces one at a time
+//     in shader-sorted order — there is no per-character grouping
+//     at this call site to batch on. Surfaces are the natural
+//     work quantum (1..12 bones by census, hundreds of verts);
+//     dispatch overhead per surface is one <=64-bone snapshot
+//     (<= 3 KB) plus a ring slot, against ~2.7 ms of skin math
+//     per NPC on the old path.
+//   * OVERFLOW degrades to SERIAL skinning (backpressure drain),
+//     not to LOD: tess write order and content must stay
+//     byte-identical, and a drained queue produces exactly the
+//     serial result, just without the overlap. Strictly stronger
+//     than the spec's degrade.
+//
+// Correctness contract: skinned output IDENTICAL to the serial
+// optimised loop. Construction: (1) ONE factored loop
+// (JKA_SkinLoopOpt) — the PATCH 04 loop body verbatim — is called
+// by BOTH the serial path (bone pointers into the live cache) and
+// the worker (pointers into the job's snapshot palette), so the
+// float math is the same code, not a copy. (2) The snapshot is
+// taken on the main thread from EvalRender, whose results are
+// stable for the whole backend pass (lazy-eval touch counters;
+// the cache is only re-evaluated by the frontend between
+// passes) — the worker never touches CBoneCache. (3) Jobs write
+// disjoint tess ranges in submission order and complete FIFO;
+// JKA_SkinDrain (top of RB_EndSurface, tr_shade.cpp) runs before
+// any tess consumer. Gore-chain surfaces stay serial: the gore
+// block in RB_SurfaceGhoul reads the surface's own tess range
+// on the main thread immediately after skinning.
+//
+// Proof shipped in the binary: SKINCHK dual-computes the first
+// split-eligible surfaces of every process (serial into scratch
+// A, worker job into scratch B, memcmp + FNV logged) in BOTH
+// cvar settings; cvar jk_skin_verify=1 dual-computes EVERY
+// eligible surface; SKINFRAME logs a running submission-ordered
+// FNV over skinned ranges so a split run and a serial run can be
+// compared scene-for-scene. Cvars: jk_skin_split (1 = split,
+// default), jk_skin_verify (0 = off, default).
+#ifdef __3DS__
+#include <3ds.h>
+
+extern "C" { extern volatile int g_jkCoreGranted[3]; } /* main.cpp probe results (m4_platform.h) */
+
+/* The PATCH 04 optimised loop, factored: bone pointers, source
+ * verts/texcoords, vertex count, and the three destination
+ * ranges. Body copied line-for-line from the loop that shipped
+ * in RB_SurfaceGhoul (itself line-for-line from stock), with
+ * tess.xyz[baseVertex] -> xyz[j] etc. */
+static void JKA_SkinLoopOpt(const mdxaBone_t *const *bonePtrs,
+							const mdxmVertex_t *verts,
+							const mdxmVertexTexCoord_t *srcTex,
+							int numVerts,
+							vec4_t *xyz, vec4_t *normal,
+							vec2_t (*texOut)[NUM_TEX_COORDS])
+{
+	const mdxmVertex_t *v = verts;
+	for (int j = 0; j < numVerts; j++, v++)
+	{
+		const int iNumWeights = G2_GetVertWeights( v );
+		const mdxaBone_t *jkaBone = bonePtrs[G2_GetVertBoneIndex( v, 0 )];
+
+		normal[j][0] = DotProduct( jkaBone->matrix[0], v->normal );
+		normal[j][1] = DotProduct( jkaBone->matrix[1], v->normal );
+		normal[j][2] = DotProduct( jkaBone->matrix[2], v->normal );
+
+		if (iNumWeights == 1)
+		{
+			xyz[j][0] = ( DotProduct( jkaBone->matrix[0], v->vertCoords ) + jkaBone->matrix[0][3] );
+			xyz[j][1] = ( DotProduct( jkaBone->matrix[1], v->vertCoords ) + jkaBone->matrix[1][3] );
+			xyz[j][2] = ( DotProduct( jkaBone->matrix[2], v->vertCoords ) + jkaBone->matrix[2][3] );
+		}
+		else
+		{
+			float jkaW = G2_GetVertBoneWeightNotSlow( v, 0 );
+			if (iNumWeights == 2)
+			{
+				const mdxaBone_t *jkaBone2 = bonePtrs[G2_GetVertBoneIndex( v, 1 )];
+				float jkaT1, jkaT2;
+				jkaT1 = ( DotProduct( jkaBone->matrix[0], v->vertCoords ) + jkaBone->matrix[0][3] );
+				jkaT2 = ( DotProduct( jkaBone2->matrix[0], v->vertCoords ) + jkaBone2->matrix[0][3] );
+				xyz[j][0] = jkaW * (jkaT1 - jkaT2) + jkaT2;
+				jkaT1 = ( DotProduct( jkaBone->matrix[1], v->vertCoords ) + jkaBone->matrix[1][3] );
+				jkaT2 = ( DotProduct( jkaBone2->matrix[1], v->vertCoords ) + jkaBone2->matrix[1][3] );
+				xyz[j][1] = jkaW * (jkaT1 - jkaT2) + jkaT2;
+				jkaT1 = ( DotProduct( jkaBone->matrix[2], v->vertCoords ) + jkaBone->matrix[2][3] );
+				jkaT2 = ( DotProduct( jkaBone2->matrix[2], v->vertCoords ) + jkaBone2->matrix[2][3] );
+				xyz[j][2] = jkaW * (jkaT1 - jkaT2) + jkaT2;
+			}
+			else
+			{
+				float jkaTot;
+				const mdxaBone_t *jkaB = jkaBone;
+				xyz[j][0] = jkaW * ( DotProduct( jkaB->matrix[0], v->vertCoords ) + jkaB->matrix[0][3] );
+				xyz[j][1] = jkaW * ( DotProduct( jkaB->matrix[1], v->vertCoords ) + jkaB->matrix[1][3] );
+				xyz[j][2] = jkaW * ( DotProduct( jkaB->matrix[2], v->vertCoords ) + jkaB->matrix[2][3] );
+				jkaTot = jkaW;
+				int k;
+				for (k = 1; k < iNumWeights - 1; k++)
+				{
+					jkaB = bonePtrs[G2_GetVertBoneIndex( v, k )];
+					jkaW = G2_GetVertBoneWeightNotSlow( v, k );
+					jkaTot += jkaW;
+					xyz[j][0] += jkaW * ( DotProduct( jkaB->matrix[0], v->vertCoords ) + jkaB->matrix[0][3] );
+					xyz[j][1] += jkaW * ( DotProduct( jkaB->matrix[1], v->vertCoords ) + jkaB->matrix[1][3] );
+					xyz[j][2] += jkaW * ( DotProduct( jkaB->matrix[2], v->vertCoords ) + jkaB->matrix[2][3] );
+				}
+				jkaB = bonePtrs[G2_GetVertBoneIndex( v, k )];
+				jkaW = 1.0f - jkaTot;
+				xyz[j][0] += jkaW * ( DotProduct( jkaB->matrix[0], v->vertCoords ) + jkaB->matrix[0][3] );
+				xyz[j][1] += jkaW * ( DotProduct( jkaB->matrix[1], v->vertCoords ) + jkaB->matrix[1][3] );
+				xyz[j][2] += jkaW * ( DotProduct( jkaB->matrix[2], v->vertCoords ) + jkaB->matrix[2][3] );
+			}
+		}
+
+		texOut[j][0][0] = srcTex[j].texCoords[0];
+		texOut[j][0][1] = srcTex[j].texCoords[1];
+	}
+}
+
+/* Dual-computation scratch (SKINCHK / SKINVERIFY): two full
+ * tess-sized ranges, 1000 verts x (16 + 16 + 40) B each. */
+static vec4_t jkaScrAXYZ[SHADER_MAX_VERTEXES];
+static vec4_t jkaScrANrm[SHADER_MAX_VERTEXES];
+static vec2_t jkaScrATex[SHADER_MAX_VERTEXES][NUM_TEX_COORDS];
+static vec4_t jkaScrBXYZ[SHADER_MAX_VERTEXES];
+static vec4_t jkaScrBNrm[SHADER_MAX_VERTEXES];
+static vec2_t jkaScrBTex[SHADER_MAX_VERTEXES][NUM_TEX_COORDS];
+
+static int JKA_SkinRangeDiff(const vec4_t *ax, const vec4_t *an, const vec2_t (*at)[NUM_TEX_COORDS],
+							 const vec4_t *bx, const vec4_t *bn, const vec2_t (*bt)[NUM_TEX_COORDS],
+							 int numVerts)
+{
+	if (memcmp(ax, bx, (size_t)numVerts * sizeof(vec4_t)) != 0) return 1;
+	if (memcmp(an, bn, (size_t)numVerts * sizeof(vec4_t)) != 0) return 2;
+	if (memcmp(at, bt, (size_t)numVerts * NUM_TEX_COORDS * sizeof(vec2_t)) != 0) return 3;
+	return 0;
+}
+
+static unsigned int JKA_SkinRangeFnv(unsigned int h, const vec4_t *xyz, const vec4_t *nrm, int numVerts)
+{
+	for (int j = 0; j < numVerts; j++)
+	{
+		for (int c = 0; c < 3; c++)
+		{
+			unsigned int u;
+			memcpy(&u, &xyz[j][c], 4); h ^= u; h *= 16777619u;
+			memcpy(&u, &nrm[j][c], 4); h ^= u; h *= 16777619u;
+		}
+	}
+	return h;
+}
+
+/* --- job ring: SPSC, main produces, worker consumes, FIFO --- */
+#define JKA_SKIN_MAX_BONES 64
+#define JKA_SKIN_RING 64	/* power of two; backpressure drains beyond this */
+typedef struct
+{
+	const mdxaBone_t *bones[JKA_SKIN_MAX_BONES];	/* -> palette[] */
+	mdxaBone_t palette[JKA_SKIN_MAX_BONES];
+	const mdxmVertex_t *verts;
+	const mdxmVertexTexCoord_t *srcTex;
+	int numVerts;
+	vec4_t *xyz;
+	vec4_t *normal;
+	vec2_t (*texOut)[NUM_TEX_COORDS];
+} JKA_SkinJob;
+
+static JKA_SkinJob jkaSkinJobs[JKA_SKIN_RING];
+static volatile int jkaSkinHead = 0;		/* next enqueue (main writes) */
+static volatile int jkaSkinTail = 0;		/* next execute (worker writes) */
+static volatile int jkaSkinEnqueued = 0;
+static volatile int jkaSkinDone = 0;
+static volatile unsigned long long jkaSkinWorkerTicks = 0;
+static volatile unsigned long long jkaSkinSnapTicks = 0;
+static LightEvent jkaSkinAvail;
+static Thread jkaSkinThread = NULL;
+static int jkaSkinWorkerState = 0;	/* 0 untested, 1 up, -1 disabled */
+static int jkaSkinWorkerCoreId = -1;
+
+static cvar_t *jka_jk_skin_split = NULL;
+static cvar_t *jka_jk_skin_verify = NULL;
+static int JKA_SkinSplitCvar(void)
+{
+	if (!jka_jk_skin_split) jka_jk_skin_split = ri.Cvar_Get("jk_skin_split", "1", 0);
+	return jka_jk_skin_split->integer;
+}
+static int JKA_SkinVerifyCvar(void)
+{
+	if (!jka_jk_skin_verify) jka_jk_skin_verify = ri.Cvar_Get("jk_skin_verify", "0", 0);
+	return jka_jk_skin_verify->integer;
+}
+
+static void JKA_SkinWorkerMain(void *arg)
+{
+	(void)arg;
+	for (;;)
+	{
+		LightEvent_Wait(&jkaSkinAvail);
+		LightEvent_Clear(&jkaSkinAvail);
+		while (jkaSkinTail != jkaSkinHead)
+		{
+			JKA_SkinJob *job = &jkaSkinJobs[jkaSkinTail & (JKA_SKIN_RING - 1)];
+			__sync_synchronize();	/* job fields written before head advanced */
+			unsigned long long t0 = svcGetSystemTick();
+			JKA_SkinLoopOpt(job->bones, job->verts, job->srcTex, job->numVerts,
+							job->xyz, job->normal, job->texOut);
+			jkaSkinWorkerTicks += svcGetSystemTick() - t0;
+			__sync_synchronize();	/* output visible before done advances */
+			jkaSkinTail++;
+			jkaSkinDone++;
+		}
+	}
+}
+
+static int JKA_SkinEnsureWorker(void)
+{
+	if (jkaSkinWorkerState != 0)
+	{
+		return jkaSkinWorkerState > 0;
+	}
+	/* M5B8 Item 2: core 2 first (see the addendum at the block head).
+	 * The probe grants still gate the choice — only the preference
+	 * order flipped. */
+	int core = (g_jkCoreGranted[2] > 0) ? 2 : ((g_jkCoreGranted[1] > 0) ? 1 : -1);
+	if (core < 0)
+	{
+		jkaSkinWorkerState = -1;
+		ri.Printf(PRINT_ALL, "M5B14 SKINSPLIT no proven worker core (probes core1=%d core2=%d) - serial skinning\n",
+				  (int)g_jkCoreGranted[1], (int)g_jkCoreGranted[2]);
+		return 0;
+	}
+	LightEvent_Init(&jkaSkinAvail, RESET_STICKY);
+	s32 prio = 0x30;
+	svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+	jkaSkinThread = threadCreate(JKA_SkinWorkerMain, NULL, 256 * 1024, (int)prio, core, false);
+	if (!jkaSkinThread)
+	{
+		jkaSkinWorkerState = -1;
+		ri.Printf(PRINT_ALL, "M5B14 SKINSPLIT worker threadCreate FAILED core=%d - serial skinning\n", core);
+		return 0;
+	}
+	jkaSkinWorkerCoreId = core;
+	jkaSkinWorkerState = 1;
+	ri.Printf(PRINT_ALL, "M5B14 SKINSPLIT worker up core=%d prio=0x%x stack=256KiB ring=%d jobs\n",
+			  core, (unsigned)prio, JKA_SKIN_RING);
+	return 1;
+}
+
+static JKA_SkinJob *JKA_SkinJobBegin(void)
+{
+	if ((jkaSkinHead - jkaSkinTail) >= JKA_SKIN_RING)
+	{
+		JKA_SkinDrain();	/* backpressure: degrade to serial timing, never drop */
+	}
+	return &jkaSkinJobs[jkaSkinHead & (JKA_SKIN_RING - 1)];
+}
+
+static void JKA_SkinJobCommit(void)
+{
+	__sync_synchronize();	/* job fields visible before head advances */
+	jkaSkinHead++;
+	jkaSkinEnqueued++;
+	LightEvent_Signal(&jkaSkinAvail);
+}
+
+/* --- checksum records: submission-ordered FNV + deferred verify --- */
+#define JKA_SKIN_RECS 256	/* power of two */
+typedef struct
+{
+	vec4_t *xyz;
+	vec4_t *nrm;
+	vec2_t (*texOut)[NUM_TEX_COORDS];
+	int numVerts;
+	int waitSeq;	/* processable once jkaSkinDone >= waitSeq */
+	int verify;		/* split surfaces only: re-skin serially at pump, memcmp */
+	CBoneCache *cache;
+	int *piBoneReferences;
+	int numBoneReferences;
+	const mdxmVertex_t *verts;
+	const mdxmVertexTexCoord_t *srcTex;
+} JKA_SkinRec;
+
+static JKA_SkinRec jkaSkinRecs[JKA_SKIN_RECS];
+static int jkaSkinRecHead = 0, jkaSkinRecTail = 0;
+static unsigned int jkaSkinFnv = 2166136261u;
+static int jkaSkinFnvSurfaces = 0;
+static long long jkaSkinFnvVerts = 0;
+static int jkaSkinVerifyChecked = 0, jkaSkinVerifyDiffs = 0;
+static int jkaSkinChkLeft = 4;
+static int jkaSkinChkInGame = 0; /* M5B14: set by JKA_SkinChkRearmInGame — SKINCHK lines after it are the in-game set (ingame-perf-plan §3.3) */
+
+static void JKA_SkinVerifyRec(JKA_SkinRec *r)
+{
+	const mdxaBone_t *ptrs[JKA_SKIN_MAX_BONES];
+	for (int k = 0; k < r->numBoneReferences; k++)
+	{
+		ptrs[k] = &r->cache->EvalRender(r->piBoneReferences[k]);
+	}
+	JKA_SkinLoopOpt(ptrs, r->verts, r->srcTex, r->numVerts, jkaScrAXYZ, jkaScrANrm, jkaScrATex);
+	int diff = JKA_SkinRangeDiff(jkaScrAXYZ, jkaScrANrm, jkaScrATex, r->xyz, r->nrm, r->texOut, r->numVerts);
+	jkaSkinVerifyChecked++;
+	if (diff)
+	{
+		jkaSkinVerifyDiffs++;
+		if (jkaSkinVerifyDiffs <= 4)
+		{
+			ri.Printf(PRINT_ALL, "M5B14 SKINVERIFY DIFF (split surface) verts=%d range=%d checked=%d\n",
+					  r->numVerts, diff, jkaSkinVerifyChecked);
+		}
+	}
+}
+
+static void JKA_SkinPumpRecords(void)
+{
+	while (jkaSkinRecTail != jkaSkinRecHead)
+	{
+		JKA_SkinRec *r = &jkaSkinRecs[jkaSkinRecTail & (JKA_SKIN_RECS - 1)];
+		if (jkaSkinDone < r->waitSeq)
+		{
+			break;	/* an earlier job is still running: order is the contract */
+		}
+		jkaSkinFnv = JKA_SkinRangeFnv(jkaSkinFnv, r->xyz, r->nrm, r->numVerts);
+		jkaSkinFnvSurfaces++;
+		jkaSkinFnvVerts += r->numVerts;
+		if (r->verify)
+		{
+			JKA_SkinVerifyRec(r);
+		}
+		jkaSkinRecTail++;
+		if ((jkaSkinFnvSurfaces % 600) == 0)
+		{
+			ri.Printf(PRINT_ALL, "M5B14 SKINFRAME surfaces=%d fnv=%08x verts=%lld mode=%s verifychecked=%d verifydiffs=%d\n",
+					  jkaSkinFnvSurfaces, jkaSkinFnv, jkaSkinFnvVerts,
+					  (jkaSkinWorkerState == 1 && JKA_SkinSplitCvar()) ? "split" : "serial",
+					  jkaSkinVerifyChecked, jkaSkinVerifyDiffs);
+		}
+	}
+}
+
+extern "C" void JKA_SkinDrain(void)
+{
+	if (jkaSkinWorkerState == 1)
+	{
+		while (jkaSkinDone < jkaSkinEnqueued)
+		{
+			svcSleepThread(1000ULL);
+		}
+		__sync_synchronize();
+	}
+	JKA_SkinPumpRecords();
+}
+
+static void JKA_SkinRecAppend(vec4_t *xyz, vec4_t *nrm, vec2_t (*texOut)[NUM_TEX_COORDS],
+							  int numVerts, int waitSeq, int verify,
+							  CBoneCache *cache, int *piBoneReferences, int numBoneReferences,
+							  const mdxmVertex_t *verts, const mdxmVertexTexCoord_t *srcTex)
+{
+	if ((jkaSkinRecHead - jkaSkinRecTail) >= JKA_SKIN_RECS)
+	{
+		JKA_SkinDrain();
+	}
+	JKA_SkinRec *r = &jkaSkinRecs[jkaSkinRecHead & (JKA_SKIN_RECS - 1)];
+	r->xyz = xyz; r->nrm = nrm; r->texOut = texOut;
+	r->numVerts = numVerts; r->waitSeq = waitSeq; r->verify = verify;
+	r->cache = cache; r->piBoneReferences = piBoneReferences;
+	r->numBoneReferences = numBoneReferences;
+	r->verts = verts; r->srcTex = srcTex;
+	jkaSkinRecHead++;
+}
+
+/* SKINCHK: one surface, both ways, byte-compared. Runs in both
+ * cvar settings (it is the proof machinery, not the feature). */
+static void JKA_SkinChkRun(CBoneCache *bones, int *piBoneReferences, int numBoneReferences,
+						   const mdxmVertex_t *verts, const mdxmVertexTexCoord_t *srcTex, int numVerts)
+{
+	const mdxaBone_t *ptrs[JKA_SKIN_MAX_BONES];
+	for (int k = 0; k < numBoneReferences; k++)
+	{
+		ptrs[k] = &bones->EvalRender(piBoneReferences[k]);
+	}
+	JKA_SkinLoopOpt(ptrs, verts, srcTex, numVerts, jkaScrAXYZ, jkaScrANrm, jkaScrATex);
+	JKA_SkinJob *job = JKA_SkinJobBegin();
+	for (int k = 0; k < numBoneReferences; k++)
+	{
+		job->palette[k] = *ptrs[k];
+		job->bones[k] = &job->palette[k];
+	}
+	job->verts = verts; job->srcTex = srcTex; job->numVerts = numVerts;
+	job->xyz = jkaScrBXYZ; job->normal = jkaScrBNrm; job->texOut = jkaScrBTex;
+	JKA_SkinJobCommit();
+	JKA_SkinDrain();
+	int diff = JKA_SkinRangeDiff(jkaScrAXYZ, jkaScrANrm, jkaScrATex,
+								 jkaScrBXYZ, jkaScrBNrm, jkaScrBTex, numVerts);
+	unsigned int fa = JKA_SkinRangeFnv(2166136261u, jkaScrAXYZ, jkaScrANrm, numVerts);
+	unsigned int fb = JKA_SkinRangeFnv(2166136261u, jkaScrBXYZ, jkaScrBNrm, numVerts);
+	ri.Printf(PRINT_ALL, "M5B14 SKINCHK verts=%d serial=%08x split=%08x %s ctx=%s\n",
+			  numVerts, fa, fb, (!diff && fa == fb) ? "MATCH" : "DIFF",
+			  jkaSkinChkInGame ? "ingame" : "load");
+	jkaSkinChkLeft--;
+}
+
+/* M5B14 (ingame-perf-plan §3.3): re-arm the SKINCHK dual-compute
+ * budget for the in-game phase. The process's first eligible
+ * surfaces are consumed by character creation; without this the
+ * split has no in-game MATCH set. Called by the client host at
+ * MAP REACHED (client_boot.cpp, via the jka_framet.h decl). */
+extern "C" void JKA_SkinChkRearmInGame(void)
+{
+	jkaSkinChkLeft = 4;
+	jkaSkinChkInGame = 1;
+}
+
+/* First claim on a surface, from RB_SurfaceGhoul. Returns 1 when
+ * the surface was handed to the worker (its tess range is the
+ * job's); 0 declines to the pre-M5B7 paths. */
+static int JKA_M5B7_TrySplit(CRenderableSurface *surf, CBoneCache *bones,
+							 int *piBoneReferences, int numBoneReferences,
+							 mdxmVertex_t *v, mdxmVertexTexCoord_t *pTexCoords,
+							 int numVerts, int baseVertex)
+{
+	if (!JKA_G2SkinOptEnabled() || numBoneReferences <= 0 ||
+		numBoneReferences > JKA_SKIN_MAX_BONES || numVerts <= 0)
+	{
+		return 0;
+	}
+#ifdef _G2_GORE
+	if (surf->goreChain)
+	{
+		return 0;	/* the gore block reads this surface's tess range itself */
+	}
+#endif
+	if (jkaSkinChkLeft > 0 && JKA_SkinEnsureWorker())
+	{
+		JKA_SkinChkRun(bones, piBoneReferences, numBoneReferences, v, pTexCoords, numVerts);
+	}
+	if (!JKA_SkinSplitCvar() || !JKA_SkinEnsureWorker())
+	{
+		return 0;
+	}
+	unsigned long long t0 = svcGetSystemTick();
+	JKA_SkinJob *job = JKA_SkinJobBegin();
+	for (int k = 0; k < numBoneReferences; k++)
+	{
+		job->palette[k] = bones->EvalRender(piBoneReferences[k]);
+		job->bones[k] = &job->palette[k];
+	}
+	job->verts = v; job->srcTex = pTexCoords; job->numVerts = numVerts;
+	job->xyz = &tess.xyz[baseVertex];
+	job->normal = &tess.normal[baseVertex];
+	job->texOut = &tess.texCoords[baseVertex];
+	JKA_SkinJobCommit();
+	jkaSkinSnapTicks += svcGetSystemTick() - t0;
+	JKA_SkinRecAppend(&tess.xyz[baseVertex], &tess.normal[baseVertex], &tess.texCoords[baseVertex],
+					  numVerts, jkaSkinEnqueued, JKA_SkinVerifyCvar() ? 1 : 0,
+					  bones, piBoneReferences, numBoneReferences, v, pTexCoords);
+	JKA_SkinPumpRecords();
+	return 1;
+}
+
+/* Bookkeeping for surfaces the serial optimised loop just
+ * skinned: join the checksum stream, and (jk_skin_verify) prove
+ * this surface against a worker job into scratch. */
+static void JKA_M5B7_AfterSerial(CBoneCache *bones, int *piBoneReferences, int numBoneReferences,
+								 mdxmVertex_t *v, mdxmVertexTexCoord_t *pTexCoords,
+								 int numVerts, int baseVertex)
+{
+	if (!JKA_G2SkinOptEnabled() || numBoneReferences <= 0 ||
+		numBoneReferences > JKA_SKIN_MAX_BONES || numVerts <= 0)
+	{
+		return;
+	}
+	JKA_SkinRecAppend(&tess.xyz[baseVertex], &tess.normal[baseVertex], &tess.texCoords[baseVertex],
+					  numVerts, jkaSkinEnqueued, 0,
+					  bones, piBoneReferences, numBoneReferences, v, pTexCoords);
+	if (JKA_SkinVerifyCvar() && JKA_SkinEnsureWorker())
+	{
+		JKA_SkinJob *job = JKA_SkinJobBegin();
+		for (int k = 0; k < numBoneReferences; k++)
+		{
+			job->palette[k] = bones->EvalRender(piBoneReferences[k]);
+			job->bones[k] = &job->palette[k];
+		}
+		job->verts = v; job->srcTex = pTexCoords; job->numVerts = numVerts;
+		job->xyz = jkaScrAXYZ; job->normal = jkaScrANrm; job->texOut = jkaScrATex;
+		JKA_SkinJobCommit();
+		JKA_SkinDrain();
+		int diff = JKA_SkinRangeDiff(jkaScrAXYZ, jkaScrANrm, jkaScrATex,
+									 &tess.xyz[baseVertex], &tess.normal[baseVertex],
+									 &tess.texCoords[baseVertex], numVerts);
+		jkaSkinVerifyChecked++;
+		if (diff)
+		{
+			jkaSkinVerifyDiffs++;
+			if (jkaSkinVerifyDiffs <= 4)
+			{
+				ri.Printf(PRINT_ALL, "M5B14 SKINVERIFY DIFF (serial surface) verts=%d range=%d checked=%d\n",
+						  numVerts, diff, jkaSkinVerifyChecked);
+			}
+		}
+	}
+	JKA_SkinPumpRecords();
+}
+
+/* Host census getters (m4_platform.h). */
+extern "C" int JKA_SkinWorkerCore(void)
+{
+	if (jkaSkinWorkerState == 0) return -2;
+	if (jkaSkinWorkerState < 0) return -1;
+	return jkaSkinWorkerCoreId;
+}
+extern "C" void JKA_SkinWorkerCounts(int *pEnqueued, int *pDone,
+									 unsigned long long *pWorkerTicks,
+									 unsigned long long *pSnapTicks)
+{
+	if (pEnqueued) *pEnqueued = jkaSkinEnqueued;
+	if (pDone) *pDone = jkaSkinDone;
+	if (pWorkerTicks) *pWorkerTicks = jkaSkinWorkerTicks;
+	if (pSnapTicks) *pSnapTicks = jkaSkinSnapTicks;
+}
+#endif // __3DS__
+// ==== end M5B7 (second-core Ghoul2 skinning) ====
+
 /*
 ==============
 RB_SurfaceGhoul
@@ -3114,73 +3657,23 @@ void RB_SurfaceGhoul( CRenderableSurface *surf )
 	// is off or a surface references more bones than the pointer cache holds.
 	const int jkaSkinSlot = jkaG2SlotForCache(surf->boneCache);
 	const unsigned long long jkaSkinT0 = svcGetSystemTick();
-	if (JKA_G2SkinOptEnabled() && surface->numBoneReferences > 0 && surface->numBoneReferences <= 64)
+	/* M5B7: the second-core split gets first claim on the surface
+	 * (snapshot job — see the M5B7 block above RB_SurfaceGhoul).
+	 * When it declines (cvar off, no proven core, gore chain,
+	 * out-of-range bone refs) the surface falls through to the
+	 * exact pre-M5B7 paths below. */
+	const int jkaSplitTaken = JKA_M5B7_TrySplit(surf, bones, piBoneReferences, surface->numBoneReferences, v, pTexCoords, numVerts, baseVertex);
+	if (jkaSplitTaken)
+	{
+	}
+	else if (JKA_G2SkinOptEnabled() && surface->numBoneReferences > 0 && surface->numBoneReferences <= 64)
 	{
 		const mdxaBone_t *jkaBonePtrs[64];
 		for (k = 0; k < surface->numBoneReferences; k++)
 		{
 			jkaBonePtrs[k] = &bones->EvalRender(piBoneReferences[k]);
 		}
-		for ( j = 0; j < numVerts; j++, baseVertex++, v++ )
-		{
-			const int iNumWeights = G2_GetVertWeights( v );
-			const mdxaBone_t *jkaBone = jkaBonePtrs[G2_GetVertBoneIndex( v, 0 )];
-
-			tess.normal[baseVertex][0] = DotProduct( jkaBone->matrix[0], v->normal );
-			tess.normal[baseVertex][1] = DotProduct( jkaBone->matrix[1], v->normal );
-			tess.normal[baseVertex][2] = DotProduct( jkaBone->matrix[2], v->normal );
-
-			if (iNumWeights == 1)
-			{
-				tess.xyz[baseVertex][0] = ( DotProduct( jkaBone->matrix[0], v->vertCoords ) + jkaBone->matrix[0][3] );
-				tess.xyz[baseVertex][1] = ( DotProduct( jkaBone->matrix[1], v->vertCoords ) + jkaBone->matrix[1][3] );
-				tess.xyz[baseVertex][2] = ( DotProduct( jkaBone->matrix[2], v->vertCoords ) + jkaBone->matrix[2][3] );
-			}
-			else
-			{
-				float jkaW = G2_GetVertBoneWeightNotSlow( v, 0 );
-				if (iNumWeights == 2)
-				{
-					const mdxaBone_t *jkaBone2 = jkaBonePtrs[G2_GetVertBoneIndex( v, 1 )];
-					float jkaT1, jkaT2;
-					jkaT1 = ( DotProduct( jkaBone->matrix[0], v->vertCoords ) + jkaBone->matrix[0][3] );
-					jkaT2 = ( DotProduct( jkaBone2->matrix[0], v->vertCoords ) + jkaBone2->matrix[0][3] );
-					tess.xyz[baseVertex][0] = jkaW * (jkaT1 - jkaT2) + jkaT2;
-					jkaT1 = ( DotProduct( jkaBone->matrix[1], v->vertCoords ) + jkaBone->matrix[1][3] );
-					jkaT2 = ( DotProduct( jkaBone2->matrix[1], v->vertCoords ) + jkaBone2->matrix[1][3] );
-					tess.xyz[baseVertex][1] = jkaW * (jkaT1 - jkaT2) + jkaT2;
-					jkaT1 = ( DotProduct( jkaBone->matrix[2], v->vertCoords ) + jkaBone->matrix[2][3] );
-					jkaT2 = ( DotProduct( jkaBone2->matrix[2], v->vertCoords ) + jkaBone2->matrix[2][3] );
-					tess.xyz[baseVertex][2] = jkaW * (jkaT1 - jkaT2) + jkaT2;
-				}
-				else
-				{
-					float jkaTot;
-					const mdxaBone_t *jkaB = jkaBone;
-					tess.xyz[baseVertex][0] = jkaW * ( DotProduct( jkaB->matrix[0], v->vertCoords ) + jkaB->matrix[0][3] );
-					tess.xyz[baseVertex][1] = jkaW * ( DotProduct( jkaB->matrix[1], v->vertCoords ) + jkaB->matrix[1][3] );
-					tess.xyz[baseVertex][2] = jkaW * ( DotProduct( jkaB->matrix[2], v->vertCoords ) + jkaB->matrix[2][3] );
-					jkaTot = jkaW;
-					for (k = 1; k < iNumWeights - 1; k++)
-					{
-						jkaB = jkaBonePtrs[G2_GetVertBoneIndex( v, k )];
-						jkaW = G2_GetVertBoneWeightNotSlow( v, k );
-						jkaTot += jkaW;
-						tess.xyz[baseVertex][0] += jkaW * ( DotProduct( jkaB->matrix[0], v->vertCoords ) + jkaB->matrix[0][3] );
-						tess.xyz[baseVertex][1] += jkaW * ( DotProduct( jkaB->matrix[1], v->vertCoords ) + jkaB->matrix[1][3] );
-						tess.xyz[baseVertex][2] += jkaW * ( DotProduct( jkaB->matrix[2], v->vertCoords ) + jkaB->matrix[2][3] );
-					}
-					jkaB = jkaBonePtrs[G2_GetVertBoneIndex( v, k )];
-					jkaW = 1.0f - jkaTot;
-					tess.xyz[baseVertex][0] += jkaW * ( DotProduct( jkaB->matrix[0], v->vertCoords ) + jkaB->matrix[0][3] );
-					tess.xyz[baseVertex][1] += jkaW * ( DotProduct( jkaB->matrix[1], v->vertCoords ) + jkaB->matrix[1][3] );
-					tess.xyz[baseVertex][2] += jkaW * ( DotProduct( jkaB->matrix[2], v->vertCoords ) + jkaB->matrix[2][3] );
-				}
-			}
-
-			tess.texCoords[baseVertex][0][0] = pTexCoords[j].texCoords[0];
-			tess.texCoords[baseVertex][0][1] = pTexCoords[j].texCoords[1];
-		}
+		JKA_SkinLoopOpt(jkaBonePtrs, v, pTexCoords, numVerts, &tess.xyz[baseVertex], &tess.normal[baseVertex], &tess.texCoords[baseVertex]);
 	}
 	else
 	{
@@ -3283,6 +3776,13 @@ void RB_SurfaceGhoul( CRenderableSurface *surf )
 	{
 		jkaG2SkinTicks[jkaSkinSlot] += svcGetSystemTick() - jkaSkinT0;
 		jkaG2SkinVerts[jkaSkinSlot] += numVerts;
+	}
+	if (!jkaSplitTaken)
+	{
+		/* M5B7: SKINFRAME/SKINVERIFY bookkeeping for the serial
+		 * paths (tess.numVertexes is still this surface's base —
+		 * it advances after the gore block below). */
+		JKA_M5B7_AfterSerial(bones, piBoneReferences, surface->numBoneReferences, v, pTexCoords, numVerts, tess.numVertexes);
 	}
 	// ==== end M3 PATCH 04 (skin timing + optimised path) ====
 #endif

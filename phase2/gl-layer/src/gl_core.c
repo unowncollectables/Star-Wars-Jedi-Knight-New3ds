@@ -37,6 +37,7 @@
  */
 #include "jka_gl_internal.h"
 #include "jka_gl_platform.h"
+#include "jka_witness.h" /* M5B12: THE WITNESS backend stamps (6-12) */
 
 #ifndef JKA_GL_NO_BACKEND
 #include <3ds.h>
@@ -162,6 +163,7 @@ int jkaGL_PlatformInit(void)
 
 void jkaGL_PlatformBeginFrame(void)
 {
+    JKWitnessStamp(JK_WP_BEGINFRAME); /* M5B12 witness wp 6 */
     jkaBackend_BeginFrame();
     if (jkaPendingClear)
     {
@@ -201,6 +203,18 @@ volatile int jkaGlSubmitClass = 0;
  * reads them as since-boot totals. */
 volatile unsigned int jkaPreviewSubmits = 0;
 volatile unsigned int jkaPreviewVerts = 0;
+
+/* M5B14 Lane D — bottom-screen UI seam state (see jka_gl_platform.h).
+ * The hook/dirty registrations live here (shared section) so the
+ * NO_BACKEND host build links them too; the bottom target itself
+ * and the present-path invocation live in the C3D backend below. */
+static jkaGLBottomDrawHook jkaBottomHook = NULL;
+static jkaGLBottomDirtyFn  jkaBottomDirtyFn = NULL;
+static int                 jkaPreviewSeenFlag = 0;
+
+void jkaGL_SetBottomDrawHook(jkaGLBottomDrawHook fn) { jkaBottomHook = fn; }
+void jkaGL_SetBottomDirtyFn(jkaGLBottomDirtyFn fn) { jkaBottomDirtyFn = fn; }
+int jkaGLDebugPreviewSeen(void) { return jkaPreviewSeenFlag; }
 
 void jkaGLDebugPreviewDraws(unsigned *submits, unsigned *verts)
 {
@@ -256,6 +270,19 @@ void jkaGLDebugResetSubmitStats(void)
      GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO))
 
 static C3D_RenderTarget *jkaTarget = NULL;
+/* M5B14 Lane D: the bottom-screen target (320x240 -> GFX_BOTTOM),
+ * created beside the top target; NULL when creation failed (the UI
+ * module stays inert — never a boot blocker, impl spec §3.2). */
+static C3D_RenderTarget *jkaBottomTarget = NULL;
+/* M5B14 integration fix (gate finding): set while the bottom
+ * hook draws. The bottom UI's own quad submits under a
+ * 320x240 viewport through jkaSubmitInternal and would
+ * otherwise trip the PREVIEWDRAW census below — poisoning
+ * the CREATION discriminator (jkaGLDebugPreviewSeen) with
+ * the UI's own draws. Excluding the hook's submits restores
+ * the census's pre-M5B14 semantics exactly: engine submits
+ * only (there was no bottom target before this rung). */
+static int jkaBottomDrawing = 0;
 static DVLB_s           *jkaDvlb = NULL;
 static shaderProgram_s   jkaProgram;
 static int               jkaULocMvp = -1;
@@ -323,6 +350,16 @@ int jkaBackend_Init(void)
     { jkaGL_Log("jkaGL: C3D_RenderTargetCreate failed"); C3D_Fini(); return 0; }
     C3D_RenderTargetSetOutput(jkaTarget, GFX_TOP, GFX_LEFT, DISPLAY_TRANSFER_FLAGS);
 
+    /* M5B14 Lane D: bottom target beside the top target (citro3d's
+     * (height, width) order, matching the top call). Depth/stencil
+     * mirrors the top format though the UI never uses it. Failure
+     * is logged once and the UI stays inert; init still succeeds. */
+    jkaBottomTarget = C3D_RenderTargetCreate(JKA_SCREEN_H, 320, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
+    if (!jkaBottomTarget)
+        jkaGL_Log("jkaGL: bottom target create failed - bottom UI disabled");
+    else
+        C3D_RenderTargetSetOutput(jkaBottomTarget, GFX_BOTTOM, GFX_LEFT, DISPLAY_TRANSFER_FLAGS);
+
     jkaDvlb = DVLB_ParseFile((u32*)vshader_shbin, vshader_shbin_size);
     if (!jkaDvlb)
     { jkaGL_Log("jkaGL: DVLB_ParseFile failed"); return 0; }
@@ -365,11 +402,48 @@ void jkaBackend_Shutdown(void)
 {
     if (jkaVBuf) { linearFree(jkaVBuf); jkaVBuf = NULL; }
     if (jkaIBuf) { linearFree(jkaIBuf); jkaIBuf = NULL; }
+    /* M5B14 Lane D: bottom target rides the existing shutdown ladder
+     * in its existing order (skipped whole on the parked exit with
+     * the rest of the ladder — registry class 44). */
+    if (jkaBottomTarget) { C3D_RenderTargetDelete(jkaBottomTarget); jkaBottomTarget = NULL; }
     if (jkaTarget) { C3D_RenderTargetDelete(jkaTarget); jkaTarget = NULL; }
     shaderProgramFree(&jkaProgram);
     if (jkaDvlb) { DVLB_Free(jkaDvlb); jkaDvlb = NULL; }
     C3D_Fini();
     jkaInFrame = 0;
+}
+
+/* M5B14 Lane G, optimisation #1(a) (ingame-perf-plan §4.1a /
+ * present-path-research §5): the SYNCDRAW->async FrameBegin A/B.
+ * Default 0 = shipped behaviour (C3D_FRAME_SYNCDRAW). When set,
+ * the begin tries C3D_FRAME_NONBLOCK; a busy return falls back
+ * to SYNCDRAW so a frame always opens, and the miss is counted —
+ * the FRAMET line carries async=/misses plus the GPU times, so
+ * one window falsifies it. ringFlush keeps SYNCDRAW (its fence
+ * semantics are required there, class 80 audit). */
+static int      jkaFrameBeginAsync = 0;
+static unsigned jkaFrameBeginAsyncMisses = 0;
+static float    jkaGpuDrawingMs = 0.0f, jkaGpuProcessingMs = 0.0f;
+void jkaGLDebugSetFrameBeginAsync(int on) { jkaFrameBeginAsync = on ? 1 : 0; }
+int jkaGLDebugFrameBeginAsync(unsigned *misses)
+{
+    if (misses) *misses = jkaFrameBeginAsyncMisses;
+    return jkaFrameBeginAsync;
+}
+void jkaGLDebugGpuTimes(float *drawingMs, float *processingMs)
+{
+    if (drawingMs) *drawingMs = jkaGpuDrawingMs;
+    if (processingMs) *processingMs = jkaGpuProcessingMs;
+}
+static int jkaBeginFrameRaw(void)
+{
+    if (jkaFrameBeginAsync)
+    {
+        if (C3D_FrameBegin(C3D_FRAME_NONBLOCK)) return 1;
+        jkaFrameBeginAsyncMisses++;
+        /* fall through to the shipped SYNCDRAW begin */
+    }
+    return C3D_FrameBegin(C3D_FRAME_SYNCDRAW) ? 1 : 0;
 }
 
 void jkaBackend_BeginFrame(void)
@@ -386,7 +460,7 @@ void jkaBackend_BeginFrame(void)
      * now get a well-defined no-op; the double-begin itself is
      * removed in sys_3ds_window.cpp. */
     if (jkaInFrame) return; /* a frame is already open: nothing to do */
-    if (!C3D_FrameBegin(C3D_FRAME_SYNCDRAW))
+    if (!jkaBeginFrameRaw())
     {
         /* citro3d says a frame IS in progress although jkaInFrame was
          * 0 — the two frame states have desynced. Do not pretend a
@@ -394,6 +468,7 @@ void jkaBackend_BeginFrame(void)
          * the frame that demonstrably exists and log it (once), so
          * the desync is evidence, not a silent Sam-shaped trap. */
         JKA_LOG_ONCE("jkaGL: C3D_FrameBegin returned FALSE with no frame open in the layer — frame-state desync; re-syncing to citro3d's open frame (class 13)");
+        jkaGpuDrawingMs = C3D_GetDrawingTime(); jkaGpuProcessingMs = C3D_GetProcessingTime(); /* M5B14: previous frame fenced by the begin */
         C3D_FrameDrawOn(jkaTarget);
         jkaTexFrameTick(); /* M4-5: age the retired GPU-object/stage list */
         jkaInFrame = 1;
@@ -403,6 +478,7 @@ void jkaBackend_BeginFrame(void)
         jkaICursor = 0;
         return;
     }
+    jkaGpuDrawingMs = C3D_GetDrawingTime(); jkaGpuProcessingMs = C3D_GetProcessingTime(); /* M5B14: previous frame fenced by the begin */
     C3D_FrameDrawOn(jkaTarget);
     jkaTexFrameTick(); /* M4-5: age the retired GPU-object/stage list */
     jkaInFrame = 1;
@@ -415,11 +491,28 @@ void jkaBackend_BeginFrame(void)
 
 void jkaBackend_Present(int eye)
 {
+    JKWitnessStamp(JK_WP_ENDFRAME); /* M5B12 witness wp 12 */
     if (eye != 0)
         JKA_LOG_ONCE("jkaGL: Present(eye=%d) — Spike A is mono; rendering eye 0 only (scope R6)", eye);
     if (!jkaInFrame) return;
     /* M4-7: the M4-6 sentinel present hook that ran here is deleted
      * with the sentinel section (gl_texture.c). */
+    /* M5B14 Lane D: bottom-screen draw hook — inside THIS already-
+     * open frame, before frame close, only when the UI reports
+     * transfer-dirty. Target switches are not waits; this site adds
+     * no FrameBegin/FrameEnd/FrameSync/queue-wait of its own (the
+     * FrameEnd below is the renderer's own, pre-existing). If no
+     * frame is open the hook never fires (the early return above)
+     * and the UI keeps its dirty flag (impl spec §3.3, kit §7.3). */
+    if (jkaBottomTarget && jkaBottomHook && jkaBottomDirtyFn && jkaBottomDirtyFn())
+    {
+        C3D_FrameDrawOn(jkaBottomTarget);
+        jkaBottomDrawing = 1;
+        jkaBottomHook();
+        jkaBottomDrawing = 0;
+        C3D_FrameDrawOn(jkaTarget);
+        jkaEmittedValid = GL_FALSE; /* borrowed state: re-emit next submit */
+    }
     C3D_FrameEnd(0);
     jkaInFrame = 0;
     jkaFrames++;
@@ -427,6 +520,9 @@ void jkaBackend_Present(int eye)
 
 int jkaBackend_InFrame(void) { return jkaInFrame; }
 unsigned jkaBackend_FrameCount(void) { return jkaFrames; }
+
+/* M5B14 Lane D: bottom target readiness for the UI module. */
+int jkaGL_BottomTargetReady(void) { return jkaBottomTarget != NULL; }
 
 void jkaBackend_Finish(void)
 {
@@ -451,10 +547,81 @@ void jkaBackend_Clear(GLbitfield mask)
      * stencil in the low 8 (PICA200 DEPTH24_STENCIL8 layout). */
     depthWord = ((u32)((1.0 - jkaState.clearDepth) * 16777215.0) << 8) |
                 (u32)(jkaState.clearStencil & 0xFF);
+#ifdef JK_GATE_PREVIEWCLIP
+    if (mask & GL_DEPTH_BUFFER_BIT)
+        jkaGL_Log("jkaGL PVCLR mask=%x vp=%d,%d %dx%d scis=%d clearDepth=%.3f word=%08x",
+                  (unsigned)mask,
+                  jkaState.viewport[0], jkaState.viewport[1],
+                  jkaState.viewport[2], jkaState.viewport[3],
+                  (int)jkaState.scissorTest, (float)jkaState.clearDepth,
+                  (unsigned)depthWord);
+#endif
     C3D_RenderTargetClear(jkaTarget, bits,
                           packRGBA8(jkaState.clearColor[0], jkaState.clearColor[1],
                                     jkaState.clearColor[2], jkaState.clearColor[3]),
                           depthWord);
+
+    /* M5B9 sub-rect depth clear, in-queue (phase2/m5-9-impl.md):
+     * the character-preview view clears depth with a sub-rect
+     * viewport active. The GX memory fill above is issued on the
+     * GX queue while draws accumulate in citro3d's render queue;
+     * in the Azahar gate the fill's effect was not visible to the
+     * preview scene's draws — the model depth-tested against its
+     * own previous frames and only a sliver survived (the same
+     * draws render whole with the depth test killed). Belt and
+     * braces: for a depth clear issued under a sub-rect viewport,
+     * ALSO clear depth through the rasterizer itself — a
+     * fullscreen far-plane triangle, color-masked off, depth func
+     * ALWAYS — submitted in-queue, in order, on any backend. Full
+     * views keep the fill alone (proven path). Cost: one
+     * depth-only fullscreen pass per sub-rect view clear. */
+    if ((bits & C3D_CLEAR_DEPTH) &&
+        (jkaState.viewport[0] != 0 || jkaState.viewport[1] != 0 ||
+         jkaState.viewport[2] < 400 || jkaState.viewport[3] < 240))
+    {
+        const GLint saveVp[4] = { jkaState.viewport[0], jkaState.viewport[1],
+                                  jkaState.viewport[2], jkaState.viewport[3] };
+        const GLint saveSc[4] = { jkaState.scissor[0], jkaState.scissor[1],
+                                  jkaState.scissor[2], jkaState.scissor[3] };
+        const GLboolean saveScis = jkaState.scissorTest;
+        const GLboolean saveCM[4] = { jkaState.colorMask[0], jkaState.colorMask[1],
+                                      jkaState.colorMask[2], jkaState.colorMask[3] };
+        const GLboolean saveDT = jkaState.depthTest, saveDM = jkaState.depthMask;
+        const GLenum saveDF = jkaState.depthFunc;
+        const GLboolean saveBlend = jkaState.blend, saveCull = jkaState.cullFace;
+        const GLdouble saveDN = jkaState.depthNear, saveDFar = jkaState.depthFar;
+        static const JkaVertex tri[3] = {
+            { { -1.0f,  1.0f, 1.0f }, { 1, 1, 1, 1 }, { { 0, 0 }, { 0, 0 } } },
+            { { -1.0f, -3.0f, 1.0f }, { 1, 1, 1, 1 }, { { 0, 0 }, { 0, 0 } } },
+            { {  3.0f,  1.0f, 1.0f }, { 1, 1, 1, 1 }, { { 0, 0 }, { 0, 0 } } },
+        };
+        jkaState.viewport[0] = 0; jkaState.viewport[1] = 0;
+        jkaState.viewport[2] = 400; jkaState.viewport[3] = 240;
+        jkaState.scissorTest = GL_FALSE;
+        jkaState.colorMask[0] = jkaState.colorMask[1] =
+        jkaState.colorMask[2] = jkaState.colorMask[3] = GL_FALSE;
+        jkaState.depthTest = GL_TRUE; jkaState.depthMask = GL_TRUE;
+        jkaState.depthFunc = GL_ALWAYS;
+        jkaState.blend = GL_FALSE; jkaState.cullFace = GL_FALSE;
+        jkaState.depthNear = 0.0; jkaState.depthFar = 1.0;
+        jkaGLMatrixMode(GL_PROJECTION); jkaGLPushMatrix(); jkaGLLoadIdentity();
+        jkaGLMatrixMode(GL_MODELVIEW);  jkaGLPushMatrix(); jkaGLLoadIdentity();
+        jkaBackend_Submit(tri, 3);
+        jkaGLMatrixMode(GL_PROJECTION); jkaGLPopMatrix();
+        jkaGLMatrixMode(GL_MODELVIEW);  jkaGLPopMatrix();
+        jkaState.viewport[0] = saveVp[0]; jkaState.viewport[1] = saveVp[1];
+        jkaState.viewport[2] = saveVp[2]; jkaState.viewport[3] = saveVp[3];
+        jkaState.scissor[0] = saveSc[0]; jkaState.scissor[1] = saveSc[1];
+        jkaState.scissor[2] = saveSc[2]; jkaState.scissor[3] = saveSc[3];
+        jkaState.scissorTest = saveScis;
+        jkaState.colorMask[0] = saveCM[0]; jkaState.colorMask[1] = saveCM[1];
+        jkaState.colorMask[2] = saveCM[2]; jkaState.colorMask[3] = saveCM[3];
+        jkaState.depthTest = saveDT; jkaState.depthMask = saveDM;
+        jkaState.depthFunc = saveDF;
+        jkaState.blend = saveBlend; jkaState.cullFace = saveCull;
+        jkaState.depthNear = saveDN; jkaState.depthFar = saveDFar;
+        JKA_LOG_ONCE("jkaGL M5B17 sub-rect depth clear: in-queue far triangle issued alongside the GX fill");
+    }
 }
 
 /* --- enum mapping ------------------------------------------------- */
@@ -621,6 +788,93 @@ static void fogEmit(void)
     C3D_FogLutBind(&jkaFogLut);
 }
 
+/* --- M5B14 D3 STATECHK (backdrop-floorhunt-prep §2) ----------------
+ * Log-only emitted-state witness: after emitState hands state to
+ * citro3d for a submit, the submit path classifies the submit
+ * (backdrop = unit 0 bound to the cinematic texture; ui = first
+ * later submit in the same frame bound to a different texture)
+ * and logs the per-unit values verbatim. Auto-arms once per run
+ * when the cinematic reaches 10 applied subs; captures 3 frames
+ * per arm, then disarms. jkaGLDebugSetStateChk re-arms. The hook
+ * reads state only — it writes nothing. */
+static unsigned jkaStateChkTevFnv[2] = { 0, 0 };
+static unsigned jkaStateChkFnv(const void *p, size_t n)
+{
+    const unsigned char *b = (const unsigned char *)p;
+    unsigned h = 2166136261u; size_t i;
+    for (i = 0; i < n; i++) { h ^= b[i]; h *= 16777619u; }
+    return h;
+}
+static int      jkaStateChkArmed = 0;      /* capturing */
+static int      jkaStateChkArmReq = 0;     /* re-arm requested */
+static int      jkaStateChkFramesLeft = 0;
+static int      jkaStateChkAutoArmed = 0;  /* the once-per-run auto-arm spent */
+static unsigned jkaStateChkFrame = 0;      /* jkaFrames at last backdrop line */
+static int      jkaStateChkUiDone = 0;     /* ui line already logged for jkaStateChkFrame */
+void jkaGLDebugSetStateChk(int on)
+{
+    if (on) { jkaStateChkArmReq = 1; jkaStateChkArmed = 0; }
+    else jkaStateChkArmed = 0;
+}
+static void stateChkMaybeArm(void)
+{
+    if (jkaStateChkArmed) return;
+    if (jkaStateChkArmReq ||
+        (!jkaStateChkAutoArmed && jkaGLDebugCinTexName() &&
+         jkaGLDebugTexSubApplied() >= 10))
+    {
+        jkaStateChkArmReq = 0;
+        jkaStateChkAutoArmed = 1;
+        jkaStateChkArmed = 1;
+        jkaStateChkFramesLeft = 3;
+        jkaStateChkUiDone = 1; /* no ui line until a backdrop line opens a frame */
+        jkaGL_Log("jkaGL M5B17 STATECHK attr v2=float2 v3=float2 perm=0x3210 (init-fixed control)");
+    }
+}
+static void stateChkLog(const char *kind)
+{
+    unsigned tex[2]; int en[2], img[2], fmt[2], maxlvl[2]; unsigned param[2];
+    int u;
+    for (u = 0; u < 2; u++)
+    {
+        C3D_Tex *ct = (C3D_Tex *)jkaTexBoundC3D(u);
+        tex[u] = jkaTexDebugBoundName(u);
+        en[u] = jkaState.tex2d[u] ? 1 : 0;
+        img[u] = jkaTexBoundHasImage(u);
+        fmt[u] = ct ? (int)ct->fmt : -1;
+        param[u] = ct ? ct->param : 0;
+        maxlvl[u] = ct ? (int)ct->maxLevel : -1;
+    }
+    jkaGL_Log("jkaGL M5B17 STATECHK draw=%s frame=%u u0 tex=%u en=%d img=%d fmt=%d param=%08x maxlvl=%d mode=0x%x u1 tex=%u en=%d img=%d fmt=%d param=%08x maxlvl=%d mode=0x%x tev=%08x/%08x",
+              kind, jkaFrames,
+              tex[0], en[0], img[0], fmt[0], param[0], maxlvl[0], (unsigned)jkaState.texEnvMode[0],
+              tex[1], en[1], img[1], fmt[1], param[1], maxlvl[1], (unsigned)jkaState.texEnvMode[1],
+              jkaStateChkTevFnv[0], jkaStateChkTevFnv[1]);
+}
+static void stateChkAfterEmit(void)
+{
+    unsigned cin, bound0;
+    stateChkMaybeArm();
+    if (!jkaStateChkArmed) return;
+    cin = jkaGLDebugCinTexName();
+    if (!cin) return;
+    bound0 = jkaTexDebugBoundName(0);
+    if (bound0 == cin)
+    {
+        if (jkaStateChkFrame == jkaFrames && jkaStateChkUiDone == 0) return; /* second backdrop submit, same frame */
+        stateChkLog("backdrop");
+        jkaStateChkFrame = jkaFrames;
+        jkaStateChkUiDone = 0;
+    }
+    else if (!jkaStateChkUiDone && jkaStateChkFrame == jkaFrames &&
+             jkaState.tex2d[0] && bound0)
+    {
+        stateChkLog("ui");
+        jkaStateChkUiDone = 1;
+        if (--jkaStateChkFramesLeft <= 0) jkaStateChkArmed = 0;
+    }
+}
+
 /* --- TEV programming -------------------------------------------------- */
 static void tevStage(int stage, int unit)
 {
@@ -634,6 +888,7 @@ static void tevStage(int stage, int unit)
         /* Passthrough: stage outputs the previous value untouched. */
         C3D_TexEnvSrc(&env, C3D_Both, prevSrc, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
         C3D_TexEnvFunc(&env, C3D_Both, GPU_REPLACE);
+        jkaStateChkTevFnv[stage & 1] = jkaStateChkFnv(&env, sizeof(env)); /* M5B14 D3 witness */
         C3D_SetTexEnv(stage, &env);
         return;
     }
@@ -671,7 +926,53 @@ static void tevStage(int stage, int unit)
         C3D_TexEnvFunc(&env, C3D_Both, GPU_MODULATE);
         break;
     }
+    jkaStateChkTevFnv[stage & 1] = jkaStateChkFnv(&env, sizeof(env)); /* M5B14 D3 witness */
     C3D_SetTexEnv(stage, &env);
+}
+
+/* --- M5B9 sub-rect viewport fix (m5-9-impl.md) --------------------
+ * The tilt in jkaClipRows (clip.x = GL y row, clip.y = -(GL x row))
+ * maps a GL window point (wx, wy) to framebuffer (fx = wy,
+ * fy = JKA_SCREEN_W - wx). A GL viewport (x, y, w, h) therefore
+ * lands at fb rect (y, JKA_SCREEN_W - x - w, h, w) — an axes swap
+ * PLUS a reflection. The pre-M5B9 emission passed the pure swap
+ * (y, x, h, w); full-screen rects (x=0, w=JKA_SCREEN_W) coincide
+ * either way, so menus and the world view were always right and
+ * only sub-rect viewports broke (the character preview: PVCLIP
+ * measured its model rasterizing at fb y 288..341 against the
+ * pane's true fb y -8..178).
+ *
+ * The corrected fb origin can be NEGATIVE (creation: -8, because
+ * the 640x480-authored pane extends 8 px past the 400-wide
+ * screen), and passing that negative origin to C3D_SetViewport
+ * left the pane empty in the gate — the field does not take the
+ * two's-complement value usefully. So the mapping is split in
+ * two:
+ *   - emitState sets the C3D viewport to the fb rect INTERSECTED
+ *     with the framebuffer (all values in range, always valid),
+ *     which also clips fragments to the visible part of the pane;
+ *   - jkaClipRows folds the remaining offset into the clip rows:
+ *     clip.x' = A*clip.x + B*clip.w, clip.y' = C*clip.y + D*clip.w
+ *     with A = vh/iw, B = 2*(vy-ix)/iw - 1 + A,
+ *          C = vw/ih, D = 2*(JKA_SCREEN_W-vx-iy)/ih - 1 - C,
+ *     so GL NDC still maps onto the FULL fb rect, including its
+ *     off-screen part (whose fragments the viewport then clips).
+ * For a full-screen GL viewport the intersection is the whole
+ * frame and A=C=1, B=D=0 — the fold is the identity and behaviour
+ * is bit-identical to the pre-M5B9 layer. The scissor gets the
+ * same reflection (it previously carried the same pure swap). */
+static void jkaFbRect(const GLint r[4], int *ix, int *iy, int *iw, int *ih)
+{
+    int fx0 = r[1];
+    int fy0 = JKA_SCREEN_W - r[0] - r[2];
+    int fx1 = fx0 + r[3];
+    int fy1 = fy0 + r[2];
+    int x0 = fx0 < 0 ? 0 : fx0, y0 = fy0 < 0 ? 0 : fy0;
+    int x1 = fx1 > JKA_SCREEN_H ? JKA_SCREEN_H : fx1;
+    int y1 = fy1 > JKA_SCREEN_W ? JKA_SCREEN_W : fy1;
+    *ix = x0; *iy = y0;
+    *iw = x1 - x0 > 0 ? x1 - x0 : 0;
+    *ih = y1 - y0 > 0 ? y1 - y0 : 0;
 }
 
 /* --- state emission --------------------------------------------------- */
@@ -680,14 +981,27 @@ static void tevStage(int stage, int unit)
 static void emitState(const GLenum *stOps, int cullOverride)
 {
     int u;
-    /* viewport: GL (x,y,w,h) bottom-left -> framebuffer coords (axes swapped by the tilt) */
-    C3D_SetViewport((u32)jkaState.viewport[1], (u32)jkaState.viewport[0],
-                    (u32)jkaState.viewport[3], (u32)jkaState.viewport[2]);
+    /* viewport: the GL viewport's framebuffer rect, intersected
+     * with the frame (see the M5B9 note above); jkaClipRows folds
+     * the clip rows to match. */
+    {
+        int ix, iy, iw, ih;
+        jkaFbRect(jkaState.viewport, &ix, &iy, &iw, &ih);
+        C3D_SetViewport((u32)ix, (u32)iy, (u32)iw, (u32)ih);
+    }
     if (jkaState.scissorTest)
-        C3D_SetScissor(GPU_SCISSOR_NORMAL,
-                       (u32)jkaState.scissor[1], (u32)jkaState.scissor[0],
-                       (u32)(jkaState.scissor[1] + jkaState.scissor[3]),
-                       (u32)(jkaState.scissor[0] + jkaState.scissor[2]));
+    {
+        int sx, sy, sw, sh;
+        jkaFbRect(jkaState.scissor, &sx, &sy, &sw, &sh);
+        if (sw > 0 && sh > 0)
+            C3D_SetScissor(GPU_SCISSOR_NORMAL,
+                           (u32)sx, (u32)sy, (u32)(sx + sw), (u32)(sy + sh));
+        else
+        {
+            JKA_LOG_ONCE("jkaGL: scissor rect fully off-screen; scissor disabled for this state");
+            C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+        }
+    }
     else
         C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
 
@@ -795,6 +1109,32 @@ static void jkaClipRows(const GLfloat m[16], float rows[4][4])
     {
         rows[0][j] = r[1][j];
         rows[1][j] = -r[0][j];
+    }
+    /* M5B9 viewport fold (see the note at jkaFbRect): emitState
+     * sets the C3D viewport to the GL viewport's framebuffer rect
+     * intersected with the frame; fold the clip x/y rows so GL
+     * NDC maps onto the FULL fb rect through that intersection.
+     * Identity for full-screen viewports. Uses r[3] (the raw w
+     * row) — rows[3] is not yet written at this point. */
+    {
+        const GLint *vp = jkaState.viewport;
+        if (vp[2] > 0 && vp[3] > 0)
+        {
+            int ix, iy, iw, ih;
+            jkaFbRect(vp, &ix, &iy, &iw, &ih);
+            if (iw > 0 && ih > 0)
+            {
+                const float A = (float)vp[3] / (float)iw;
+                const float B = 2.0f * (float)(vp[1] - ix) / (float)iw - 1.0f + A;
+                const float C = (float)vp[2] / (float)ih;
+                const float D = 2.0f * (float)(JKA_SCREEN_W - vp[0] - iy) / (float)ih - 1.0f - C;
+                for (j = 0; j < 4; j++)
+                {
+                    rows[0][j] = A * rows[0][j] + B * r[3][j];
+                    rows[1][j] = C * rows[1][j] + D * r[3][j];
+                }
+            }
+        }
     }
     a = (float)((jkaState.depthFar - jkaState.depthNear) * 0.5);
     b = (float)(-(jkaState.depthNear + jkaState.depthFar) * 0.5);
@@ -1109,6 +1449,86 @@ static void census2LogSubmit(const JkaVertex *verts, int count, int censusVerts)
     }
 }
 
+#ifdef JK_GATE_PREVIEWCLIP
+/* --- M5B9 PVCLIP (gate twin only, NEVER defined in a ship build) ---
+ * The character-preview investigation (hardware-verdict-m5-5.md §7b):
+ * preview-class submits (sub-rect viewport) reach the layer with
+ * verts > 0 yet the pane presents empty. For the first 24 preview
+ * submits this logs, per submit: the GL state viewport + scissor,
+ * the verts' RAW GL NDC bounds (the untilted MVP applied directly —
+ * the engine-side truth), the TILTED NDC bounds (jkaClipRows — what
+ * the GPU actually rasterizes), and the framebuffer rect the tilted
+ * bounds land in under (a) emitState's current C3D viewport mapping
+ * fbCur and (b) the reflection-corrected mapping fbFix derived in
+ * m5-9-impl.md. The pane's true framebuffer rect for the creation
+ * viewport (222,29,186,169) is fx in [29,198], fy in [-8,178]
+ * (fy = 400 - wx over the pane's GL x range). If rawNDC is sane
+ * and fbCur misses that rect while fbFix hits it, the viewport
+ * mapping is convicted; if rawNDC itself is squashed, the fault is
+ * engine-side. */
+static int jkaPvClipLeft = 24;
+static int jkaPvClipIdx = 0;
+
+static void pvClipLogSubmit(const JkaVertex *verts, int count)
+{
+    GLfloat m[16];
+    float rows[4][4];
+    float gx0 = 1e30f, gy0 = 1e30f, gz0 = 1e30f, gx1 = -1e30f, gy1 = -1e30f, gz1 = -1e30f;
+    float tx0 = 1e30f, ty0 = 1e30f, tx1 = -1e30f, ty1 = -1e30f;
+    int i, any = 0;
+    const int vx = jkaState.viewport[0], vy = jkaState.viewport[1];
+    const int vw = jkaState.viewport[2], vh = jkaState.viewport[3];
+    jkaMtxGetMVP(m);
+    jkaClipRows(m, rows);
+    for (i = 0; i < count; i++)
+    {
+        const float *p = verts[i].pos;
+        float rx = m[0]*p[0] + m[4]*p[1] + m[8]*p[2]  + m[12];
+        float ry = m[1]*p[0] + m[5]*p[1] + m[9]*p[2]  + m[13];
+        float rz = m[2]*p[0] + m[6]*p[1] + m[10]*p[2] + m[14];
+        float rw = m[3]*p[0] + m[7]*p[1] + m[11]*p[2] + m[15];
+        float cx = rows[0][0]*p[0] + rows[0][1]*p[1] + rows[0][2]*p[2] + rows[0][3];
+        float cy = rows[1][0]*p[0] + rows[1][1]*p[1] + rows[1][2]*p[2] + rows[1][3];
+        if (rw <= 0.0f) continue;
+        rx /= rw; ry /= rw; rz /= rw;
+        cx /= rw; cy /= rw;
+        if (rx < gx0) gx0 = rx; if (rx > gx1) gx1 = rx;
+        if (ry < gy0) gy0 = ry; if (ry > gy1) gy1 = ry;
+        if (rz < gz0) gz0 = rz; if (rz > gz1) gz1 = rz;
+        if (cx < tx0) tx0 = cx; if (cx > tx1) tx1 = cx;
+        if (cy < ty0) ty0 = cy; if (cy > ty1) ty1 = cy;
+        any = 1;
+    }
+    if (!any) { gx0 = gy0 = gz0 = gx1 = gy1 = gz1 = tx0 = ty0 = tx1 = ty1 = 0.0f; }
+    /* fb rect under a C3D viewport (cvx,cvy,cvw,cvh):
+     * fx = cvx + (tx+1)/2*cvw, fy = cvy + (ty+1)/2*cvh.
+     * fbFold: the rows jkaClipRows NOW returns include the M5B9
+     * fold, so tx/ty above are already folded; fbFold maps them
+     * through the intersected viewport emitState will set — the
+     * rect the GPU should actually paint. */
+    {
+        int ix, iy, iw, ih;
+        jkaFbRect(jkaState.viewport, &ix, &iy, &iw, &ih);
+        jkaGL_Log("jkaGL PVCLIPF #%d fbIsect=(%d,%d %dx%d) fbFold=(%.0f,%.0f)-(%.0f,%.0f)",
+                  jkaPvClipIdx, ix, iy, iw, ih,
+                  ix + (tx0 + 1.0f) * 0.5f * iw, iy + (ty0 + 1.0f) * 0.5f * ih,
+                  ix + (tx1 + 1.0f) * 0.5f * iw, iy + (ty1 + 1.0f) * 0.5f * ih);
+    }
+    jkaGL_Log("jkaGL PVCLIP #%d vp=%d,%d %dx%d scis=%d,%d,%d %dx%d rawNDC x=[%.3f,%.3f] y=[%.3f,%.3f] z=[%.3f,%.3f] tiltNDC x=[%.3f,%.3f] y=[%.3f,%.3f] fbCur=(%.0f,%.0f)-(%.0f,%.0f) fbFix=(%.0f,%.0f)-(%.0f,%.0f)",
+              jkaPvClipIdx, vx, vy, vw, vh,
+              (int)jkaState.scissorTest,
+              jkaState.scissor[0], jkaState.scissor[1], jkaState.scissor[2], jkaState.scissor[3],
+              gx0, gx1, gy0, gy1, gz0, gz1, tx0, tx1, ty0, ty1,
+              vy + (tx0 + 1.0f) * 0.5f * vh, vx + (ty0 + 1.0f) * 0.5f * vw,
+              vy + (tx1 + 1.0f) * 0.5f * vh, vx + (ty1 + 1.0f) * 0.5f * vw,
+              vy + (tx0 + 1.0f) * 0.5f * vh, (400 - vx - vw) + (ty0 + 1.0f) * 0.5f * vw,
+              vy + (tx1 + 1.0f) * 0.5f * vh, (400 - vx - vw) + (ty1 + 1.0f) * 0.5f * vw);
+    jkaPvClipIdx++;
+    if (--jkaPvClipLeft <= 0)
+        jkaGL_Log("jkaGL PVCLIP DONE submits=%d", jkaPvClipIdx);
+}
+#endif /* JK_GATE_PREVIEWCLIP */
+
 /* --- floor hunt readback arm (Build 15) ---------------------------
  * jkaGLDebugArmFloorLog() arms the FLOORLOG/TEXLIVE readback: the
  * next submissions binding a watched texture (2097 = the noisy
@@ -1184,7 +1604,9 @@ static int ptrInRingI(const unsigned short *p)
 
 static void ringFlush(const char *why)
 {
+    JKWitnessStamp(JK_WP_REWIND); /* M5B12 witness wp 9 */
     jkaRingFlushes++;
+    JKWitnessStamp(JK_WP_FENCE_IN); /* M5B12 witness wp 10 */
     if (jkaInFrame)
     {
         /* End the frame (submits the command list + target transfer)
@@ -1212,6 +1634,7 @@ static void ringFlush(const char *why)
         jkaGL_Log("jkaGL RING FLUSH #%u (%s, outside a frame): bare FrameSync fence (M5B4)",
                   jkaRingFlushes, why);
     }
+    JKWitnessStamp(JK_WP_FENCE_OUT); /* M5B12 witness wp 11 */
 }
 
 /* Reserve n slots at the vertex cursor, flushing + wrapping first
@@ -1281,6 +1704,20 @@ void jkaGLDebugRingStats(unsigned *vHigh, unsigned *iHigh, unsigned *flushes)
 {
     if (vHigh) *vHigh = jkaRingVHigh;
     if (iHigh) *iHigh = jkaRingIHigh;
+    if (flushes) *flushes = jkaRingFlushes;
+}
+
+/* M5B12 (THE WITNESS): the ring's current state for the
+ * sampler thread — plain loads of the cursors, no locking
+ * (the sampler tolerates a mid-submit read; the values are
+ * witnesses, not synchronization). */
+void jkaGLDebugWitnessRing(unsigned *stagedBytes, unsigned *ringOffBytes,
+                           unsigned *gxqNum, unsigned *gxqMax, unsigned *flushes)
+{
+    if (stagedBytes) *stagedBytes = jkaVCursor * (unsigned)sizeof(JkaVertex) + jkaICursor * 2u;
+    if (ringOffBytes) *ringOffBytes = jkaVCursor * (unsigned)sizeof(JkaVertex);
+    if (gxqNum) *gxqNum = jkaVCursor;
+    if (gxqMax) *gxqMax = JKA_VBUF_VERTS;
     if (flushes) *flushes = jkaRingFlushes;
 }
 
@@ -1410,6 +1847,7 @@ static void jkaSubmitEmitTimed(const GLenum *stOps, int cullOverride)
 {
     const u64 t0 = svcGetSystemTick();
     emitState(stOps, cullOverride);
+    stateChkAfterEmit(); /* M5B14 D3: log-only, reads the state emitState just handed to citro3d */
     jkaGlSubmitEmitTicks += svcGetSystemTick() - t0;
     floorLogCheck(1); /* Build 15: post re-assert FLOORLOG print */
     jkaGlEmitCount[jkaGlSubmitClass]++; /* one count per actual emitState call */
@@ -1442,6 +1880,7 @@ static void jkaSubmitInternal(const JkaVertex *verts, int count,
     int stateChanged, split;
     const int censusVerts = indices ? indexCount : count;
     if (!jkaInFrame || !verts || censusVerts <= 0) return;
+    JKWitnessStamp(JK_WP_SUBMIT); /* M5B12 witness wp 7: the layer's single submit choke point */
 
     if (jkaState.cullFace && jkaState.cullMode == GL_FRONT_AND_BACK)
     {
@@ -1476,18 +1915,46 @@ static void jkaSubmitInternal(const JkaVertex *verts, int count,
      * the gap is in emission/presentation. First 8 submits log
      * individually, then every 500th; totals ride the host's
      * periodic report via jkaGLDebugPreviewDraws. */
-    if (jkaState.viewport[0] != 0 || jkaState.viewport[1] != 0 ||
-        jkaState.viewport[2] < 400 || jkaState.viewport[3] < 240)
+    if (!jkaBottomDrawing &&
+        (jkaState.viewport[0] != 0 || jkaState.viewport[1] != 0 ||
+         jkaState.viewport[2] < 400 || jkaState.viewport[3] < 240))
     {
         jkaPreviewSubmits++;
         jkaPreviewVerts += (unsigned int)censusVerts;
+        jkaPreviewSeenFlag = 1; /* M5B14 Lane D: CREATION discriminator */
+#ifdef JK_GATE_PREVIEWCLIP
+        if (jkaPvClipLeft > 0) pvClipLogSubmit(verts, count); /* M5B9 gate twin only */
+        {
+            static int pvStateScene = -1;
+            if (pvStateScene != (int)jkaFrames) {
+                pvStateScene = (int)jkaFrames;
+                jkaGL_Log("jkaGL PVSTATE depthTest=%d depthMask=%d depthFunc=%x cull=%d cullMode=%x blend=%d",
+                          (int)jkaState.depthTest, (int)jkaState.depthMask,
+                          (unsigned)jkaState.depthFunc, (int)jkaState.cullFace,
+                          (unsigned)jkaState.cullMode, (int)jkaState.blend);
+            }
+        }
+#ifdef JK_GATE_PVDEPTH
+        if (!jkaProbeDepthKill) {
+            jkaProbeDepthKill = 1; /* M5B9 twin3: depth-kill for preview submits */
+            jkaGL_Log("jkaGL PVDEPTH armed (preview submit: depth test killed)");
+        }
+#endif
+#endif
         if (jkaPreviewSubmits <= 8 || (jkaPreviewSubmits % 500) == 0)
-            jkaGL_Log("jkaGL M5B5 PREVIEWDRAW #%u vp=%d,%d %dx%d class=%d verts=%d",
+            jkaGL_Log("jkaGL M5B17 PREVIEWDRAW #%u vp=%d,%d %dx%d class=%d verts=%d",
                       jkaPreviewSubmits,
                       jkaState.viewport[0], jkaState.viewport[1],
                       jkaState.viewport[2], jkaState.viewport[3],
                       jkaGlSubmitClass, censusVerts);
     }
+
+#if defined(JK_GATE_PREVIEWCLIP) && defined(JK_GATE_PVDEPTH)
+    else if (jkaProbeDepthKill) {
+        jkaProbeDepthKill = 0; /* non-preview submit: restore depth test */
+        jkaGL_Log("jkaGL PVDEPTH disarmed (non-preview submit)");
+    }
+#endif
 
     /* M4-4 arms D/C: per-frame ordinal (reset by BeginFrame), the
      * isolation drop, and the emit-everything override. The ordinal
@@ -1583,9 +2050,14 @@ static unsigned jkaFramesHost = 0;
 int jkaBackend_Init(void) { return 1; }
 void jkaBackend_Shutdown(void) { }
 void jkaBackend_BeginFrame(void) { jkaInFrameHost = 1; jkaEmittedValid = GL_FALSE; }
+void jkaGLDebugSetFrameBeginAsync(int on) { (void)on; }
+int jkaGLDebugFrameBeginAsync(unsigned *misses) { if (misses) *misses = 0; return 0; }
+void jkaGLDebugGpuTimes(float *d, float *pr) { if (d) *d = 0.0f; if (pr) *pr = 0.0f; }
+void jkaGLDebugSetStateChk(int on) { (void)on; }
 void jkaBackend_Present(int eye) { (void)eye; jkaInFrameHost = 0; jkaFramesHost++; }
 int jkaBackend_InFrame(void) { return jkaInFrameHost; }
 unsigned jkaBackend_FrameCount(void) { return jkaFramesHost; }
+int jkaGL_BottomTargetReady(void) { return 0; } /* host check build: no target */
 void jkaBackend_Finish(void) { }
 void jkaBackend_Clear(GLbitfield mask) { (void)mask; }
 void jkaBackend_Submit(const JkaVertex *verts, int count) { (void)verts; (void)count; }
@@ -1594,6 +2066,10 @@ JkaVertex *jkaBackend_DirectVerts(int vertCount) { (void)vertCount; return NULL;
 unsigned short *jkaBackend_DirectIndices(int indexCount) { (void)indexCount; return NULL; }
 void jkaGLDebugRingStats(unsigned *vHigh, unsigned *iHigh, unsigned *flushes)
 { if (vHigh) *vHigh = 0; if (iHigh) *iHigh = 0; if (flushes) *flushes = 0; }
+void jkaGLDebugWitnessRing(unsigned *stagedBytes, unsigned *ringOffBytes,
+                           unsigned *gxqNum, unsigned *gxqMax, unsigned *flushes)
+{ if (stagedBytes) *stagedBytes = 0; if (ringOffBytes) *ringOffBytes = 0;
+  if (gxqNum) *gxqNum = 0; if (gxqMax) *gxqMax = 0; if (flushes) *flushes = 0; }
 void jkaGLDebugArmClipLog(void) { }
 void jkaGLDebugArmStateLog(void) { }
 void jkaGLDebugArmCensus(int submits) { (void)submits; }

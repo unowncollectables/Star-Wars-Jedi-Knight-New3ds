@@ -5,7 +5,9 @@
  * M5 rung 1 — QUIET SCREENS (Nate, Dec 4, 2026): the bottom screen
  * is no longer a mirror of this log. HLog writes the SD file ONLY;
  * the full stream the crews read (LOADSTAGE, CENSUS, DEMOTECHK,
- * exit ladder, zone dumps) stays in m4boot.log byte-for-byte. The
+ * exit ladder, zone dumps) stays in the SD log byte-for-byte
+ * (m4boot.log through M5B6; the tag-named log from M5B7 on —
+ * see main.cpp's JKLogPath). The
  * bottom screen carries at most ONE live status line via HStatus
  * below, plus the loadscreen's positioned LOAD line during loads.
  * The scrolling console cost a full-screen scroll blit per line
@@ -23,8 +25,11 @@ void HLog(const char *fmt, ...);
 /* The GL layer's log hook signature (const char *line). */
 void HLogLayer(const char *line);
 /* The bottom screen's ONE live status line (current stage /
- * activity, e.g. "Loading academy5...", "Menu", "In game").
- * Redraws only when the text changes; never writes the SD log. */
+ * activity, e.g. "Loading...", "Main menu", "In game"). Redraws
+ * only when the text changes; never writes the SD log. M5B14: the
+ * sink is the spec UI's status strip (JKBtm_SetStatus) — the
+ * libctru console it used to print to is deleted, not coexisted
+ * with (bottom-ui-impl-spec §2). */
 void HStatus(const char *fmt, ...);
 
 #ifdef __cplusplus

@@ -1,12 +1,16 @@
 /* M4-1 host — the M2 harness host reused wholesale (scope S6/S8/S9):
  * worker thread with 1 MiB stack running the engine, main thread
  * pumping aptMainLoop and forwarding quit, 178 MB RSF profile, SD
- * log at sdmc:/jka/m4boot.log, GL layer up before the client.
+ * log, GL layer up before the client.
  * The difference from m2/source/main.cpp: RunBuild's hand-driven
  * renderer sequence is replaced by M4_RunClient() — the real
  * openjk_sp client booting itself (platform3ds/client_boot.cpp).
  *
- * Log: sdmc:/jka/m4boot.log
+ * Log: sdmc:/jka/<build tag, lowercased>.log — M5B7 Item 5 made
+ * the filename carry the tag (it was the fixed "m4boot.log" for
+ * the whole M5 line, and an M5B5 binary's log was filed as an
+ * M5B6 verdict because nothing in the name or on screen said
+ * otherwise). See JKLogPath() below.
  */
 #include <3ds.h>
 #include <stdio.h>
@@ -16,15 +20,40 @@
 
 #include "harness_log.h"
 #include "../platform3ds/m4_platform.h"
+#include "../platform3ds/jk_btm.h"
 #include "jka_gl.h"
 #include "jka_gl_platform.h"
 
 #ifndef BUILD_TAG
 #define BUILD_TAG "M5B1"
 #endif
-#define LOG_PATH "sdmc:/jka/m4boot.log"
 #define PORT_DIR "sdmc:/jka"
 #define EXPECTED_COMMIT_178 (186646528LL)
+
+/* M5B7 Item 5 — self-identifying build. BUILD_TAG (passed by the
+ * build script, which pairs it with the CIA -ver stamp in one
+ * place) is the single source of truth: the log filename below,
+ * the log header's first line and the bottom-screen status lines
+ * all derive from it, so they can never drift apart. */
+extern "C" const char *g_m4BuildTag = BUILD_TAG;
+
+static char g_jkLogPath[64];
+static const char *JKLogPath(void) {
+	/* "sdmc:/jka/" + lowercased tag + ".log" (M5B7 -> m5b7.log) */
+	const char *p = BUILD_TAG;
+	char *o = g_jkLogPath;
+	const char *pre = "sdmc:/jka/";
+	while (*pre) *o++ = *pre++;
+	while (*p && (o - g_jkLogPath) < 54) {
+		char c = *p++;
+		if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+		*o++ = c;
+	}
+	const char *suf = ".log";
+	while (*suf) *o++ = *suf++;
+	*o = 0;
+	return g_jkLogPath;
+}
 
 /* M5 rung 1 follow-up — heap layout (m5-1-impl.md, follow-up
  * section). Two measured facts set these numbers:
@@ -115,6 +144,91 @@ static void JKLogCommit(const char *when) {
 	}
 }
 
+/* M5B7 Item 1 — core census + proof of grant.
+ *
+ * The probe is Sam's B22 pattern, verbatim in shape (Sam proved
+ * cores 1 AND 2 grantable in this same 178 MB profile shape;
+ * JK does NOT assume that result — it re-probes): a core counts
+ * as granted only when a raw svcCreateThread on it succeeds AND
+ * the probe thread actually runs. The svcGetProcessAffinityMask
+ * readback is logged for the record and NEVER interpreted — Sam
+ * B21 read its bytes as per-core booleans ([3,0,0,0]) and created
+ * zero workers on hardware whose mask, read as a bitmask,
+ * granted core 1. JK's RSF carries the same AffinityMask: 1 as
+ * Sam's, so the probe is the only honest answer. */
+extern "C" volatile int g_jkCoreGranted[3] = { 1, 0, 0 };
+static volatile int g_jkProbeRan = 0;
+static u8 g_jkProbeStack[8192] __attribute__((aligned(8)));
+static s32 g_jkMainPrio = 0x30;
+
+static void JKProbeEntry(void *arg) {
+	(void)arg;
+	g_jkProbeRan = 1;
+	svcExitThread();
+}
+
+static int JKProbeCore(int core, s32 prio) {
+	g_jkProbeRan = 0;
+	Handle h = 0;
+	Result rc = svcCreateThread(&h, JKProbeEntry, 0,
+		(u32 *)(g_jkProbeStack + sizeof(g_jkProbeStack)), prio, (s32)core);
+	int granted = (rc == 0 && h != 0);
+	if (granted) {
+		/* bounded wait (1 s) for the probe thread to actually run */
+		for (int i = 0; i < 1000 && !g_jkProbeRan; i++) {
+			svcSleepThread(1000000ULL);
+		}
+		svcCloseHandle(h);
+	}
+	HLog(BUILD_TAG " COREPROBE core=%d rc=0x%08x %s ran=%d",
+		 core, (unsigned)rc, granted ? "GRANTED" : "REFUSED", (int)g_jkProbeRan);
+	return granted;
+}
+
+static void JKProbeCores(s32 prio) {
+	u8 aMask[4];
+	memset(aMask, 0, sizeof(aMask));
+	Result rcMask = svcGetProcessAffinityMask(aMask, CUR_PROCESS_HANDLE, 4);
+	s32 iIdeal = -1;
+	svcGetProcessIdealProcessor(&iIdeal, CUR_PROCESS_HANDLE);
+	HLog(BUILD_TAG " COREPROBE affinity maskread rc=0x%08x bytes=[%d,%d,%d,%d] ideal=%d probe-prio=0x%x (record only — not interpreted; raw probes follow)",
+		 (unsigned)rcMask, (int)aMask[0], (int)aMask[1], (int)aMask[2], (int)aMask[3],
+		 (int)iIdeal, (unsigned)prio);
+	g_jkCoreGranted[1] = JKProbeCore(1, prio);
+	g_jkCoreGranted[2] = JKProbeCore(2, prio);
+	HLog(BUILD_TAG " COREPROBE proven workers=%d (core1=%d core2=%d)",
+		 (g_jkCoreGranted[1] ? 1 : 0) + (g_jkCoreGranted[2] ? 1 : 0),
+		 (int)g_jkCoreGranted[1], (int)g_jkCoreGranted[2]);
+}
+
+/* Thread/core census: every thread, its core, its role. Called
+ * at boot (after the probes), at MENU REACHED and at MAP
+ * REACHED (the two client_boot call sites). */
+extern "C" void JKLogThreadCensus(const char *when) {
+	s32 iIdeal = -1;
+	svcGetProcessIdealProcessor(&iIdeal, CUR_PROCESS_HANDLE);
+	int skinEnq = 0, skinDone = 0;
+	unsigned long long skinWorkerTicks = 0, skinSnapTicks = 0;
+	JKA_SkinWorkerCounts(&skinEnq, &skinDone, &skinWorkerTicks, &skinSnapTicks);
+	int skinCore = JKA_SkinWorkerCore();
+	HLog(BUILD_TAG " CENSUS %s: main thread role=APT pump core=ideal(%d) prio=0x%x",
+		 when, (int)iIdeal, (unsigned)g_jkMainPrio);
+	HLog(BUILD_TAG " CENSUS %s: client thread role=engine client (Com_Init/Com_Frame) core=ideal(%d via threadCreate -2) prio=0x%x stack=1048576",
+		 when, (int)iIdeal, (unsigned)g_jkMainPrio);
+	if (skinCore == -2) {
+		HLog(BUILD_TAG " CENSUS %s: skin thread role=Ghoul2 skin worker state=not-created (no Ghoul2 surface skinned yet)",
+			 when);
+	} else if (skinCore < 0) {
+		HLog(BUILD_TAG " CENSUS %s: skin thread role=Ghoul2 skin worker state=disabled (no proven core or create failed) — serial skinning",
+			 when);
+	} else {
+		HLog(BUILD_TAG " CENSUS %s: skin thread role=Ghoul2 skin worker core=%d stack=262144 jobs enqueued=%d done=%d workerticks=%llu (%.2f ms) snapticks=%llu (%.2f ms)",
+			 when, skinCore, skinEnq, skinDone,
+			 skinWorkerTicks, skinWorkerTicks / 268123.480,
+			 skinSnapTicks, skinSnapTicks / 268123.480);
+	}
+}
+
 static void WorkerMain(void *arg) {
 	(void)arg;
 	{
@@ -140,6 +254,18 @@ static void WorkerMain(void *arg) {
 
 	JKLogCommit("at boot (pre-client)");
 
+	/* M5B7 Item 1: probe the cores BEFORE the client starts —
+	 * the renderer's skin worker picks its core from these
+	 * results (g_jkCoreGranted), and the boot census records
+	 * the thread layout the menu starts from. Probe priority =
+	 * this thread's own (the client worker's), Sam's pattern. */
+	{
+		s32 myPrio = 0x30;
+		svcGetThreadPriority(&myPrio, CUR_THREAD_HANDLE);
+		JKProbeCores(myPrio);
+	}
+	JKLogThreadCensus("at boot");
+
 	/* GL layer up first: the client's WIN_Init only reports config,
 	 * and the load bar draws through the layer from stage 8 on. */
 	jkaGL_SetLogFn(HLogLayer);
@@ -148,6 +274,14 @@ static void WorkerMain(void *arg) {
 		g_workerDone = true;
 		return;
 	}
+	/* M5B14 Lane D: bottom UI up with the GL layer — init composes
+	 * BOOT from the pre-init latch, and the present-path hook +
+	 * dirty query are registered once, here (the GL layer never
+	 * includes a host header). Failure inside JKBtm_Init leaves
+	 * the module inert; it is never a boot blocker. */
+	JKBtm_Init();
+	jkaGL_SetBottomDrawHook(JKBtm_DrawIntoFrame);
+	jkaGL_SetBottomDirtyFn(JKBtm_TransferDirty);
 	HLog("CAPABILITY VERSION = %s", (const char *)jkaGLGetString(GL_VERSION));
 	HLog("CAPABILITY RENDERER = %s", (const char *)jkaGLGetString(GL_RENDERER));
 	HLog("CAPABILITY EXTENSIONS = %s", (const char *)jkaGLGetString(GL_EXTENSIONS));
@@ -170,6 +304,11 @@ static void WorkerMain(void *arg) {
 		 g_m4ExitKind == M4_EXIT_QUIT ? "Sys_Quit" :
 		 g_m4ExitKind == M4_EXIT_SYSERROR ? "Sys_Error" :
 		 "START (voluntary)");
+	/* M5B14 Lane D step 8: the JKBTM exit receipts beside the M4
+	 * EXIT receipts (gate D2 reads witlive= here). A plain-counter
+	 * log read only — the one UI call the parked-exit path
+	 * sanctions; no UI teardown happens on any exit path. */
+	JKBtm_LogExitStats();
 
 	/* M4-4 (registry class 44, audit-class44.md §2.3): the teardown
 	 * ladder below waits on the GX command queue with NO deadline —
@@ -203,18 +342,37 @@ int main(int argc, char **argv) {
 	(void)argc; (void)argv;
 
 	gfxInitDefault();
-	consoleInit(GFX_BOTTOM, NULL);
-	/* QUIET SCREENS (M5 rung 1): no banner firehose — the bottom
-	 * screen opens on its one status line. The tag line lives in
-	 * the SD log (the HLog immediately below), where it is read. */
-	HStatus("Jedi Knight - starting");
+	/* M5B14 Lane D (bottom-ui-impl-spec §2): the libctru console
+	 * init on the bottom screen is DELETED — it is replaced by the spec UI's
+	 * citro3d bottom target, not coexisted with (two owners, one
+	 * framebuffer). No PrintConsole is initialised on either screen
+	 * in the ship build; gfxInitDefault() stays (it owns both
+	 * framebuffers; the GL layer display-transfers to GFX_BOTTOM
+	 * through it). The boot HStatus call below is unchanged — its
+	 * sink changed under it (harness_log.cpp), and per impl spec §7
+	 * the string itself dies there: the tag moves to the UI header
+	 * (from g_m4BuildTag, the single source) and the activity
+	 * becomes BOOT's strip line "Starting...". */
+	HStatus("Jedi Knight %s - starting", BUILD_TAG);
 
 	mkdir(PORT_DIR, 0777);
-	HLogOpen(LOG_PATH);
+	/* M5B14 Lane D: BOOT's subline latches THIS boot's own data
+	 * probe (impl spec §5.1) — the UI latches the result, it does
+	 * not probe; the probe lives here, where the boot establishes
+	 * the fact. Pre-init setter: latch only (§6.3). */
+	{
+		struct stat st;
+		if (stat("sdmc:/jka/base", &st) == 0 && S_ISDIR(st.st_mode))
+			JKBtm_SetDataLine("Data found: Jedi Academy base");
+		else
+			JKBtm_SetDataLine("No data found - see top screen");
+	}
+	HLogOpen(JKLogPath());
 	HLog("JKA3DS tag=%s rsf-SystemModeExt=178MB (M5 rung 1 on M4-5 real client)", BUILD_TAG);
 
 	s32 mainPrio = 0x30;
 	svcGetThreadPriority(&mainPrio, CUR_THREAD_HANDLE);
+	g_jkMainPrio = mainPrio;
 	Thread worker = threadCreate(WorkerMain, NULL, 1024 * 1024, mainPrio, -2, false);
 	if (!worker) {
 		HLog("FATAL: threadCreate(1 MiB stack) failed — running on the main thread as a last resort (client stack depth may overflow)");

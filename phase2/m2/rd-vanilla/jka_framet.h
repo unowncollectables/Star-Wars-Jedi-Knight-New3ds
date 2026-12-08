@@ -77,6 +77,30 @@ extern volatile unsigned int jkaFtSurfs[JKA_FT_N];
 
 void jkaFtReset(void);
 
+/* M5B14 Lane G (ingame-perf-plan §3): the G2COST per-slot timers
+ * (tr_ghoul2.cpp, M3 PATCH 04) and the SKINCHK in-game re-arm.
+ * The client host (client_boot.cpp) reads the G2 arrays per
+ * FRAMET window, prints G2COST in the harness's format, and
+ * resets via jkaG2TimReset(). Slots: 8, keyed by Ghoul2
+ * instance; jkaG2SlotModel names the slot's model ("" = unused).
+ * r_lodbias rides the G2COST line (client-supplied) so the
+ * ghoul2-crowd-research A/B arms are read in the same log. */
+#define JKA_G2_MAX_SLOTS 8
+extern volatile unsigned long long jkaG2SkelTicks[JKA_G2_MAX_SLOTS];
+extern volatile unsigned long long jkaG2SkinTicks[JKA_G2_MAX_SLOTS];
+extern volatile unsigned int jkaG2SkinVerts[JKA_G2_MAX_SLOTS];
+extern volatile unsigned int jkaG2SkelCalls[JKA_G2_MAX_SLOTS];
+void jkaG2TimReset(void);
+const char *jkaG2SlotModel(int slot);
+void JKA_SkinChkRearmInGame(void);
+
+/* M5B7 second-core Ghoul2 skinning (tr_ghoul2.cpp): drain every
+ * queued skin job and pump the checksum records. Called at the
+ * top of RB_EndSurface (tr_shade.cpp) — every tess consumer
+ * lives below that point, so one drain there covers them all.
+ * No-op when the split never engaged. */
+void JKA_SkinDrain(void);
+
 /* GL-layer submit-stats class hint (gl_core.c, declared in
  * jka_gl_platform.h): 0 = world/other, 1 = ghoul2. Set from
  * RB_RenderDrawSurfList's interval tracker so the layer's
@@ -104,4 +128,5 @@ void jkaGLDebugSetSubmitClass(int cls);
 #define JKA_FT_SHADE 9
 #define JKA_FT_N 10
 #define JKA_FT_ADD(idx_, t0_) do { } while (0)
+#define JKA_SkinDrain() do { } while (0)
 #endif

@@ -7,7 +7,9 @@
  * Baked command line (scope §3 M4-1; Nate's no-config-swap rule):
  *   +set fs_basepath sdmc:/jka +set fs_homepath sdmc:/jka
  *   +set com_bootlogo 0   (M11: suppress the openinglogos cinematic)
- *   +set s_initsound 0    (M5: S_Init early-returns; null SNDDMA)
+ *   +set s_initsound 1    (M5B10: the NDSP backend is live;
+ *                         was 0 through M5B9 — S_Init early-
+ *                         returned over the null SNDDMA stub)
  *   +set r_picmip 1       (M4-5: KEPT at the M4-4-proven 1. 0 was
  *                         tried first in this build with the 1024
  *                         texture cap (audit gap 3 fold-in) and the
@@ -39,7 +41,19 @@
  * CA_LOADING/PRIMED/CINEMATIC frame, logged as M5 LOAD STARTED)
  * instead of from boot — with a menu-first boot, sitting in the
  * menu is a legitimate state, not a hang; only a started load
- * that never activates is one. */
+ * that never activates is one.
+ * M5B11: the LOAD STARTED witness is RE-SITED (see
+ * M5_LoadStartedHook below). The M5B4/M5B5 triggers polled the
+ * connection state between Com_Frame calls — and the M5B10
+ * hardware run proved them structurally blind on the SP menu
+ * path: BEGIN's server spawn and the entire load execute
+ * inside ONE Com_Frame, so no frame boundary ever observes a
+ * load state, and a mid-load death longjmps out before the
+ * loop iterates again (neither the parachute release nor the
+ * rider fired in m5b10.log although the load ran for
+ * minutes). The witness now fires from inside the load, at
+ * CM's disk-image claim on the BSP slot — the first
+ * allocation a starting load provably makes. */
 #include <3ds.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -53,12 +67,66 @@
 #include "m4_platform.h"
 #include "jka_gl.h"          /* M4-4: jkaGLClear* for the menu-entry clean frame */
 #include "jka_gl_platform.h" /* JkaGlSubmitStats draw-activity probe + M4-4 arms */
+#include "jka_witness.h"     /* M5B12: THE WITNESS init/shutdown (Item 2) */
+#include "jk_btm.h"          /* M5B14: bottom-screen spec UI state landmarks */
+int M5B14_ZoneLiveBytes(void); /* M5B14: zone live figure (z_memman_pc.cpp) */
+#include "jka_framet.h"      /* M5B14 Lane G: FRAMET accumulators + G2COST timers + SKINCHK re-arm (ingame-perf-plan §3) */
+
+/* M5B14 LOGICT accumulators (defined in common.cpp; game leg
+ * bracketed in sv_main.cpp). */
+extern "C" {
+extern volatile unsigned long long jkaLogicSvTicks;
+extern volatile unsigned long long jkaLogicGameTicks;
+extern volatile unsigned int jkaLogicCollideEvents;
+extern volatile unsigned long long jkaLogicCollideTicks;
+}
+
+/* M5B14 Lane G in-game instrument bundle state (ingame-perf-plan
+ * §3): snapshots so each 10 s report window prints deltas. The
+ * bundle prints ONLY after MAP REACHED — its gate is that the
+ * first in-game log carries all eight instruments. */
+static unsigned long long s_ftSnap[JKA_FT_N];
+static unsigned int s_ftSurfSnap[JKA_FT_N];
+static unsigned long long s_logicSvSnap = 0, s_logicGameSnap = 0;
+static unsigned int s_frameHist[4] = { 0, 0, 0, 0 }; /* <=16.7 / <=33.3 / <=50 / >50 ms */
+static double s_frameWorstMs = 0.0;
+static unsigned s_bundleWin = 0;
+static unsigned s_lastBundleFrame = 0;
+static int s_asyncCur = 0; /* optimisation #1(a): async state during the window being printed */
+static void BundleSnapReset(void)
+{
+	for (int i = 0; i < JKA_FT_N; i++) { s_ftSnap[i] = jkaFtTicks[i]; s_ftSurfSnap[i] = jkaFtSurfs[i]; }
+	s_logicSvSnap = jkaLogicSvTicks; s_logicGameSnap = jkaLogicGameTicks;
+	jkaG2TimReset();
+	jkaGLDebugResetTexFrameStats();
+	s_frameHist[0] = s_frameHist[1] = s_frameHist[2] = s_frameHist[3] = 0;
+	s_frameWorstMs = 0.0;
+}
 
 /* M5B4: no map command is baked in — the client boots to its own
  * main menu (see the header comment). The M5_BADMAP_PROBE variant
- * is retired with the bypass it probed. */
-#define M4_CMDLINE "+set fs_basepath sdmc:/jka +set fs_homepath sdmc:/jka " \
-				   "+set com_bootlogo 0 +set s_initsound 0 +set r_picmip 1"
+ * is retired with the bypass it probed.
+ *
+ * M5B7 gate twins (diagnostic configurations, NEVER shipped —
+ * the rung-2 JK_PNG_ARENA_DISABLE precedent): the ship cmdline
+ * below is the default. JK_GATE_SPLIT_OFF appends the skin-split
+ * cvar's off setting for the gate's A/B run. JK_GATE_CENSUS is
+ * the hunk-census instrument: it bakes +map yavin1 and full
+ * skin verification so the gate can measure the TAG_HUNKALLOC
+ * traffic and dual-check every skinned surface on the real load
+ * code path. The +map there is a measuring instrument for the
+ * allocator census, not a ship-gate bypass — the ship binary's
+ * load leg stays hardware-first on its test card, and no census
+ * number is ever read as a load verdict. */
+#define M4_CMDLINE_BASE "+set fs_basepath sdmc:/jka +set fs_homepath sdmc:/jka " \
+				   "+set com_bootlogo 0 +set s_initsound 1 +set r_picmip 1"
+#ifdef JK_GATE_CENSUS
+#define M4_CMDLINE M4_CMDLINE_BASE " +set jk_skin_verify 1 +map yavin1"
+#elif defined(JK_GATE_SPLIT_OFF)
+#define M4_CMDLINE M4_CMDLINE_BASE " +set jk_skin_split 0"
+#else
+#define M4_CMDLINE M4_CMDLINE_BASE
+#endif
 
 /* M5 rung 1: frames without CA_ACTIVE before the NOT REACHED line,
  * counted from LOAD START since M5B4 (see the header comment).
@@ -73,20 +141,112 @@ static void StackMark(const char *where) {
 	HLog("STACK %s sp ~0x%08x (worker thread, 1 MiB stack)", where, (unsigned)(uintptr_t)&spMark);
 }
 
+/* M5B11 Item 3 — load-start state, shared between the frame
+ * loop below and the re-sited witness hook. Through M5B10
+ * these lived as M4_RunClient locals driven by state polling
+ * (see the header note for why that cannot fire on the SP
+ * path). s_frameNow is the loop's current frame, updated
+ * every iteration, so the hook — called from inside the
+ * load's own Com_Frame — can anchor the NOT REACHED budget
+ * to the frame the load started in. */
+static void    *s_parachute = NULL;	/* M5B4 boot reserve, released at load start */
+static bool     s_loadStarted = false;
+static unsigned s_loadStartFrame = 0;
+static unsigned s_frameNow = 0;
+
+/* Called from the zone layer (z_memman_pc.cpp) when CM's
+ * disk-image claim on the BSP slot is SERVED — the first
+ * allocation a starting load provably makes, fired from
+ * inside the load itself (M5B10 evidence: the claim printed
+ * immediately after "Server: yavin1", minutes before that
+ * run's death; the frame-loop rider printed nothing). The
+ * hook does the two jobs the old polling trigger did, at the
+ * moment they are actually true: it releases the M5B4
+ * parachute (its 3 MiB contiguous hole is the load's, from
+ * the load's first big read onward — not from some later
+ * frame boundary the SP path may never present) and it
+ * prints the LOAD STARTED witness + anchors the NOT REACHED
+ * budget. One-shot: later claims (respawns, second maps)
+ * return immediately. Runs on the engine client thread —
+ * the same thread that runs the frame loop and reserved the
+ * parachute — so the free and the flag writes need no
+ * synchronisation. */
+void M5_LoadStartedHook(void) {
+	if (s_loadStarted) {
+		return;
+	}
+	s_loadStarted = true;
+	s_loadStartFrame = s_frameNow;
+	if (s_parachute) {
+		free(s_parachute);
+		s_parachute = NULL;
+		HLog("M5B17 PARACHUTE released at load start (CM disk-image claim witness, frames=%u)", s_frameNow);
+	}
+	HLog("M5 LOAD STARTED (menu-initiated) frames=%u (CM-claim witness, M5B12)", s_frameNow);
+	JKBtm_SetState(JKBTM_LOADING); /* M5B14 Lane D step 5 landmark */
+}
+
+/* M5B14 exit-receipts funnel (exit-funnel-final.md §3, changes
+ * 1-4): the ONLY way out of M4_RunClient. Every route that
+ * returns control to the platform passes through here exactly
+ * once and leaves both receipts. This is the ONLY caller of
+ * JKWitnessShutdown() and of SNDDMA_Shutdown() in this file.
+ * No shared header in the tree declares the SNDDMA entry
+ * points, so both are declared here at the call site.
+ *
+ * Order is load-bearing: witness FIRST (W31END is written by
+ * the sampler on its loop-break and the witness file is closed
+ * before JKWitnessShutdown() returns), sound SECOND.
+ *
+ * Checked property (not an assumption): the funnel adds NO
+ * allocation to the error path — neither call touches zone
+ * memory (JKWitnessShutdown: stop flag + join; SNDDMA_Shutdown:
+ * NDSP state, its own linear buffer, its own statics), so on
+ * the R5 recursive-error route, where the zone allocator has
+ * just failed, neither call can re-enter that failure. Do NOT
+ * route the sound call through S_Shutdown()/CL_Shutdown() —
+ * both are gated and are the silence mechanisms this funnel
+ * exists to bypass.
+ *
+ * Change 4 (threadJoin timeout branch) DEVIATION, stated
+ * precisely: the join lives inside JKWitnessShutdown()
+ * (jk_witness.cpp), whose thread handle is file-private there;
+ * this lane may not edit that file and no funnel-level code can
+ * observe the join result, so the timeout branch (log + skip
+ * threadFree) cannot be implemented from client_boot.cpp. It
+ * remains owed in jk_witness.cpp itself, exactly as
+ * exit-funnel-final.md §3 item 5 specifies. */
+void SNDDMA_Shutdown(void);
+int SNDDMA_HasShutdownRun(void);
+
+static void M4_ClientExitReceipts(const char *why) {
+	HLog("M5B17 exit receipts via %s", why ? why : "loop_exit");
+	/* 1. Witness first — unchanged call, unchanged semantics. */
+	JKWitnessShutdown();
+	/* 2. Sound receipt — only if the engine sequence never ran
+	 * it (R3/R4 set the flag themselves; the query then skips
+	 * the duplicate, so SNDSHUTDOWN appears exactly once). */
+	if (!SNDDMA_HasShutdownRun()) {
+		SNDDMA_Shutdown();
+	}
+}
+
 void M4_RunClient(void) {
 	char cmdline[1024];
 	strncpy(cmdline, M4_CMDLINE, sizeof(cmdline) - 1);
 	cmdline[sizeof(cmdline) - 1] = 0;
 
 	HLog("M4 client boot: Com_Init cmdline = \"%s\"", cmdline);
-	/* M4-7 (via m4-7-clamp.patch): the M4-5 DEMOTE A/B phase-A
-	 * HLog that stood here is DELETED with the demote rebuild
-	 * (cheatsheet-texture-audit.md). There is no phase A: the
-	 * clamp is unconditional from the first bind — NoMip
-	 * textures sample level 0 only, on their load-time bytes. */
-	HLog("M4-7: clamp build — NoMip textures pinned to maxLevel 0 from first bind, load-time bytes untouched (no phase A/B, no demote switch)");
-	M4_LoadStage(24, "Com_Init entered (real client)");
-
+	/* M5B14 Change 3 (exit-funnel-final.md §3 item 4): the
+	 * recovery pad is armed BEFORE JKWitnessInit() — do not
+	 * "restore" the M5B12 order. The sampler still starts
+	 * before Com_Init (the reason for the original order is
+	 * preserved; only the pad moved), but a Sys_Error landing
+	 * in the init window now reaches the recovery branch
+	 * instead of the unarmed R7 abort. A pre-init landing is
+	 * safe: the funnel's JKWitnessShutdown() is a no-op before
+	 * init via its existing jkWitThread != NULL guard, and the
+	 * funnel's sound call is gated on the has-run flag. */
 	g_m4ExitKind = M4_EXIT_NONE;
 	if (setjmp(g_m4Recovery) != 0) {
 		/* Sys_Error / Sys_Quit landed here. */
@@ -96,9 +256,25 @@ void M4_RunClient(void) {
 		} else {
 			HLog("M4 client exit via Sys_Error: %s", g_m4ExitMessage);
 		}
+		M4_ClientExitReceipts("sys_error");	/* M5B14: W31END + SNDSHUTDOWN, tail of log on R5 */
 		return;
 	}
 	g_m4RecoveryArmed = true;
+
+	/* M5B12 Item 2 (THE WITNESS): the sampler starts BEFORE
+	 * Com_Init, so it spans every load this boot makes; it is
+	 * stopped only through the M5B14 exit-receipts funnel
+	 * (the recovery-branch return and the post-loop
+	 * fallthrough above/below). Nothing in any load path
+	 * joins it. */
+	JKWitnessInit();
+	/* M4-7 (via m4-7-clamp.patch): the M4-5 DEMOTE A/B phase-A
+	 * HLog that stood here is DELETED with the demote rebuild
+	 * (cheatsheet-texture-audit.md). There is no phase A: the
+	 * clamp is unconditional from the first bind — NoMip
+	 * textures sample level 0 only, on their load-time bytes. */
+	HLog("M4-7: clamp build — NoMip textures pinned to maxLevel 0 from first bind, load-time bytes untouched (no phase A/B, no demote switch)");
+	M4_LoadStage(24, "Com_Init entered (real client)");
 
 	/* M5B4 PARACHUTE (menu-path load headroom): gate runs 4 and 6
 	 * convicted a deterministic menu-path load failure the cold
@@ -109,12 +285,13 @@ void M4_RunClient(void) {
 	 * path reaches the load with the menu's full resident set in
 	 * the heap; the cold path loaded before that set existed.
 	 * Reserve one contiguous 3 MiB block NOW, while the heap is
-	 * fresh, and release it the moment a load starts (see the
-	 * frame loop): the release re-opens a >=3 MiB contiguous hole
-	 * exactly when the load's large FS reads arrive. If the
-	 * reserve itself fails, log it and continue without — the
-	 * menu still works; only the load is exposed. */
-	static void *s_parachute = NULL;
+	 * fresh, and release it the moment a load starts: the
+	 * release re-opens a >=3 MiB contiguous hole exactly when
+	 * the load's large FS reads arrive. If the reserve itself
+	 * fails, log it and continue without — the menu still
+	 * works; only the load is exposed. (M5B11: the release is
+	 * fired by M5_LoadStartedHook at the load's CM claim, not
+	 * by frame-loop state polling — see the header note.) */
 	s_parachute = malloc(3u * 1024u * 1024u);
 	HLog("M5B4 PARACHUTE: %s (3 MiB contiguous, held until load start)",
 		 s_parachute ? "reserved at boot" : "RESERVE FAILED — continuing without");
@@ -136,14 +313,61 @@ void M4_RunClient(void) {
 	bool menuLogged = false;
 	bool mapLogged = false;     /* M5 rung 1: M5 MAP REACHED printed */
 	bool mapMissLogged = false; /* M5 rung 1: M5 MAP NOT REACHED printed */
-	bool loadStarted = false;   /* M5B4: a menu-initiated load has begun */
-	unsigned loadStartFrame = 0; /* M5B4: frame of M5 LOAD STARTED */
+	/* M5B11: loadStarted/loadStartFrame are the file statics
+	 * s_loadStarted/s_loadStartFrame now — set by
+	 * M5_LoadStartedHook from inside the load, not by this
+	 * loop's state polling (see the header note). */
 	int menuFrames = 0; /* M4-4: Com_Frame count since MENU REACHED (arm sequencer) */
 	u64 loopT0 = osGetTime();
 	u64 lastReport = loopT0;
 	while (!g_m4ExitRequested) {
+		const u64 jkaFrameT0 = osGetTime(); /* M5B14 FRAMEHIST */
 		Com_Frame();
+		if (mapLogged) {
+			const double jkaFrameMs = (double)(osGetTime() - jkaFrameT0) / 1000.0;
+			if (jkaFrameMs > s_frameWorstMs) s_frameWorstMs = jkaFrameMs;
+			s_frameHist[jkaFrameMs <= 16.7 ? 0 : jkaFrameMs <= 33.3 ? 1 : jkaFrameMs <= 50.0 ? 2 : 3]++;
+		}
+		/* M5B14 integration — bottom-UI frame-loop poll: A1's one
+		 * sanctioned JKBtm_SetWitnessLive caller, the PAUSED /
+		 * CREATION landmarks the module cannot see from its own
+		 * files, and the LOADING counts feed (BSP DONE = the CM
+		 * claim serve the load-start hook witnessed; ENTITIES has
+		 * no truthful host-visible source yet, so it feeds -1 and
+		 * renders "-" per the honesty rule; ZONE is the zone
+		 * layer's live figure). All setters are change-compared. */
+		JKBtm_SetWitnessLive(JKWitnessStreamLive());
+		if (mapLogged) {
+			JKBtm_SetState((M4_KeyCatchers() & KEYCATCH_UI) ? JKBTM_PAUSED : JKBTM_INGAME);
+		} else if (menuLogged && M4_CLSState() == CA_DISCONNECTED) {
+			/* CREATION discriminator, recency form (gate fix):
+			 * jkaGLDebugPreviewSeen() is a latch and the census
+			 * counts any engine sub-rect submit, so a bare latch
+			 * read parks the UI in CREATION for the whole menu
+			 * session (observed in the M5B14G gate soak). The
+			 * creation preview redraws continuously (the model
+			 * turntable), so CREATION = the preview submit count
+			 * moved within the last 90 frames. The GL layer now
+			 * excludes the bottom hook's own submits from the
+			 * census, so the count is engine-only. */
+			static unsigned s_prevSubmits = 0;
+			static int s_prevChangeFrame = -1000000;
+			unsigned pvSubmits = 0, pvVerts = 0;
+			jkaGLDebugPreviewDraws(&pvSubmits, &pvVerts);
+			if (pvSubmits != s_prevSubmits) {
+				s_prevSubmits = pvSubmits;
+				s_prevChangeFrame = frames;
+			}
+			if (frames - s_prevChangeFrame <= 90)
+				JKBtm_SetState(JKBTM_CREATION);
+			else
+				JKBtm_SetState(JKBTM_MENU); /* change-compared: free */
+		}
+		if (s_loadStarted && !mapLogged) {
+			JKBtm_SetCounts(1, -1, -1, (float)M5B14_ZoneLiveBytes() / 1048576.0f);
+		}
 		frames++;
+		s_frameNow = frames;	/* M5B11: the load-start hook anchors to this */
 		/* M5 rung 1 MAP watchdog (m5-plan.md §6.2 E13): CA_ACTIVE
 		 * (connstate_t == 7, q_shared.h) means server + game +
 		 * cgame init completed and the client primed. The zone dump
@@ -151,38 +375,15 @@ void M4_RunClient(void) {
 		 * payload, taken at the first active frame. */
 		if (!mapLogged) {
 			int st = M4_CLSState();
-			/* M5B4 PARACHUTE release: the first frame the
-			 * connection state shows a load under way (the map
-			 * command's own frame returns in a forward state —
-			 * CONNECTING/CHALLENGING/CONNECTED — before the
-			 * load's deep phases run in later frames), drop the
-			 * boot reserve so its contiguous hole is available
-			 * to the load's large FS reads. */
-			if (s_parachute && (st == CA_CONNECTING || st == CA_CHALLENGING ||
-								st == CA_CONNECTED || st == CA_LOADING ||
-								st == CA_PRIMED || st == CA_CINEMATIC ||
-								st == CA_ACTIVE)) {
-				free(s_parachute);
-				s_parachute = NULL;
-				HLog("M5B4 PARACHUTE released at load start (state=%d frames=%u)", st, frames);
-				/* M5B5 (verdict-m5-4 §9.4): the LOAD STARTED
-				 * witness below is keyed to the first
-				 * CA_LOADING/PRIMED/CINEMATIC frame — but the
-				 * M5B4 hardware load died before any of those
-				 * states was ever observed, so the line never
-				 * printed even though the load demonstrably
-				 * started here. Fire the same witness on the
-				 * parachute's release condition: the release
-				 * IS the load-start proof (the connection
-				 * state first moved forward), and the NOT
-				 * REACHED budget now starts from a line that
-				 * cannot be skipped by dying early. */
-				if (!loadStarted) {
-					loadStarted = true;
-					loadStartFrame = frames;
-					HLog("M5 LOAD STARTED (menu-initiated) state=%d frames=%u (parachute-release witness, M5B5)", st, frames);
-				}
-			}
+			/* M5B11: the M5B4 parachute-release block and the
+			 * M5B4/M5B5 LOAD STARTED state-poll triggers that
+			 * stood here are REMOVED — both polled connection
+			 * states between frames, and the SP load presents
+			 * no such boundary (see the header note and
+			 * M5_LoadStartedHook). The parachute release and
+			 * the witness now fire from the load's CM claim;
+			 * this loop only reads the statics the hook sets
+			 * (the NOT REACHED budget below). */
 			/* QUIET SCREENS (M5 rung 1): the bottom screen's one
 			 * status line tracks the load while it runs. HStatus
 			 * redraws only on change, so polling per frame here
@@ -192,26 +393,18 @@ void M4_RunClient(void) {
 			 * host does not know (and must not presume) which map
 			 * the player picked. */
 			if (st == CA_LOADING || st == CA_PRIMED || st == CA_CINEMATIC) {
-				if (!loadStarted) {
-					/* M5B4: the menu-initiated load's first frame.
-					 * This line is the log's proof the game's own
-					 * UI flow started a level (no +map exists in
-					 * this build to start one any other way). */
-					loadStarted = true;
-					loadStartFrame = frames;
-					HLog("M5 LOAD STARTED (menu-initiated) state=%d frames=%u", st, frames);
-				}
 				HStatus("Loading...");
 			}
 			if (st == CA_ACTIVE) {
 				mapLogged = true;
 				HStatus("In game");
+				JKBtm_SetState(JKBTM_INGAME); /* M5B14 Lane D step 5 landmark */
 				HLog("M5 MAP REACHED state=%d frames=%u", st, frames);
 				StackMark("at M5 MAP REACHED");
 				HLog("M5 MAPZONE post-load zone dump follows (zone_details)");
 				Cbuf_AddText("zone_details\n");
 				Cbuf_Execute();
-				HLog("M5 SOUND CENSUS CG_S_REGISTERSOUND calls during load = %d (s_initsound 0, null backend)",
+				HLog("M5 SOUND CENSUS CG_S_REGISTERSOUND calls during load = %d (M5B17: s_initsound 1, NDSP backend)",
 					 M5_CGRegisterSoundCount());
 				/* M5B4 RING: the staging ring's since-boot record at
 				 * the moment the level is up — high-waters prove
@@ -234,7 +427,19 @@ void M4_RunClient(void) {
 					HLog("M5B4 COPY RELEASE at MAP REACHED (since boot): copies released=%u bytes returned=%u",
 						 crel, (unsigned)cbytes);
 				}
-			} else if (!mapMissLogged && loadStarted && frames - loadStartFrame >= M5_MAP_FRAME_BUDGET) {
+				/* M5B7 Item 1: thread/core census in game — the
+				 * skin worker's job totals and tick split land
+				 * here, next to the load's other receipts. */
+				JKLogThreadCensus("in game");
+				/* M5B14 Lane G: the in-game instrument bundle
+				 * starts here — SKINCHK re-armed so >=1 in-game
+				 * MATCH set prints, TEXFRAME/FRAMET/G2 baselines
+				 * reset so the first window is purely in-game. */
+				JKA_SkinChkRearmInGame();
+				BundleSnapReset();
+				s_lastBundleFrame = frames;
+				HLog("M5B17 INSTRUMENTS in-game bundle armed (FRAMET G2COST SKINFRAME/SKINCHK ctx=ingame LOGICT TEXFRAME RE FRAMEHIST; async A/B + r_lodbias preseed windows cycle per window)");
+			} else if (!mapMissLogged && s_loadStarted && frames - s_loadStartFrame >= M5_MAP_FRAME_BUDGET) {
 				mapMissLogged = true;
 				HLog("M5 MAP NOT REACHED lastState=%d frames=%u (budget %d from LOAD START exhausted; loop continues)",
 					 st, frames, M5_MAP_FRAME_BUDGET);
@@ -250,7 +455,13 @@ void M4_RunClient(void) {
 				HLog("M4 MENU REACHED state=CA_DISCONNECTED frames=%u fps=%.1f keyCatchers=0x%x",
 					 frames, ms ? (double)frames * 1000.0 / (double)ms : 0.0, catchers);
 				menuLogged = true;
-				HStatus("Menu");
+				/* M5B7 Item 5: the menu status line carries the
+				 * build tag (g_m4BuildTag — the same source the
+				 * log filename and header derive from). */
+				HStatus("Jedi Knight %s - menu", g_m4BuildTag);
+				JKBtm_SetState(JKBTM_MENU); /* M5B14 Lane D step 5 landmark */
+				/* M5B7 Item 1: thread/core census at the menu. */
+				JKLogThreadCensus("at menu");
 				/* M4-4 FIX 1 — yellow bar (m4-3-yellowbar.md, verdict
 				 * §9.2): the bar is the host loadscreen's 88%
 				 * progress-fill, still sitting in the presented frame
@@ -360,14 +571,86 @@ void M4_RunClient(void) {
 			jkaGLDebugRingStats(&rvh, &rih, &rfl);
 			jkaGLDebugCopyStats(&crel, &cbytes);
 			jkaGLDebugPreviewDraws(&pvsub, &pvverts);
-			HLog("M4 frames=%u elapsed=%llu ms fps=%.1f state=%d draws(submits w/g=%u/%u verts=%u fetchVerts=%u) layerFrames=%u texSubApplied=%u texSubDropped=%u texSubFrozen=%u ring(vHigh=%u iHigh=%u flushes=%u) copiesReleased=%u(%uB) previewDraws=%u(%u verts)", frames,
+			/* M5B15 F2 readout: the bottom UI's draw/transfer
+			 * counters ride this line so the Azahar gate can
+			 * separate "the hook never draws" from "it draws
+			 * but the bottom target never presents" without a
+			 * clean exit (the JKBTM exit stats need one). */
+			int btmDraws = 0, btmTransfers = 0;
+			JKBtm_Stats(&btmDraws, &btmTransfers);
+			HLog("M4 frames=%u elapsed=%llu ms fps=%.1f state=%d draws(submits w/g=%u/%u verts=%u fetchVerts=%u) layerFrames=%u texSubApplied=%u texSubDropped=%u texSubFrozen=%u ring(vHigh=%u iHigh=%u flushes=%u) copiesReleased=%u(%uB) previewDraws=%u(%u verts) btmDraws=%d btmTransfers=%d", frames,
 				 (unsigned long long)ms, ms ? (double)frames * 1000.0 / (double)ms : 0.0,
 				 M4_CLSState(), ls.submits[0], ls.submits[1],
 				 ls.verts[0] + ls.verts[1], ls.fetchVerts,
 				 jkaGL_PlatformFrameCount(),
 				 jkaGLDebugTexSubApplied(), jkaGLDebugTexSubDropped(),
 				 jkaGLDebugTexSubFrozen(), rvh, rih, rfl, crel, (unsigned)cbytes,
-				 pvsub, pvverts);
+				 pvsub, pvverts, btmDraws, btmTransfers);
+			/* M5B14 Lane G: the eight-instrument bundle, in-game
+			 * only (ingame-perf-plan §3 gate: a MAP REACHED log
+			 * missing any of these is a failed gate). */
+			if (mapLogged) {
+				const unsigned wf = frames - s_lastBundleFrame;
+				if (wf > 0) {
+					const double wallMs = 10000.0 / (double)wf;
+					double sec[JKA_FT_N];
+					for (int i = 0; i < JKA_FT_N; i++)
+						sec[i] = (double)(jkaFtTicks[i] - s_ftSnap[i]) / 268123.480 / (double)wf;
+					const double resid = wallMs - (sec[JKA_FT_FRONT] + sec[JKA_FT_WORLD] + sec[JKA_FT_GHOUL2] + sec[JKA_FT_OTHER] + sec[JKA_FT_PRESENT] + sec[JKA_FT_HARNESS]);
+					float gpuDraw = 0.0f, gpuProc = 0.0f; unsigned asyncMiss = 0;
+					jkaGLDebugGpuTimes(&gpuDraw, &gpuProc);
+					const int asyncWas = jkaGLDebugFrameBeginAsync(&asyncMiss);
+					cvar_t *lodBias = Cvar_Get("r_lodbias", "0", 0);
+					cvar_t *lodScale = Cvar_Get("r_lodscale", "10", 0);
+					HLog("M5B17 FRAMET win=%uf wall=%.2f front=%.2f world=%.2f ghoul2=%.2f other=%.2f present=%.2f harness=%.2f resid=%.2f surfs(w/g/o)=%.1f/%.1f/%.1f g2surf=%.2f g2flush=%.2f wflush=%.2f shade=%.2f draws=%u gpudraw=%.2f gpuproc=%.2f async=%d asyncmiss=%u",
+						 wf, wallMs, sec[JKA_FT_FRONT], sec[JKA_FT_WORLD], sec[JKA_FT_GHOUL2], sec[JKA_FT_OTHER], sec[JKA_FT_PRESENT], sec[JKA_FT_HARNESS], resid,
+						 (double)(jkaFtSurfs[JKA_FT_WORLD] - s_ftSurfSnap[JKA_FT_WORLD]) / (double)wf,
+						 (double)(jkaFtSurfs[JKA_FT_GHOUL2] - s_ftSurfSnap[JKA_FT_GHOUL2]) / (double)wf,
+						 (double)(jkaFtSurfs[JKA_FT_OTHER] - s_ftSurfSnap[JKA_FT_OTHER]) / (double)wf,
+						 sec[JKA_FT_G2SURF], sec[JKA_FT_G2FLUSH], sec[JKA_FT_WFLUSH], sec[JKA_FT_SHADE],
+						 ls.submits[0] + ls.submits[1], gpuDraw, gpuProc, asyncWas, asyncMiss);
+					for (int sl = 0; sl < JKA_G2_MAX_SLOTS; sl++) {
+						const char *model = jkaG2SlotModel(sl);
+						if (!model || !model[0]) continue;
+						HLog("M5B17 G2COST slot=%d model=%s skel=%.3f ms/f skin=%.3f ms/f verts=%.0f/f skelcalls=%u lodbias=%d lodscale=%.1f",
+							 sl, model,
+							 (double)jkaG2SkelTicks[sl] / 268123.480 / (double)wf,
+							 (double)jkaG2SkinTicks[sl] / 268123.480 / (double)wf,
+							 (double)jkaG2SkinVerts[sl] / (double)wf,
+							 (unsigned)jkaG2SkelCalls[sl], lodBias->integer, lodScale->value);
+					}
+					HLog("M5B17 LOGICT sv=%.2f game=%.2f collide_events=%u collide_ms=%.2f",
+						 (double)(jkaLogicSvTicks - s_logicSvSnap) / 268123.480 / (double)wf,
+						 (double)(jkaLogicGameTicks - s_logicGameSnap) / 268123.480 / (double)wf,
+						 (unsigned)jkaLogicCollideEvents, (double)jkaLogicCollideTicks / 268123.480 / (double)wf);
+					{ unsigned tu = 0, tb = 0; unsigned long long tt = 0;
+					  jkaGLDebugTexFrameStats(&tu, &tb, &tt);
+					  HLog("M5B17 TEXFRAME uploads=%u bytes=%u ms=%.2f", tu, tb, (double)tt / 268123.480); }
+					HLog("M5B17 RE submits=%u verts=%u fetchVerts=%u fetchUnique=%u emits=%u",
+						 ls.submits[0] + ls.submits[1], ls.verts[0] + ls.verts[1],
+						 ls.fetchVerts, ls.fetchUniqueVerts, ls.emits[0] + ls.emits[1]);
+					HLog("M5B17 FRAMEHIST le16=%u le33=%u le50=%u gt50=%u worst=%.2f",
+						 s_frameHist[0], s_frameHist[1], s_frameHist[2], s_frameHist[3], s_frameWorstMs);
+					BundleSnapReset();
+					s_lastBundleFrame = frames;
+					s_bundleWin++;
+					/* Optimisation #1(a): alternate the async
+					 * FrameBegin A/B per window (window 0 = shipped
+					 * SYNCDRAW control). #2(a): cycle the four
+					 * ghoul2-crowd-research r_lodbias arms per
+					 * window via cvar preseed (defaults unchanged
+					 * outside the in-game A/B windows). */
+					s_asyncCur = (s_bundleWin % 2 == 1) ? 1 : 0;
+					jkaGLDebugSetFrameBeginAsync(s_asyncCur);
+					{ static const int armBias[4] = { 0, 1, 0, 1 };
+					  static const int armScale[4] = { 10, 10, 20, 20 };
+					  const int arm = (int)(s_bundleWin % 4);
+					  char cmd[64];
+					  snprintf(cmd, sizeof(cmd), "set r_lodbias %d\nset r_lodscale %d\n", armBias[arm], armScale[arm]);
+					  Cbuf_AddText(cmd); Cbuf_Execute();
+					  HLog("M5B17 PRESEED win=%u async=%d lodarm=%d (r_lodbias=%d r_lodscale=%d for the next window)", s_bundleWin, s_asyncCur, arm, armBias[arm], armScale[arm]); }
+				}
+			}
 		}
 	}
 
@@ -375,4 +658,5 @@ void M4_RunClient(void) {
 	u64 ms = osGetTime() - loopT0;
 	HLog("M4 EXIT requested (START/HOME): frames=%u elapsed=%llu ms — leaving client loop cleanly",
 		 frames, (unsigned long long)ms);
+	M4_ClientExitReceipts(g_m4ExitParked ? "home_park" : "start_exit");	/* M5B14: W31END + SNDSHUTDOWN */
 }
