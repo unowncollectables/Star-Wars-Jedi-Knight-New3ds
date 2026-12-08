@@ -164,6 +164,13 @@ void CL_FlushMemory( void ) {
 	cls.rendererStarted = qfalse;
 }
 
+/* M5B14 class-81 (jk_witness.cpp): the witness load
+ * brackets — no shared header declares them, so they are
+ * declared here at the call sites (client_boot.cpp's
+ * SNDDMA precedent). */
+extern "C" void JKWitnessLoadBegin(void);
+extern "C" void JKWitnessLoadEnd(void);
+
 /*
 =====================
 CL_MapLoading
@@ -177,6 +184,13 @@ void CL_MapLoading( void ) {
 	if ( !com_cl_running->integer ) {
 		return;
 	}
+
+	/* M5B14 class-81: the synchronous world load's true
+	 * entry — SV_SpawnServer calls this as the load
+	 * begins, before the server + renderer load runs
+	 * inside the coming frames. Opens the W31LOAD
+	 * bracket so the witness files the load as LOAD. */
+	JKWitnessLoadBegin();
 
 	Con_Close();
 	Key_SetCatcher( 0 );
@@ -982,6 +996,10 @@ void CL_StartHunkUsers( void ) {
 	{
 		cls.cgameStarted = qtrue;
 		CL_InitCGame();
+		/* M5B14 class-81: CL_InitCGame is the synchronous
+		 * cgame/world init — its return is the load's true
+		 * exit, so the W31LOAD bracket closes here. */
+		JKWitnessLoadEnd();
 	}
 }
 
@@ -992,11 +1010,40 @@ CL_RefPrintf
 DLL glue
 ================
 */
+/* M5B8: the harness SD log is this funnel's witness. HLog (m4/source/
+ * harness_log.cpp) writes the SD file directly and never re-enters
+ * this funnel, so logging from here cannot recurse. Declared in the
+ * house extern "C" style (cf. client_boot.cpp's include). */
+extern "C" void HLog(const char *fmt, ...);
+
 void QDECL CL_RefPrintf( int print_level, const char *fmt, ...) {
 	va_list		argptr;
 	char		msg[MAXPRINTMSG];
 
 	va_start (argptr,fmt);
+	/* M5B8 funnel hardening (hardware-verdict-m5-7.md §2/§9 — dump
+	 * 38): M5B7's hardware run died inside the Q_vsnprintf below when
+	 * a %s conversion consumed the integer 2 as its string pointer
+	 * (__utf8_mbtowc walked address 0x2), and the offending call site
+	 * was unrecoverable from the dump — the format string and varargs
+	 * never reached the log. So: BEFORE formatting, record the
+	 * format-string pointer and the first two vararg words as raw
+	 * integers. A recurrence's last M5B8 FUNNEL line names the format
+	 * string (its pointer resolves against dist/M5B8.elf's .rodata)
+	 * and the exact words the varargs held. The peek runs on a
+	 * va_copy, so the real formatting below uses the untouched
+	 * argptr; the words are only ever printed as integers, never
+	 * dereferenced, so the witness itself cannot fault on the bad
+	 * argument it exists to catch. */
+	{
+		va_list peek;
+		unsigned int w0, w1;
+		va_copy (peek, argptr);
+		w0 = va_arg (peek, unsigned int);
+		w1 = va_arg (peek, unsigned int);
+		va_end (peek);
+		HLog("M5B17 FUNNEL level=%d fmt=%p w0=%08x w1=%08x", print_level, (const void *)fmt, w0, w1);
+	}
 	Q_vsnprintf(msg, sizeof(msg), fmt, argptr);
 	va_end (argptr);
 
