@@ -4044,7 +4044,7 @@ void _UI_MouseEvent( int dx, int dy )
 		menuDef_t *m = Menu_GetFocused();
 		itemDef_t *foc = NULL;
 		if (m) { int i; for (i = 0; i < m->itemCount; i++) if (m->items[i]->window.flags & WINDOW_HASFOCUS) { foc = m->items[i]; break; } }
-		Com_Printf("M5B17 UIPROBE mouse d=(%d,%d) cursor=(%d,%d) menu=%s focus=%s rect=(%d,%d,%d,%d)\n",
+		Com_Printf("M5B19 UIPROBE mouse d=(%d,%d) cursor=(%d,%d) menu=%s focus=%s rect=(%d,%d,%d,%d)\n",
 			dx, dy, uiInfo.uiDC.cursorx, uiInfo.uiDC.cursory,
 			(m && m->window.name) ? m->window.name : "?",
 			(foc && foc->window.name) ? foc->window.name : "-",
@@ -4081,7 +4081,7 @@ void _UI_KeyEvent( int key, qboolean down )
 			{
 				itemDef_t *foc = NULL;
 				int i; for (i = 0; i < menu->itemCount; i++) if (menu->items[i]->window.flags & WINDOW_HASFOCUS) { foc = menu->items[i]; break; }
-				Com_Printf("M5B17 UIPROBE key=%d down cursor=(%d,%d) menu=%s focus=%s rect=(%d,%d,%d,%d) type=%d\n",
+				Com_Printf("M5B19 UIPROBE key=%d down cursor=(%d,%d) menu=%s focus=%s rect=(%d,%d,%d,%d) type=%d\n",
 					key, uiInfo.uiDC.cursorx, uiInfo.uiDC.cursory,
 					menu->window.name ? menu->window.name : "?",
 					(foc && foc->window.name) ? foc->window.name : "-",
@@ -4103,7 +4103,7 @@ void _UI_KeyEvent( int key, qboolean down )
 			if ((key == A_MOUSE1 || key == A_ENTER) && down)
 			{
 				menuDef_t *after = Menu_GetFocused();
-				Com_Printf("M5B17 UIPROBE key=%d after menu=%s count=%d\n",
+				Com_Printf("M5B19 UIPROBE key=%d after menu=%s count=%d\n",
 					key, (after && after->window.name) ? after->window.name : "-", Menu_Count());
 			}
 #endif

@@ -1053,7 +1053,7 @@ extern "C" void JKWitnessInit(void)
 		snprintf(szLine, sizeof(szLine), "%s W31ERRTEST result=%s cases=raw-11,raw+13,raw-20013 (gate-only JK_GATE_WITNESS_ERRNO)",
 			jkWitTag, bPass ? "PASS" : "FAIL");
 		JKWitnessEmit(szLine);
-		HLog("M5B17 WITNESSERRTEST %s", bPass ? "PASS" : "FAIL");
+		HLog("M5B19 WITNESSERRTEST %s", bPass ? "PASS" : "FAIL");
 	}
 #endif
 
@@ -1086,7 +1086,7 @@ extern "C" void JKWitnessInit(void)
 	if (!jkWitThread)
 	{
 		jkWitLive = 0;
-		HLog("M5B17 WITNESS sampler threadCreate failed (core=%d) - witness dark this run", iCore);
+		HLog("M5B19 WITNESS sampler threadCreate failed (core=%d) - witness dark this run", iCore);
 		if (jkWitFile)
 		{
 			fclose(jkWitFile);
@@ -1094,7 +1094,7 @@ extern "C" void JKWitnessInit(void)
 		}
 		return;
 	}
-	HLog("M5B17 WITNESS live tag=%s core=%d file=%s", jkWitTag, iCore, jkWitFilePath);
+	HLog("M5B19 WITNESS live tag=%s core=%d file=%s", jkWitTag, iCore, jkWitFilePath);
 }
 
 /* M5B14: stream-live accessor for the bottom-screen UI's
@@ -1140,7 +1140,7 @@ extern "C" void JKWitnessShutdown(void)
 			snprintf(szLine, sizeof(szLine), "%s W31JOINTIMEOUT join=timeout timeout=3s rc=0x%08lx - threadFree skipped (sampler still running; handle leaks to process exit; no W31END this run)",
 				jkWitTag, (unsigned long)rcJoin);
 			JKWitnessEmit(szLine);
-			HLog("M5B17 WITNESS sampler join TIMEOUT rc=0x%08lx - threadFree skipped", (unsigned long)rcJoin);
+			HLog("M5B19 WITNESS sampler join TIMEOUT rc=0x%08lx - threadFree skipped", (unsigned long)rcJoin);
 		}
 		else
 		{

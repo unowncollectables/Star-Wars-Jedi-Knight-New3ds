@@ -58,18 +58,18 @@ static int         s_snddmaShutdownRun = 0;
 
 qboolean SNDDMA_Init(int sampleFrequencyInKHz) {
 	if (s_sndLive) {
-		HLog("M5B17 SNDINIT already live (re-init ignored)");
+		HLog("M5B19 SNDINIT already live (re-init ignored)");
 		return qtrue;
 	}
 	Result rc = ndspInit();
 	if (R_FAILED(rc)) {
-		HLog("M5B17 SNDINIT FAILED ndspInit rc=0x%08lx (khz requested=%d) - engine runs silent; on hardware this usually means sdmc:/3ds/dspfirm.cdc is missing",
+		HLog("M5B19 SNDINIT FAILED ndspInit rc=0x%08lx (khz requested=%d) - engine runs silent; on hardware this usually means sdmc:/3ds/dspfirm.cdc is missing",
 		     (unsigned long)rc, sampleFrequencyInKHz);
 		return qfalse;
 	}
 	s_sndBuf = (short *)linearAlloc(JKA_SND_FRAMES * JKA_SND_CHANNELS * sizeof(short));
 	if (!s_sndBuf) {
-		HLog("M5B17 SNDINIT FAILED linearAlloc(%d bytes) - engine runs silent",
+		HLog("M5B19 SNDINIT FAILED linearAlloc(%d bytes) - engine runs silent",
 		     JKA_SND_FRAMES * JKA_SND_CHANNELS * (int)sizeof(short));
 		ndspExit();
 		return qfalse;
@@ -98,7 +98,7 @@ qboolean SNDDMA_Init(int sampleFrequencyInKHz) {
 
 	s_submits = 0;
 	s_sndLive = true;
-	HLog("M5B17 SNDINIT ok rate=%d channels=%d samplebits=%d samples=%d chunk=%d buf=%p (khz requested=%d, declared rate stands)",
+	HLog("M5B19 SNDINIT ok rate=%d channels=%d samplebits=%d samples=%d chunk=%d buf=%p (khz requested=%d, declared rate stands)",
 	     dma.speed, dma.channels, dma.samplebits, dma.samples,
 	     dma.submission_chunk, (void *)dma.buffer, sampleFrequencyInKHz);
 	return qtrue;
@@ -121,7 +121,7 @@ void SNDDMA_Submit(void) {
 	DSP_FlushDataCache(s_sndBuf, JKA_SND_FRAMES * JKA_SND_CHANNELS * sizeof(short));
 	s_submits++;
 	if ((s_submits % 300) == 0) {
-		HLog("M5B17 SNDSTAT submits=%u dmaPos=%d dspFramePos=%u",
+		HLog("M5B19 SNDSTAT submits=%u dmaPos=%d dspFramePos=%u",
 		     s_submits, SNDDMA_GetDMAPos(),
 		     (unsigned)ndspChnGetSamplePos(0));
 	}
@@ -138,7 +138,7 @@ int SNDDMA_HasShutdownRun(void) {
 void SNDDMA_Shutdown(void) {
 	s_snddmaShutdownRun = 1;	/* M5B14: FIRST statement — see above */
 	if (!s_sndLive) {
-		HLog("M5B17 SNDSHUTDOWN (was not live)");
+		HLog("M5B19 SNDSHUTDOWN (was not live)");
 		return;
 	}
 	ndspChnWaveBufClear(0);
@@ -149,5 +149,5 @@ void SNDDMA_Shutdown(void) {
 	}
 	if (dma.buffer) dma.buffer = NULL;
 	s_sndLive = false;
-	HLog("M5B17 SNDSHUTDOWN ok submits=%u", s_submits);
+	HLog("M5B19 SNDSHUTDOWN ok submits=%u", s_submits);
 }

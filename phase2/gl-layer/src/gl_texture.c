@@ -1139,7 +1139,7 @@ static int jkaEtcABArmB(void)
         FILE *pf = fopen("sdmc:/jka/etc-ab-armb", "rb");
         sArmB = pf ? 1 : 0;
         if (pf) fclose(pf);
-        jkaGL_Log("jkaGL M5B17 ETCAB arm=%c (%s)",
+        jkaGL_Log("jkaGL M5B19 ETCAB arm=%c (%s)",
                   sArmB ? 'B' : 'A',
                   sArmB ? "bypass: mipmapped RGBA8 textures build uncompressed RGBA8"
                         : "shipped ETC1 policy");
@@ -1826,7 +1826,7 @@ static void texSubChkTick(void)
         t = texFind(c->name, 0);
         if (!t || !t->c3dTex || t->c3dTex != c->c3dTex)
         {
-            jkaGL_Log("jkaGL M5B17 TEXSUBCHK tex=%u sub=%u GONE (texture deleted or rebuilt before readback) superseded=%u",
+            jkaGL_Log("jkaGL M5B19 TEXSUBCHK tex=%u sub=%u GONE (texture deleted or rebuilt before readback) superseded=%u",
                       c->name, c->sub, jkaTexSubChkSuperseded);
             continue;
         }
@@ -1837,18 +1837,18 @@ static void texSubChkTick(void)
             if (!base) base = (const unsigned char *)t->dataPtr;
             if (!base)
             {
-                jkaGL_Log("jkaGL M5B17 TEXSUBCHK tex=%u sub=%u NOREAD (no destination pointer) superseded=%u",
+                jkaGL_Log("jkaGL M5B19 TEXSUBCHK tex=%u sub=%u NOREAD (no destination pointer) superseded=%u",
                           c->name, c->sub, jkaTexSubChkSuperseded);
                 continue;
             }
             live = texFnv1a(base, c->bytes);
-            jkaGL_Log("jkaGL M5B17 TEXSUBCHK tex=%u sub=%u staged=%08x readback=%08x %s bytes=%u cpucopy=%08x superseded=%u",
+            jkaGL_Log("jkaGL M5B19 TEXSUBCHK tex=%u sub=%u staged=%08x readback=%08x %s bytes=%u cpucopy=%08x superseded=%u",
                       c->name, c->sub, c->stagedFnv, live,
                       live == c->stagedFnv ? "MATCH" : "DIFF",
                       (unsigned)c->bytes, c->cpuCopyFnv, jkaTexSubChkSuperseded);
         }
 #else
-        jkaGL_Log("jkaGL M5B17 TEXSUBCHK tex=%u sub=%u SKIPPED (host build, no C3D)", c->name, c->sub);
+        jkaGL_Log("jkaGL M5B19 TEXSUBCHK tex=%u sub=%u SKIPPED (host build, no C3D)", c->name, c->sub);
 #endif
     }
 }

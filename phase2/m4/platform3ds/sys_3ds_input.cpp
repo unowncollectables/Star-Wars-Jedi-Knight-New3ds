@@ -337,24 +337,24 @@ static void IN_TapService(void) {
 		 * follows to the same known (0,0). */
 		IN_MouseDelta(-4096, -4096, true);
 		s_tapStage = 2;
-		HLog("M5B17 IN TAP anchor slam (cursor+est -> 0,0) target=(%d,%d)%s",
+		HLog("M5B19 IN TAP anchor slam (cursor+est -> 0,0) target=(%d,%d)%s",
 			s_tapTargetX, s_tapTargetY, s_tapSynthetic ? " [clicktest]" : "");
 	} else if (s_tapStage == 2) {
 		IN_MouseDelta(s_tapTargetX - s_mouseEstX, s_tapTargetY - s_mouseEstY, true);
 		s_tapStage = 3;
-		HLog("M5B17 IN TAP target delta -> est (%d,%d)", s_mouseEstX, s_mouseEstY);
+		HLog("M5B19 IN TAP target delta -> est (%d,%d)", s_mouseEstX, s_mouseEstY);
 	} else if (s_tapStage == 3) {
 		Sys_QueEvent(0, SE_KEY, A_MOUSE1, qtrue, 0, NULL);
 		s_touchBtn = true;
 		s_tapStage = 4;
-		HLog("M5B17 IN TAP click down at (%d,%d)", s_tapTargetX, s_tapTargetY);
+		HLog("M5B19 IN TAP click down at (%d,%d)", s_tapTargetX, s_tapTargetY);
 	} else if (s_tapStage == 4 && s_tapReleased) {
 		Sys_QueEvent(0, SE_KEY, A_MOUSE1, qfalse, 0, NULL);
 		s_touchBtn = false;
 		s_tapStage = 0;
 		s_tapReleased = false;
 		s_tapSynthetic = false;
-		HLog("M5B17 IN TAP click up");
+		HLog("M5B19 IN TAP click up");
 	}
 }
 
@@ -379,14 +379,14 @@ static void IN_ClicktestService(void) {
 	if (!s_clicktestArmed) return;
 	if (s_bottomState == JKIN_BS_LOADING || s_bottomState == JKIN_BS_INGAME) {
 		s_clicktestArmed = false;
-		HLog("M5B17 CLICKTEST disarmed (load/game state reached, steps fired=%d)", s_clicktestStep);
+		HLog("M5B19 CLICKTEST disarmed (load/game state reached, steps fired=%d)", s_clicktestStep);
 		return;
 	}
 	if (s_clicktestStep >= 4) return;
 	if (s_bottomState != JKIN_BS_MENU && s_bottomState != JKIN_BS_CREATION) return;
 	s_clicktestFrames++;
 	if (s_clicktestFrames >= kSteps[s_clicktestStep].at && s_tapStage == 0) {
-		HLog("M5B17 CLICKTEST step %d tap (%d,%d)", s_clicktestStep + 1,
+		HLog("M5B19 CLICKTEST step %d tap (%d,%d)", s_clicktestStep + 1,
 			kSteps[s_clicktestStep].x, kSteps[s_clicktestStep].y);
 		IN_TapBegin(kSteps[s_clicktestStep].x, kSteps[s_clicktestStep].y, true);
 		s_clicktestStep++;
@@ -453,7 +453,7 @@ extern "C" void JKBtm_RequestKeysToggle(void);
 void IN_SetBottomState(int state) {
 	if (state == s_bottomState) return;
 	s_bottomState = state;
-	HLog("M5B17 IN bottom state -> %d (touch routing)", state);
+	HLog("M5B19 IN bottom state -> %d (touch routing)", state);
 	if (state != JKIN_BS_INGAME && state != JKIN_BS_KEYS)
 		IN_ReleaseM5B14State();
 }
@@ -569,7 +569,7 @@ void IN_Init(void *windowData) {
 	in_stickLookScale = Cvar_Get("in_stickLookScale", "0.125", CVAR_ARCHIVE);
 	in_stickLookDz = Cvar_Get("in_stickLookDz", "24", CVAR_ARCHIVE);
 	in_stickLookCurve = Cvar_Get("in_stickLookCurve", "1", CVAR_ARCHIVE);
-	HLog("M5B17 IN sensitivity: in_padMenuScale=%s in_stickLookScale=%s in_stickLookDz=%s in_stickLookCurve=%s (IN_TAP_MS=%d IN_LONG_MS=%d)",
+	HLog("M5B19 IN sensitivity: in_padMenuScale=%s in_stickLookScale=%s in_stickLookDz=%s in_stickLookCurve=%s (IN_TAP_MS=%d IN_LONG_MS=%d)",
 		in_padMenuScale->string, in_stickLookScale->string,
 		in_stickLookDz->string, in_stickLookCurve->string,
 		IN_TAP_MS, IN_LONG_MS);
@@ -581,10 +581,10 @@ void IN_Init(void *windowData) {
 	 * this init is the one that succeeded. */
 	const Result rc = irrstInit();
 	s_irrstLive = (rc == 0);
-	HLog("M5B17 IN irrstInit rc=0x%08lx (%s) - ZL/ZR + C-stick %s",
+	HLog("M5B19 IN irrstInit rc=0x%08lx (%s) - ZL/ZR + C-stick %s",
 		(unsigned long)rc, s_irrstLive ? "ok" : "failed",
 		s_irrstLive ? "live (G1/G2)" : "dark this run");
-	HLog("IN_Init: HID input live M5B17 scheme (G1-G13 + F3 SELECT=KEYS toggle + F4 anchored touch taps)");
+	HLog("IN_Init: HID input live M5B19 scheme (G1-G13 + F3 SELECT=KEYS toggle + F4 anchored touch taps)");
 	/* M5B15 F4 proof driver arm check (marker file, the etc=
 	 * A/B pattern): presence only, read once at init. */
 	{
@@ -592,7 +592,7 @@ void IN_Init(void *windowData) {
 		if (mf) {
 			fclose(mf);
 			s_clicktestArmed = true;
-			HLog("M5B17 CLICKTEST armed (marker sdmc:/jka/jk-clicktest present)");
+			HLog("M5B19 CLICKTEST armed (marker sdmc:/jka/jk-clicktest present)");
 		}
 	}
 }
@@ -743,7 +743,7 @@ void IN_Frame(void) {
 		 * now a pure indicator, and no bottom-screen tap in a
 		 * menu state is ever taken from the game's pointer. */
 		if (down & KEY_SELECT) {
-			IN_FirstFire(FF_SELECT_KEYS, "M5B17 IN: SELECT down -> KEYS surface toggle (F3, pill is indicator-only)");
+			IN_FirstFire(FF_SELECT_KEYS, "M5B19 IN: SELECT down -> KEYS surface toggle (F3, pill is indicator-only)");
 			JKBtm_RequestKeysToggle();
 		}
 	}
@@ -848,7 +848,7 @@ void IN_Frame(void) {
 			 * release — see IN_TapBegin. Drag after the
 			 * click has landed is relative, as before. */
 			if (touching && !s_touchActive && s_tapStage == 0) {
-				IN_FirstFire(FF_TOUCH_PTR, "M5B17 IN: TOUCH pointer down -> staged anchored tap");
+				IN_FirstFire(FF_TOUCH_PTR, "M5B19 IN: TOUCH pointer down -> staged anchored tap");
 				IN_TapBegin(tp.px * IN_TOUCH_SCALE, tp.py * IN_TOUCH_SCALE, false);
 			} else if (touching && s_touchActive && s_tapStage == 4) {
 				IN_MouseDelta((tp.px - s_touchLastX) * IN_TOUCH_SCALE,

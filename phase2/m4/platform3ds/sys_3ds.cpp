@@ -84,7 +84,7 @@ static void StageWatch(const char *msg) {
 	static const Stage stages[] = {
 		{ "FS_Startup",						40, "FS census (real FS_InitFilesystem running)" },
 		{ "Initializing Renderer",			72, "renderer init (CL_InitRef -> rd-vanilla on GL layer)" },
-		{ "Sound Initialization",			88, "sound init (M5B17: NDSP backend, s_initsound 1)" },
+		{ "Sound Initialization",			88, "sound init (M5B19: NDSP backend, s_initsound 1)" },
 		{ "Common Initialization Complete",	88, "common initialization complete" },
 	};
 	for (size_t i = 0; i < sizeof(stages) / sizeof(stages[0]); i++) {
