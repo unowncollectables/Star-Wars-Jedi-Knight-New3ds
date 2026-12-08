@@ -172,6 +172,24 @@ client_boot.o: CXXFLAGS += $(M5BOOTDEF)
 # conviction soak). Empty for every other build.
 main.o: CXXFLAGS += $(JKMAINDEF)
 z_memman_pc.o: CXXFLAGS += $(JKZDEF)
+# M5 rung 14 gate knob: build-m5-14.sh passes JKWITDEF=
+# -DJK_GATE_WITNESS_ERRNO for jk_witness.o only in the
+# witneserrtest gate variant (the synthetic errno-capture
+# self-test inside JKWitnessInit). Empty for every other
+# build, including the ship build.
+jk_witness.o: CXXFLAGS += $(JKWITDEF)
+# M5 rung 15 gate knob: build-m5-15.sh passes JKBTMDEF=
+# -DJK_GATE_BTM_EVERYFRAME for jk_btm.o only in the btmframe
+# gate variant (the F2 experiment: the bottom UI's dirty
+# query always fires). Empty for every other build,
+# including the ship build.
+jk_btm.o: CXXFLAGS += $(JKBTMDEF)
+# M5 rung 15 gate knob: build-m5-15.sh passes JKUIDEF=
+# -DJK_GATE_UIPROBE for ui_main.o only in the uiprobe gate
+# variant (the F4 discriminator prints in _UI_MouseEvent /
+# _UI_KeyEvent). Empty for every other build, including
+# the ship build.
+ui_main.o: CXXFLAGS += $(JKUIDEF)
 ioapi.o unzip.o: CFLAGS += -DUSE_FILE32API
 all: $(OUTPUT).3dsx
 $(OUTPUT).3dsx: $(OUTPUT).elf

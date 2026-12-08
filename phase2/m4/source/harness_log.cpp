@@ -6,6 +6,8 @@
 #include <string.h>
 #include <mutex>
 
+#include "../platform3ds/jk_btm.h" /* M5B14 Lane D: the HStatus sink */
+
 static FILE *g_logFile = NULL;
 
 /* M4-2: HLog is the single choke point for every writer (worker
@@ -46,11 +48,17 @@ void HLog(const char *fmt, ...) {
 void HLogLayer(const char *line) { HLog("GL %s", line); }
 
 /* The bottom screen's one live status line. Change-only: a repeat
- * of the current text costs nothing and touches no hardware. The
- * clear+print happens under the log mutex so a status change can
- * never interleave with an in-flight SD write from the other
- * thread. HStatus never writes the SD log — the log keeps the
- * full stream; the screen keeps the one line Nate can read. */
+ * of the current text costs nothing and touches no hardware.
+ *
+ * M5B14 Lane D (bottom-ui-impl-spec §2/§7): the libctru console is
+ * REPLACED, not coexisted with — its init is deleted from main.cpp
+ * and this function's sink is no longer the console.
+ * HStatus keeps its signature, its change-only compare and its
+ * mutex discipline; the line now feeds the spec UI's status strip
+ * via JKBtm_SetStatus (which normalises the legacy boot/menu
+ * strings per the impl spec §7 disposition table). HStatus never
+ * writes the SD log — the log keeps the full stream; the screen
+ * keeps the one line Nate can read. No caller was rewritten. */
 static char g_statusLine[128] = "";
 
 void HStatus(const char *fmt, ...) {
@@ -65,7 +73,5 @@ void HStatus(const char *fmt, ...) {
   }
   strncpy(g_statusLine, buf, sizeof(g_statusLine) - 1);
   g_statusLine[sizeof(g_statusLine) - 1] = 0;
-  consoleClear();
-  printf("%s", g_statusLine);
-  fflush(stdout);
+  JKBtm_SetStatus(g_statusLine);
 }

@@ -1,0 +1,731 @@
+/* jk_btm.cpp — M5B14 Lane D: bottom-screen spec UI (see jk_btm.h).
+ *
+ * DEVIATIONS FROM THE IMPL SPEC, named in the open (the impl doc
+ * for M5B14 must record these):
+ *  1. Text atlas: impl spec §3.6 specifies the libctru system font's
+ *     sheet textures as the glyph atlas. Those sheets are GPU-side
+ *     C3D_Tex objects; this module composes into a CPU cached
+ *     surface (§3.4) and the GL layer exposes no path to bind a
+ *     foreign C3D_Tex. This build therefore rasterises an embedded
+ *     5x7 bitmap font (code-generated, no shipped font file, no game
+ *     asset — §3.6's no-assets rule holds) into the cached surface.
+ *     Consequence: glyph heights are 7px at scale 1 / 14px at
+ *     scale 2, near but not exactly the §2 token sizes (wordmark 15,
+ *     headline 17, body 10). The init receipt names the atlas
+ *     honestly: atlas=builtin5x7.
+ *  2. Composition is into a CPU RGBA surface (512x256 texture, the
+ *     320x240 panel in its top-left) uploaded whole on transfer —
+ *     the §3.4 cached-surface shape, with the upload as the transfer.
+ *
+ * INTEGRATION HOOKS (client_boot.cpp is another lane's file in
+ * M5B14; these are the exact calls the integration pass adds there —
+ * every one is a one-liner at an existing landmark):
+ *  - MENU REACHED block:        JKBtm_SetState(JKBTM_MENU);
+ *  - M5_LoadStartedHook():      JKBtm_SetState(JKBTM_LOADING);
+ *                               + JKBtm_SetMapName(<bsp name>) —
+ *                               the name latch itself rides the
+ *                               cm_load.cpp hook (impl §6.2 #7).
+ *  - MAP REACHED block:         JKBtm_SetState(JKBTM_INGAME);
+ *  - per-frame poll (the one that already reads M4_CLSState() /
+ *    M4_KeyCatchers()): CA_ACTIVE && KEYCATCH_UI -> PAUSED, cleared
+ *    -> INGAME; preview discriminator (jkaGLDebugPreviewDraws
+ *    totals rising while CA_DISCONNECTED) -> CREATION;
+ *    JKBtm_SetWitnessLive(JKWitnessStreamLive()) — A1's one caller.
+ *    NOTE: jk_witness.cpp publishes no stream-live accessor today;
+ *    the witness lane adds JKWitnessStreamLive() (jkWitNetUp &&
+ *    adopted/flowing, as the module itself reports it) to
+ *    jka_witness.h. Until then witlive reads 0 (hollow dot) — a
+ *    display default, never a dependency (gate D2).
+ *  - LOADING counts feed from the same poll (<=10 Hz is enforced
+ *    here): JKBtm_SetCounts(1, entN, entTotal, zoneMB) with the
+ *    entity accessor (impl §6.2 #9) and the zone live-bytes getter
+ *    (impl §6.2 #8, sum of zoneStats[].iCurrent in z_memman_pc.cpp).
+ *    Until wired, ENTITIES/ZONE render "-" per the honesty rule.
+ */
+
+#include "jk_btm.h"
+
+#include <3ds.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+
+#include "../source/harness_log.h"
+#include "jka_gl.h"
+#include "jka_gl_platform.h"
+#include "m4_platform.h" /* g_m4BuildTag — the header tag's single source */
+#include "client/keycodes.h" /* M5B14 integration: KEYS surface keynums */
+
+/* M5B14 integration — the input seam's exported entry points
+ * (sys_3ds_input.cpp, Lane E): state notification on every change
+ * (values mirror JKIN_BS_*) and the KEYS surface's event queues. */
+void IN_SetBottomState(int state);
+void IN_QueueCharEvent(int ch);
+void IN_QueueKeyEvent(int keynum, int down);
+void IN_QueueConsoleToggle(void);
+
+/* ------------------------------------------------------------------ */
+/* Tokens (impl spec §3.8 / kit §2.2, JK column)                       */
+/* ------------------------------------------------------------------ */
+typedef struct { unsigned char r, g, b; } RGB;
+static const RGB kBgTop    = { 0x04, 0x06, 0x10 };
+static const RGB kBgBottom = { 0x09, 0x10, 0x2C };
+static const RGB kAccent   = { 0x57, 0xB6, 0xFF }; /* saber blue */
+static const RGB kAccent2  = { 0x9F, 0xB4, 0xD8 }; /* silver */
+static const RGB kInk      = { 0xF0, 0xF4, 0xFA };
+static const RGB kDim      = { 0x8C, 0x98, 0xAF };
+static const RGB kStrip    = { 0x00, 0x00, 0x00 };
+static const RGB kWhite    = { 0xFF, 0xFF, 0xFF };
+/* bar track = bg-bottom lightened ~15% (toward white) */
+static const RGB kTrack    = { 0x2E, 0x37, 0x4D };
+
+/* Geometry (kit §1.1 grid; A3 slot). */
+#define PANEL_W 320
+#define PANEL_H 240
+#define TEX_W 512
+#define TEX_H 256
+#define MARGIN 16
+#define RULE_Y 40
+#define STRIP_Y 216
+#define PILL_X0 240
+#define PILL_X1 304
+#define PILL_Y0 219
+#define PILL_Y1 237
+#define BAR_X0 16
+#define BAR_X1 272
+#define BAR_Y 128
+#define BAR_H 10
+
+/* ------------------------------------------------------------------ */
+/* 5x7 bitmap font (code-generated shapes; uppercase set — lowercase  */
+/* folds to uppercase at draw time). Rows are 5 bits, MSB left.       */
+/* ------------------------------------------------------------------ */
+typedef struct { char c; unsigned char row[7]; } Glyph;
+static const Glyph kGlyphs[] = {
+	{ 'A', { 0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11 } },
+	{ 'B', { 0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E } },
+	{ 'C', { 0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E } },
+	{ 'D', { 0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C } },
+	{ 'E', { 0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F } },
+	{ 'F', { 0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10 } },
+	{ 'G', { 0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F } },
+	{ 'H', { 0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11 } },
+	{ 'I', { 0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E } },
+	{ 'J', { 0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C } },
+	{ 'K', { 0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11 } },
+	{ 'L', { 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F } },
+	{ 'M', { 0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11 } },
+	{ 'N', { 0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11 } },
+	{ 'O', { 0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E } },
+	{ 'P', { 0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10 } },
+	{ 'Q', { 0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D } },
+	{ 'R', { 0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11 } },
+	{ 'S', { 0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E } },
+	{ 'T', { 0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04 } },
+	{ 'U', { 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E } },
+	{ 'V', { 0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04 } },
+	{ 'W', { 0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11 } },
+	{ 'X', { 0x11, 0x0A, 0x04, 0x04, 0x04, 0x0A, 0x11 } },
+	{ 'Y', { 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04, 0x04 } },
+	{ 'Z', { 0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F } },
+	{ '0', { 0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E } },
+	{ '1', { 0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E } },
+	{ '2', { 0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F } },
+	{ '3', { 0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E } },
+	{ '4', { 0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02 } },
+	{ '5', { 0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E } },
+	{ '6', { 0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E } },
+	{ '7', { 0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08 } },
+	{ '8', { 0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E } },
+	{ '9', { 0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C } },
+	{ '.', { 0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C } },
+	{ ',', { 0x00, 0x00, 0x00, 0x00, 0x0C, 0x04, 0x08 } },
+	{ ':', { 0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00 } },
+	{ ';', { 0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x04, 0x08 } },
+	{ '-', { 0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00 } },
+	{ '\'', { 0x04, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00 } },
+	{ '/', { 0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10 } },
+	{ '%', { 0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03 } },
+	{ '+', { 0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00 } },
+	{ '(', { 0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02 } },
+	{ ')', { 0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08 } },
+	{ '!', { 0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04 } },
+	{ '?', { 0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04 } },
+	{ '=', { 0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00 } },
+	{ '<', { 0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02 } },
+	{ '>', { 0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08 } },
+	{ '_', { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F } },
+	{ ' ', { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 } },
+};
+static const Glyph *GlyphFor(char c) {
+	if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+	for (size_t i = 0; i < sizeof(kGlyphs) / sizeof(kGlyphs[0]); i++)
+		if (kGlyphs[i].c == c) return &kGlyphs[i];
+	return &kGlyphs[sizeof(kGlyphs) / sizeof(kGlyphs[0]) - 1]; /* space */
+}
+static int TextWidth(const char *s, int scale, int tracking) {
+	int n = 0;
+	while (*s++) n++;
+	return n ? (n * 6 - 1 + (n - 1) * tracking) * scale : 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Module state                                                        */
+/* ------------------------------------------------------------------ */
+static int   s_inited = 0;
+static int   s_failed = 0;              /* §3.2: inert, logged once */
+static int   s_state = JKBTM_BOOT;      /* latched pre-init too */
+static char  s_status[128] = "";        /* HStatus feed (normalised) */
+static int   s_statusFresh = 0;         /* feed set since state entry */
+static char  s_stage[96] = "";          /* loadscreen stage headline */
+static char  s_mapName[64] = "";        /* CM-claim latch */
+static char  s_dataLine[96] = "";       /* BOOT data-check latch */
+static int   s_bspDone = 0;
+static long  s_entN = -1, s_entTotal = -1;
+static float s_zoneMB = -1.0f;
+static int   s_witLive = 0;
+static int   s_dirty = 1;               /* surface needs recomposition */
+static int   s_transferDirty = 1;       /* surface newer than transfer */
+static int   s_forceTransfer = 1;       /* state entry bypasses coalesce */
+static unsigned long long s_lastTransferMs = 0;
+static int   s_pulsePhase = 0;
+static int   s_prevState = JKBTM_MENU;  /* M5B14 int.: KEYS exit target */
+static int   s_touchWasDown = 0;        /* M5B14 int.: touch edge detect */
+static int   s_draws = 0, s_transfers = 0;
+static unsigned int s_tex = 0;          /* GL texture name (0 = none) */
+static unsigned char *s_surface = NULL; /* TEX_W x TEX_H RGBA8 */
+
+static const char *StateName(int st) {
+	switch (st) {
+	case JKBTM_BOOT: return "BOOT";
+	case JKBTM_MENU: return "MENU";
+	case JKBTM_CREATION: return "CREATION";
+	case JKBTM_LOADING: return "LOADING";
+	case JKBTM_INGAME: return "INGAME";
+	case JKBTM_PAUSED: return "PAUSED";
+	case JKBTM_KEYS: return "KEYS";
+	default: return "BOOT";
+	}
+}
+static int StateHasPill(int st) { return st != JKBTM_LOADING; } /* A2 */
+
+static void CopyBuf(char *dst, size_t cap, const char *src) {
+	if (!src) src = "";
+	size_t i = 0;
+	for (; src[i] && i + 1 < cap; i++) dst[i] = src[i];
+	dst[i] = 0;
+}
+/* Change-compared fixed-buffer write; returns 1 on a real change. */
+static int SetBuf(char *dst, size_t cap, const char *src) {
+	char tmp[160];
+	CopyBuf(tmp, sizeof(tmp) < cap ? sizeof(tmp) : cap, src);
+	if (strcmp(dst, tmp) == 0) return 0;
+	CopyBuf(dst, cap, tmp);
+	return 1;
+}
+static void MarkDirty(void) { s_dirty = 1; s_transferDirty = 1; }
+
+/* ------------------------------------------------------------------ */
+/* CPU composition into the cached surface                             */
+/* ------------------------------------------------------------------ */
+static void PutPx(int x, int y, RGB c) {
+	if (x < 0 || y < 0 || x >= PANEL_W || y >= PANEL_H) return;
+	unsigned char *p = s_surface + ((size_t)y * TEX_W + (size_t)x) * 4;
+	p[0] = c.r; p[1] = c.g; p[2] = c.b; p[3] = 0xFF;
+}
+static RGB Lerp(RGB a, RGB b, float t) {
+	RGB o;
+	o.r = (unsigned char)(a.r + (b.r - a.r) * t);
+	o.g = (unsigned char)(a.g + (b.g - a.g) * t);
+	o.b = (unsigned char)(a.b + (b.b - a.b) * t);
+	return o;
+}
+static void FillRect(int x0, int y0, int x1, int y1, RGB c) {
+	for (int y = y0; y < y1; y++)
+		for (int x = x0; x < x1; x++) PutPx(x, y, c);
+}
+static void StrokeRoundRect(int x0, int y0, int x1, int y1, int rad, RGB c) {
+	/* 1px outline: straight runs + quarter arcs (generated shape). */
+	for (int x = x0 + rad; x < x1 - rad; x++) { PutPx(x, y0, c); PutPx(x, y1 - 1, c); }
+	for (int y = y0 + rad; y < y1 - rad; y++) { PutPx(x0, y, c); PutPx(x1 - 1, y, c); }
+	for (int i = 0; i < rad; i++) {
+		int dx = rad - 1 - i;
+		int dy = (int)(rad - sqrtf((float)(rad * rad - dx * dx)) + 0.5f);
+		PutPx(x0 + i, y0 + dy, c); PutPx(x1 - 1 - i, y0 + dy, c);
+		PutPx(x0 + i, y1 - 1 - dy, c); PutPx(x1 - 1 - i, y1 - 1 - dy, c);
+		PutPx(x0 + dy, y0 + i, c); PutPx(x1 - 1 - dy, y0 + i, c);
+		PutPx(x0 + dy, y1 - 1 - i, c); PutPx(x1 - 1 - dy, y1 - 1 - i, c);
+	}
+}
+static void FillCircle(int cx, int cy, int r, RGB c) {
+	for (int y = -r; y <= r; y++)
+		for (int x = -r; x <= r; x++)
+			if (x * x + y * y <= r * r) PutPx(cx + x, cy + y, c);
+}
+static void StrokeCircle(int cx, int cy, int r, RGB c) {
+	for (int y = -r; y <= r; y++)
+		for (int x = -r; x <= r; x++) {
+			int d = x * x + y * y;
+			if (d <= r * r && d > (r - 1) * (r - 1)) PutPx(cx + x, cy + y, c);
+		}
+}
+static void DrawText(int x, int y, const char *s, int scale, int tracking, RGB c) {
+	int cx = x;
+	for (; *s; s++) {
+		const Glyph *g = GlyphFor(*s);
+		for (int row = 0; row < 7; row++)
+			for (int col = 0; col < 5; col++)
+				if (g->row[row] & (0x10 >> col))
+					FillRect(cx + col * scale, y + row * scale,
+						 cx + (col + 1) * scale, y + (row + 1) * scale, c);
+		cx += (6 + tracking) * scale;
+	}
+}
+static void DrawTextGrad(int x, int y, const char *s, int scale, RGB top, RGB bot) {
+	/* wordmark gradient: colour lerps per glyph row band */
+	int cx = x;
+	for (; *s; s++) {
+		const Glyph *g = GlyphFor(*s);
+		for (int row = 0; row < 7; row++) {
+			RGB c = Lerp(top, bot, row / 6.0f);
+			for (int col = 0; col < 5; col++)
+				if (g->row[row] & (0x10 >> col))
+					FillRect(cx + col * scale, y + row * scale,
+						 cx + (col + 1) * scale, y + (row + 1) * scale, c);
+		}
+		cx += 6 * scale;
+	}
+}
+
+/* The strip line for the current state (impl spec §5/§7). */
+static void StripText(char *out, size_t cap) {
+	if (s_state == JKBTM_LOADING && s_mapName[0]) {
+		snprintf(out, cap, "Loading %s", s_mapName);
+		return;
+	}
+	if (s_state == JKBTM_INGAME && s_mapName[0]) {
+		CopyBuf(out, cap, s_mapName);
+		return;
+	}
+	if (s_statusFresh && s_status[0]) {
+		CopyBuf(out, cap, s_status);
+		return;
+	}
+	switch (s_state) {
+	case JKBTM_BOOT: CopyBuf(out, cap, "Starting..."); break;
+	case JKBTM_MENU: CopyBuf(out, cap, "Main menu"); break;
+	case JKBTM_CREATION: CopyBuf(out, cap, "Character creation"); break;
+	case JKBTM_LOADING: CopyBuf(out, cap, "Loading..."); break;
+	case JKBTM_INGAME: CopyBuf(out, cap, "In game"); break;
+	case JKBTM_PAUSED: CopyBuf(out, cap, "Paused"); break;
+	case JKBTM_KEYS: CopyBuf(out, cap, "Text entry"); break;
+	default: CopyBuf(out, cap, ""); break;
+	}
+}
+
+static int BarCountable(void) { return s_entTotal > 0; }
+
+/* M5B14 integration — cell drawing for the INGAME selection grid
+ * (input-completion-design §4: geometry EXACTLY the input seam's
+ * IN_GRID_* hit-test constants) and the KEYS keyboard. */
+static void DrawCell(int x0, int y0, int x1, int y1, const char *label) {
+	StrokeRoundRect(x0, y0, x1, y1, 4, kDim);
+	DrawText(x0 + (x1 - x0 - TextWidth(label, 1, 0)) / 2,
+			 y0 + (y1 - y0 - 7) / 2, label, 1, 0, kInk);
+}
+static void DrawGrid(void) {
+	static const char *kWpn[11] = { "1","2","3","4","5","6","7","8","9","0","-" };
+	static const char *kFrc[6]  = { "<","F1","F2","F3","F4",">" };
+	static const char *kUtl[5]  = { "WALK","CAM","CENTRE","SAVE","LOAD" };
+	int i;
+	for (i = 0; i < 11; i++) DrawCell(i * 29, 40, i * 29 + 29, 88, kWpn[i]);
+	for (i = 0; i < 6; i++)  DrawCell(i * 53, 104, i * 53 + 53, 152, kFrc[i]);
+	for (i = 0; i < 5; i++)  DrawCell(i * 64, 168, i * 64 + 64, 216, kUtl[i]);
+}
+#define KB_ROW_Y(r) (64 + (r) * 32)
+#define KB_ROW_H 26
+#define KB_UTIL_Y 190
+#define KB_UTIL_H 24
+static void DrawKeyboard(void) {
+	static const char *kRows[4] = { "1234567890", "QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM" };
+	DrawText(MARGIN, 50, "TEXT ENTRY", 1, 1, kDim);
+	for (int r = 0; r < 4; r++) {
+		int y0 = KB_ROW_Y(r);
+		if (r == 3) {
+			for (int c = 0; c < 7; c++) {
+				char lbl[2] = { kRows[r][c], 0 };
+				DrawCell(c * 32, y0, c * 32 + 32, y0 + KB_ROW_H, lbl);
+			}
+			DrawCell(224, y0, 320, y0 + KB_ROW_H, "DEL");
+		} else {
+			for (int c = 0; c < 10; c++) {
+				char lbl[2] = { kRows[r][c], 0 };
+				DrawCell(c * 32, y0, c * 32 + 32, y0 + KB_ROW_H, lbl);
+			}
+		}
+	}
+	DrawCell(0, KB_UTIL_Y, 64, KB_UTIL_Y + KB_UTIL_H, "ESC");
+	DrawCell(64, KB_UTIL_Y, 192, KB_UTIL_Y + KB_UTIL_H, "SPACE");
+	DrawCell(192, KB_UTIL_Y, 256, KB_UTIL_Y + KB_UTIL_H, "CON");
+	DrawCell(256, KB_UTIL_Y, 320, KB_UTIL_Y + KB_UTIL_H, "ENTER");
+}
+
+static void Compose(void) {
+	/* background: vertical gradient, full panel */
+	for (int y = 0; y < PANEL_H; y++) {
+		RGB c = Lerp(kBgTop, kBgBottom, y / (float)(PANEL_H - 1));
+		FillRect(0, y, PANEL_W, y + 1, c);
+	}
+	const int headerState = (s_state != JKBTM_INGAME);
+	if (headerState) {
+		DrawTextGrad(MARGIN, 12, "JEDI KNIGHT", 2, kWhite, kAccent2);
+		/* build tag: right-aligned, from g_m4BuildTag (single source) */
+		const char *tag = g_m4BuildTag ? g_m4BuildTag : "";
+		DrawText(PANEL_W - MARGIN - TextWidth(tag, 1, 0), 16, tag, 1, 0, kDim);
+		FillRect(MARGIN, RULE_Y, PANEL_W - MARGIN, RULE_Y + 2, kAccent);
+	}
+	/* state block */
+	char buf[160];
+	switch (s_state) {
+	case JKBTM_BOOT:
+		DrawText(MARGIN, 56, "STARTING", 1, 1, kDim);
+		DrawText(MARGIN, 72, "Jedi Knight Academy", 2, 0, kInk);
+		if (s_dataLine[0]) DrawText(MARGIN, 100, s_dataLine, 1, 0, kDim);
+		break;
+	case JKBTM_LOADING: {
+		DrawText(MARGIN, 56, "LOADING", 1, 1, kDim);
+		DrawText(MARGIN, 72, s_stage[0] ? s_stage : "Loading map", 2, 0, kInk);
+		if (s_mapName[0]) DrawText(MARGIN, 100, s_mapName, 1, 0, kDim);
+		/* bar: track always; fill + percentage ONLY on a truthful
+		 * n/total (§5.5) — else the dot pulse is the signal */
+		StrokeRoundRect(BAR_X0, BAR_Y, BAR_X1, BAR_Y + BAR_H, 5, kTrack);
+		FillRect(BAR_X0 + 1, BAR_Y + 1, BAR_X1 - 1, BAR_Y + BAR_H - 1, kTrack);
+		if (BarCountable()) {
+			long n = s_entN < 0 ? 0 : (s_entN > s_entTotal ? s_entTotal : s_entN);
+			float frac = (float)n / (float)s_entTotal;
+			int fillW = (int)((BAR_X1 - BAR_X0 - 2) * frac);
+			if (fillW > 0) FillRect(BAR_X0 + 1, BAR_Y + 1, BAR_X0 + 1 + fillW, BAR_Y + BAR_H - 1, kAccent);
+			snprintf(buf, sizeof(buf), "%d%%", (int)(frac * 100.0f + 0.5f));
+			DrawText(PANEL_W - MARGIN - TextWidth(buf, 2, 0), BAR_Y - 2, buf, 2, 0, kInk);
+		}
+		/* counts row: fixed slots x 16/116/216, never reflowed */
+		static const int kSlotX[3] = { 16, 116, 216 };
+		static const char *kSlotLabel[3] = { "BSP", "ENTITIES", "ZONE" };
+		char val[3][48];
+		snprintf(val[0], sizeof(val[0]), "%s", s_bspDone ? "DONE" : "-");
+		if (s_entTotal > 0) snprintf(val[1], sizeof(val[1]), "%ld / %ld", s_entN < 0 ? 0L : s_entN, s_entTotal);
+		else CopyBuf(val[1], sizeof(val[1]), "-");
+		if (s_zoneMB >= 0.0f) snprintf(val[2], sizeof(val[2]), "%.1f MB", (double)s_zoneMB);
+		else CopyBuf(val[2], sizeof(val[2]), "-");
+		for (int i = 0; i < 3; i++) {
+			DrawText(kSlotX[i], 156, kSlotLabel[i], 1, 1, kDim);
+			DrawText(kSlotX[i], 172, val[i], 2, 0, kInk);
+		}
+		break;
+	}
+	case JKBTM_PAUSED:
+		DrawText(MARGIN, 56, "PAUSED", 1, 1, kDim);
+		if (s_mapName[0]) DrawText(MARGIN, 72, s_mapName, 2, 0, kInk);
+		/* subline empty: no LEVELCLK source wired (kit §8.5) */
+		break;
+	case JKBTM_INGAME:
+		/* M5B14 integration: the input seam's selection grid,
+		 * rendered at its own hit-test geometry (Lane E). */
+		DrawGrid();
+		break;
+	case JKBTM_KEYS:
+		/* M5B14 integration: the KEYS text-entry surface (G9). */
+		DrawKeyboard();
+		break;
+	default: /* MENU / CREATION: state block EMPTY */
+		break;
+	}
+	/* status strip: the ONLY always-on element (full bleed black) */
+	FillRect(0, STRIP_Y, PANEL_W, PANEL_H, kStrip);
+	/* dot: fill = witness liveness (A1); motion = load pulse */
+	{
+		const int cx = 22, cy = STRIP_Y + 12, r = 5;
+		int pulseOn = 1;
+		if (s_state == JKBTM_LOADING && !BarCountable())
+			pulseOn = s_pulsePhase;
+		if (s_witLive) {
+			if (pulseOn) FillCircle(cx, cy, r, kAccent);
+			else StrokeCircle(cx, cy, r, kAccent);
+		} else {
+			StrokeCircle(cx, cy, r, kDim);
+			if (s_state == JKBTM_LOADING && !BarCountable() && pulseOn)
+				FillCircle(cx, cy, 2, kDim);
+		}
+	}
+	StripText(buf, sizeof(buf));
+	DrawText(34, STRIP_Y + 8, buf, 1, 0, kInk);
+	/* toggle pill (A3): exact slot, dim outline only.
+	 * M5B15 F3: a pure indicator (KEYS / DONE by state) — it
+	 * owns no touch hitbox outside the KEYS surface; SELECT
+	 * toggles KEYS (JKBtm_RequestKeysToggle). EXEMPT in
+	 * LOADING (A2) — the slot is simply empty there. */
+	if (StateHasPill(s_state)) {
+		StrokeRoundRect(PILL_X0, PILL_Y0, PILL_X1, PILL_Y1, 7, kDim);
+		const char *lbl = (s_state == JKBTM_KEYS) ? "DONE" : "KEYS";
+		DrawText(PILL_X0 + (64 - TextWidth(lbl, 1, 0)) / 2, PILL_Y0 + 5, lbl, 1, 0, kDim);
+	}
+	s_dirty = 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Setters (fixed-buffer, change-compared, no allocation, no GL)       */
+/* ------------------------------------------------------------------ */
+extern "C" void JKBtm_Init(void) {
+	if (s_inited) return;
+	s_inited = 1;
+	if (!jkaGL_BottomTargetReady()) {
+		s_failed = 1;
+		HLog("jkaGL: bottom target create failed - bottom UI disabled");
+		return;
+	}
+	s_surface = (unsigned char *)malloc((size_t)TEX_W * TEX_H * 4);
+	if (!s_surface) {
+		s_failed = 1;
+		HLog("jkaGL: bottom target create failed - bottom UI disabled");
+		return;
+	}
+	memset(s_surface, 0, (size_t)TEX_W * TEX_H * 4);
+	jkaGLGenTextures(1, &s_tex);
+	jkaGLBindTexture(GL_TEXTURE_2D, s_tex);
+	jkaGLTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	jkaGLTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	jkaGLTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	jkaGLTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	s_state = JKBTM_BOOT;
+	s_statusFresh = 0;
+	MarkDirty();
+	s_forceTransfer = 1;
+	HLog("JKBTM init ok surface=320x240 atlas=builtin5x7");
+	HLog("JKBTM state=BOOT pill=%d", StateHasPill(JKBTM_BOOT));
+	IN_SetBottomState(JKBTM_BOOT); /* M5B14 integration: seam routing */
+}
+
+extern "C" void JKBtm_SetState(int state) {
+	if (state < JKBTM_BOOT || state > JKBTM_KEYS) return;
+	if (state == s_state && s_inited) return;
+	s_state = state;
+	s_statusFresh = 0;
+	MarkDirty();
+	s_forceTransfer = 1;
+	if (s_inited && !s_failed)
+		HLog("JKBTM state=%s pill=%d", StateName(state), StateHasPill(state));
+	/* M5B14 integration: the input seam routes touch by this
+	 * state (Lane E's contract) — notify on every real change. */
+	IN_SetBottomState(state);
+}
+
+extern "C" void JKBtm_SetStatus(const char *line) {
+	/* §7 disposition: the legacy boot/menu strings die here — their
+	 * activity survives as strip text, their tag lives in the header. */
+	char norm[128];
+	if (line && strstr(line, " - starting")) CopyBuf(norm, sizeof(norm), "Starting...");
+	else if (line && strstr(line, " - menu")) CopyBuf(norm, sizeof(norm), "Main menu");
+	else CopyBuf(norm, sizeof(norm), line ? line : "");
+	if (SetBuf(s_status, sizeof(s_status), norm)) {
+		s_statusFresh = 1;
+		MarkDirty();
+	}
+}
+
+extern "C" void JKBtm_SetStage(const char *stage) {
+	if (SetBuf(s_stage, sizeof(s_stage), stage ? stage : "")) MarkDirty();
+}
+
+extern "C" void JKBtm_SetMapName(const char *name) {
+	if (SetBuf(s_mapName, sizeof(s_mapName), name ? name : "")) MarkDirty();
+}
+
+extern "C" void JKBtm_SetDataLine(const char *line) {
+	if (SetBuf(s_dataLine, sizeof(s_dataLine), line ? line : "")) MarkDirty();
+}
+
+extern "C" void JKBtm_SetCounts(int bspDone, long entN, long entTotal, float zoneMB) {
+	int changed = 0;
+	if (!!bspDone != s_bspDone) { s_bspDone = !!bspDone; changed = 1; }
+	if (entN != s_entN) { s_entN = entN; changed = 1; }
+	if (entTotal != s_entTotal) { s_entTotal = entTotal; changed = 1; }
+	if ((zoneMB != zoneMB) != (s_zoneMB != s_zoneMB) ||
+		(zoneMB == zoneMB && s_zoneMB == s_zoneMB && fabsf(zoneMB - s_zoneMB) > 0.05f)) {
+		s_zoneMB = zoneMB; changed = 1;
+	}
+	if (changed) MarkDirty();
+}
+
+extern "C" void JKBtm_SetWitnessLive(int live) {
+	live = !!live;
+	if (live == s_witLive) return;
+	s_witLive = live;
+	MarkDirty(); /* fill change only — never a periodic transfer */
+}
+
+/* M5B14 integration — touch polling for the KEYS surface.
+ * Runs inside the layer's per-frame dirty query (present
+ * path, client thread): a plain HID state read, edge-detected
+ * here. In INGAME the input seam owns touch (the grid); in
+ * KEYS this module hit-tests its own keyboard (the seam does
+ * not consume touch in KEYS/LOADING, by Lane E's routing).
+ * M5B15 F3: the pill toggle branch that used to live here is
+ * DELETED — in non-KEYS states this module hit-tests NOTHING,
+ * so no bottom-screen tap can be taken from the game's menu
+ * pointer. KEYS is entered/left via SELECT (the seam calls
+ * JKBtm_RequestKeysToggle) or the KEYS surface's own cells. */
+static int InPill(int x, int y) {
+	return x >= PILL_X0 && x < PILL_X1 && y >= PILL_Y0 && y < PILL_Y1;
+}
+static void KeysTap(int px, int py) {
+	static const char *kRows[4] = { "1234567890", "QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM" };
+	if (InPill(px, py)) { JKBtm_SetState(s_prevState); return; }
+	for (int r = 0; r < 4; r++) {
+		int y0 = KB_ROW_Y(r);
+		if (py >= y0 && py < y0 + KB_ROW_H) {
+			int col = px / 32;
+			if (r == 3 && col >= 7) {
+				IN_QueueKeyEvent(A_BACKSPACE, 1);
+				IN_QueueKeyEvent(A_BACKSPACE, 0);
+				return;
+			}
+			if (col < 10) {
+				char c = kRows[r][col];
+				if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+				IN_QueueCharEvent(c);
+			}
+			return;
+		}
+	}
+	if (py >= KB_UTIL_Y && py < KB_UTIL_Y + KB_UTIL_H) {
+		if (px < 64) {
+			IN_QueueKeyEvent(A_ESCAPE, 1);
+			IN_QueueKeyEvent(A_ESCAPE, 0);
+		} else if (px < 192) {
+			IN_QueueCharEvent(' ');
+		} else if (px < 256) {
+			IN_QueueConsoleToggle();
+			JKBtm_SetState(s_prevState);
+		} else {
+			IN_QueueKeyEvent(A_ENTER, 1);
+			IN_QueueKeyEvent(A_ENTER, 0);
+			JKBtm_SetState(s_prevState);
+		}
+	}
+}
+static void PollTouch(void) {
+	touchPosition tp;
+	hidTouchRead(&tp);
+	int down = (hidKeysHeld() & KEY_TOUCH) != 0;
+	if (down && !s_touchWasDown) {
+		if (s_state == JKBTM_KEYS) KeysTap((int)tp.px, (int)tp.py);
+		/* M5B15 F3: no non-KEYS hit-testing here any more. */
+	}
+	s_touchWasDown = down;
+}
+
+/* M5B15 F3: the KEYS toggle (SELECT, via the input seam). */
+extern "C" void JKBtm_RequestKeysToggle(void) {
+	if (!s_inited || s_failed) return;
+	if (s_state == JKBTM_KEYS) {
+		JKBtm_SetState(s_prevState);
+		return;
+	}
+	if (StateHasPill(s_state)) {
+		s_prevState = s_state;
+		JKBtm_SetState(JKBTM_KEYS);
+	}
+}
+
+/* M5B15 F2 gate experiment (diagnostic twins only, never the
+ * ship build): JK_GATE_BTM_EVERYFRAME makes the dirty query
+ * always fire, so the gate can separate "the hook rarely
+ * draws" from "the bottom target's display transfer never
+ * presents" for the Azahar pure-white bottom screen. */
+#ifdef JK_GATE_BTM_EVERYFRAME
+static int BtmGateEveryFrame(void) { return 1; }
+#else
+static int BtmGateEveryFrame(void) { return 0; }
+#endif
+
+extern "C" int JKBtm_TransferDirty(void) {
+	if (!s_inited || s_failed) return 0;
+	PollTouch();
+	if (BtmGateEveryFrame()) return 1;
+	/* the 2 Hz pulse is the one sanctioned periodic redraw, and it
+	 * is evaluated here (a query) rather than by any timer/thread */
+	if (s_state == JKBTM_LOADING && !BarCountable()) {
+		int phase = (int)((osGetTime() / 250ULL) & 1ULL);
+		if (phase != s_pulsePhase) return 1;
+	}
+	return s_transferDirty ? 1 : 0;
+}
+
+extern "C" void JKBtm_DrawIntoFrame(void) {
+	if (!s_inited || s_failed || !s_surface || !s_tex) return;
+	/* pulse phase maintenance (2 Hz, LOADING + uncountable only) */
+	if (s_state == JKBTM_LOADING && !BarCountable()) {
+		int phase = (int)((osGetTime() / 250ULL) & 1ULL);
+		if (phase != s_pulsePhase) { s_pulsePhase = phase; MarkDirty(); }
+	}
+	if (!s_transferDirty && !BtmGateEveryFrame()) return;
+	/* coalescing: <=10 Hz during loads; state entries force through */
+	unsigned long long now = osGetTime();
+	if (s_state == JKBTM_LOADING && !s_forceTransfer && !BtmGateEveryFrame() &&
+		s_lastTransferMs && now - s_lastTransferMs < 100ULL)
+		return;
+	if (s_dirty) Compose();
+	/* transfer: upload the cached surface, draw ONE textured quad.
+	 * The layer has already selected the bottom target; we restore
+	 * the GL state we borrowed, loadscreen-style. */
+	jkaGLViewport(0, 0, PANEL_W, PANEL_H);
+	jkaGLDisable(GL_DEPTH_TEST);
+	jkaGLDisable(GL_BLEND);
+	jkaGLDisable(GL_ALPHA_TEST);
+	jkaGLDisable(GL_STENCIL_TEST);
+	jkaGLDisable(GL_FOG);
+	jkaGLDisable(GL_CULL_FACE);
+	jkaGLActiveTextureARB(GL_TEXTURE0_ARB);
+	jkaGLEnable(GL_TEXTURE_2D);
+	jkaGLBindTexture(GL_TEXTURE_2D, s_tex);
+	jkaGLTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, TEX_W, TEX_H, 0,
+					GL_RGBA, GL_UNSIGNED_BYTE, s_surface);
+	jkaGLMatrixMode(GL_PROJECTION);
+	jkaGLPushMatrix();
+	jkaGLLoadIdentity();
+	jkaGLOrtho(0.0, PANEL_W, PANEL_H, 0.0, -1.0, 1.0);
+	jkaGLMatrixMode(GL_MODELVIEW);
+	jkaGLPushMatrix();
+	jkaGLLoadIdentity();
+	/* upload rows are flipped by the layer (JKA_GL_FLIP_UPLOAD_ROWS):
+	 * v runs 240/256 at the panel's top edge to 0 at its bottom */
+	const float vTop = (float)PANEL_H / (float)TEX_H;
+	jkaGLBegin(GL_QUADS);
+	jkaGLColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+	jkaGLTexCoord2f(0.0f, vTop); jkaGLVertex2f(0.0f, 0.0f);
+	jkaGLTexCoord2f((float)PANEL_W / (float)TEX_W, vTop); jkaGLVertex2f((float)PANEL_W, 0.0f);
+	jkaGLTexCoord2f((float)PANEL_W / (float)TEX_W, 0.0f); jkaGLVertex2f((float)PANEL_W, (float)PANEL_H);
+	jkaGLTexCoord2f(0.0f, 0.0f); jkaGLVertex2f(0.0f, (float)PANEL_H);
+	jkaGLEnd();
+	jkaGLMatrixMode(GL_MODELVIEW);
+	jkaGLPopMatrix();
+	jkaGLMatrixMode(GL_PROJECTION);
+	jkaGLPopMatrix();
+	jkaGLMatrixMode(GL_MODELVIEW);
+	s_transferDirty = 0;
+	s_forceTransfer = 0;
+	s_lastTransferMs = now;
+	s_draws++;
+	s_transfers++;
+}
+
+extern "C" void JKBtm_Stats(int *draws, int *transfers) {
+	if (draws) *draws = s_draws;
+	if (transfers) *transfers = s_transfers;
+}
+
+extern "C" void JKBtm_LogExitStats(void) {
+	HLog("JKBTM draws=%d transfers=%d lastState=%s witlive=%d",
+		 s_draws, s_transfers, StateName(s_state), s_witLive);
+}

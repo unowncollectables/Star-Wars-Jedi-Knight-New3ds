@@ -4,11 +4,14 @@
  * and Com_Init entry, and by Sys_Print's engine-line watcher in
  * sys_3ds.cpp for the FS / renderer / complete stages. Drawn through
  * the GL layer itself; every stage lands in the log as a LOADSTAGE
- * line and on the bottom-screen console. */
+ * line and (M5B14) in the bottom UI's headline via JKBtm_SetStage —
+ * the positioned console LOAD line this file used to print is gone
+ * with the console itself. */
 #include <3ds.h>
 #include <stdio.h>
 
 #include "../platform3ds/m4_platform.h"
+#include "../platform3ds/jk_btm.h"
 #include "harness_log.h"
 #include "jka_gl.h"
 #include "jka_gl_platform.h"
@@ -21,8 +24,14 @@
 #define M4_LOADSCREEN_DRAW 1
 
 void M4_LoadStage(int pct, const char *stage) {
+	/* M5B14 Lane D: the LOADSTAGE SD-log line below is byte-identical
+	 * to M5B13's and stays. The console LOAD line that stood here is
+	 * DELETED (the console is replaced, bottom-ui-impl-spec §2/§7);
+	 * the stage NAME now feeds the bottom UI's headline via
+	 * JKBtm_SetStage. The pct argument is NOT forwarded — host-
+	 * assigned stage estimates are not measured progress (§5.5). */
 	HLog("LOADSTAGE %d%% %s", pct, stage);
-	printf("\x1b[12;2HLOAD %3d%% %s", pct, stage);
+	JKBtm_SetStage(stage);
 #if !M4_LOADSCREEN_DRAW
 	(void)pct; (void)stage;
 	return;
