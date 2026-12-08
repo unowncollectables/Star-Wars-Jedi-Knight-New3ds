@@ -60,3 +60,21 @@ becomes the next structural step.
 - Risk: something touches a ghoul2 instance between LevelLoadBegin and
   Hunk_Clear. Nothing renders Ghoul2 there; the core-2 skinning worker only runs
   inside render frames. This is the same window that `devmapmdl` uses.
+
+## M5B20 private test (Dec 8, Azahar, M5B17 base by mistake)
+
+The first build of this fix was made on M5B17, because M5B18 and M5B19 had not
+been pushed yet. Receipts:
+
+- `JK MODELDUMP map=yavin1 prev=(menu) models=9 bytes before=19848006 after=0 freed=19848006`
+- `BSPSLOT init FAILED (backing 18874368)`: the M5B17 deferred-carve defect that M5B18 fixed.
+- Death: `Z_Malloc 331,925 B TAG_FILESYS`, `M5ZMALLINFO arena=100601856 uordblks=91778504 fordblks=8823352 ordblks=8929`.
+  Compared with M5B19, `uordblks` is 4.7 MB lower and `fordblks` is 4.7 MB higher at the death.
+- At the death, MODEL_GLA (14.2 MB) and MODEL_GLM (9.18 MB) had been re-registered
+  by yavin1 itself. The net saving is the gap between creation residency and map
+  residency, not the full 19.8 MB.
+
+## M5B21 = M5B19 + MODELDUMP
+
+`phase2/build-m5-21.sh` sets TAG M5B21 and VER 26624 (26.0.0). That version clears
+the private M5B20 test CIA (25.0.0).
