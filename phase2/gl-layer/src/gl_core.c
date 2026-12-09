@@ -535,7 +535,19 @@ int jkaGL_BottomTargetReady(void) { return jkaBottomTarget != NULL; }
  * a frame open (checked), never from inside the GL layer. */
 int jkaGL_PumpBottomOnly(void)
 {
-    if (!jkaTarget || !jkaBottomTarget || !jkaBottomHook || jkaInFrame) return 0;
+    if (!jkaTarget || !jkaBottomTarget || !jkaBottomHook) return 0;
+    /* M5B24: the client keeps a frame OPEN at all times (WIN_Present
+     * presents then re-opens; the LoadScreen interleave does the same),
+     * so during a load jkaInFrame is 1 and the M5B22/23 pump never ran
+     * (exit line loadpumps=0). Present the open frame -- the bottom
+     * hook fires inside Present when dirty -- and re-open it, exactly
+     * the interleave M4_LoadStage already performs mid-boot. */
+    if (jkaInFrame)
+    {
+        jkaBackend_Present(0);
+        jkaBackend_BeginFrame();
+        return 1;
+    }
     if (!C3D_FrameBegin(C3D_FRAME_SYNCDRAW)) return 0;
     /* SYNCDRAW fenced the previous frame: rings restart, as in BeginFrame */
     jkaVCursor = 0;
