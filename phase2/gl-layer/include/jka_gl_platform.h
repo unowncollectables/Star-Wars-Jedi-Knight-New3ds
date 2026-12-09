@@ -52,6 +52,11 @@ void jkaGL_SetBottomDirtyFn(jkaGLBottomDirtyFn fn);
  * failed (logged once in the layer) and the UI module stays inert —
  * the bottom screen is never a boot blocker. */
 int  jkaGL_BottomTargetReady(void);
+/* JK M5B22 load pump: present the bottom target alone when no frame
+ * is open (map loads present nothing for minutes). 1 = presented. */
+int  jkaGL_PumpBottomOnly(void);
+/* JK M5B22: TexSubImage2D drops so far (bottom UI falls back to a full upload). */
+unsigned int jkaGlTexSubDroppedCount(void);
 /* M5B14 Lane D: 1 once any character-preview-class submit (the
  * PREVIEWDRAW sub-rect-viewport signature) has been seen — the
  * CREATION discriminator the host's frame-loop poll reads. */

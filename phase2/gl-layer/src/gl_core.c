@@ -524,6 +524,46 @@ unsigned jkaBackend_FrameCount(void) { return jkaFrames; }
 /* M5B14 Lane D: bottom target readiness for the UI module. */
 int jkaGL_BottomTargetReady(void) { return jkaBottomTarget != NULL; }
 
+/* JK M5B22 — LOAD PUMP: present the bottom screen ALONE while no
+ * engine frame is open. A JKA map load runs inside one Com_Frame
+ * and presents nothing for minutes, so the bottom LOADING panel
+ * (which only drew inside jkaBackend_Present) froze with the rest
+ * of the screen and the load looked hung. This opens a frame that
+ * draws ONLY the bottom target: C3D_FrameEnd transfers only targets
+ * drawn on this frame, so the top screen keeps its last image.
+ * Returns 1 when a bottom frame was presented. Never called with
+ * a frame open (checked), never from inside the GL layer. */
+int jkaGL_PumpBottomOnly(void)
+{
+    if (!jkaTarget || !jkaBottomTarget || !jkaBottomHook) return 0;
+    /* M5B24: the client keeps a frame OPEN at all times (WIN_Present
+     * presents then re-opens; the LoadScreen interleave does the same),
+     * so during a load jkaInFrame is 1 and the M5B22/23 pump never ran
+     * (exit line loadpumps=0). Present the open frame -- the bottom
+     * hook fires inside Present when dirty -- and re-open it, exactly
+     * the interleave M4_LoadStage already performs mid-boot. */
+    if (jkaInFrame)
+    {
+        jkaBackend_Present(0);
+        jkaBackend_BeginFrame();
+        return 1;
+    }
+    if (!C3D_FrameBegin(C3D_FRAME_SYNCDRAW)) return 0;
+    /* SYNCDRAW fenced the previous frame: rings restart, as in BeginFrame */
+    jkaVCursor = 0;
+    jkaICursor = 0;
+    C3D_FrameDrawOn(jkaBottomTarget);
+    jkaInFrame = 1;
+    jkaEmittedValid = GL_FALSE;
+    jkaBottomDrawing = 1;
+    jkaBottomHook();
+    jkaBottomDrawing = 0;
+    jkaEmittedValid = GL_FALSE; /* borrowed state: re-emit next submit */
+    C3D_FrameEnd(0);
+    jkaInFrame = 0;
+    return 1;
+}
+
 void jkaBackend_Finish(void)
 {
     /* Real fence when outside a frame (C3D_FrameSync waits for the GPU
@@ -961,15 +1001,23 @@ static void tevStage(int stage, int unit)
  * frame and A=C=1, B=D=0 — the fold is the identity and behaviour
  * is bit-identical to the pre-M5B9 layer. The scissor gets the
  * same reflection (it previously carried the same pure swap). */
+/* JK M5B25 BOTTOMFIX: the reflection and clamp below hardcoded the TOP
+ * screen's 400-wide framebuffer. The bottom target is 320 wide, so on
+ * hardware the whole bottom panel landed 80 fb rows off (a 20% noise
+ * strip of uncleared target memory) and mirrored (Nate's M5B24 photo:
+ * the header at the bottom upside down, noise strip on the right).
+ * While the bottom hook draws, the screen width is 320. */
+static int jkaScrW(void) { return jkaBottomDrawing ? 320 : JKA_SCREEN_W; }
+
 static void jkaFbRect(const GLint r[4], int *ix, int *iy, int *iw, int *ih)
 {
     int fx0 = r[1];
-    int fy0 = JKA_SCREEN_W - r[0] - r[2];
+    int fy0 = jkaScrW() - r[0] - r[2];
     int fx1 = fx0 + r[3];
     int fy1 = fy0 + r[2];
     int x0 = fx0 < 0 ? 0 : fx0, y0 = fy0 < 0 ? 0 : fy0;
     int x1 = fx1 > JKA_SCREEN_H ? JKA_SCREEN_H : fx1;
-    int y1 = fy1 > JKA_SCREEN_W ? JKA_SCREEN_W : fy1;
+    int y1 = fy1 > jkaScrW() ? jkaScrW() : fy1;
     *ix = x0; *iy = y0;
     *iw = x1 - x0 > 0 ? x1 - x0 : 0;
     *ih = y1 - y0 > 0 ? y1 - y0 : 0;
@@ -1127,7 +1175,7 @@ static void jkaClipRows(const GLfloat m[16], float rows[4][4])
                 const float A = (float)vp[3] / (float)iw;
                 const float B = 2.0f * (float)(vp[1] - ix) / (float)iw - 1.0f + A;
                 const float C = (float)vp[2] / (float)ih;
-                const float D = 2.0f * (float)(JKA_SCREEN_W - vp[0] - iy) / (float)ih - 1.0f - C;
+                const float D = 2.0f * (float)(jkaScrW() - vp[0] - iy) / (float)ih - 1.0f - C;
                 for (j = 0; j < 4; j++)
                 {
                     rows[0][j] = A * rows[0][j] + B * r[3][j];
@@ -2058,6 +2106,7 @@ void jkaBackend_Present(int eye) { (void)eye; jkaInFrameHost = 0; jkaFramesHost+
 int jkaBackend_InFrame(void) { return jkaInFrameHost; }
 unsigned jkaBackend_FrameCount(void) { return jkaFramesHost; }
 int jkaGL_BottomTargetReady(void) { return 0; } /* host check build: no target */
+int jkaGL_PumpBottomOnly(void) { return 0; } /* host check build */
 void jkaBackend_Finish(void) { }
 void jkaBackend_Clear(GLbitfield mask) { (void)mask; }
 void jkaBackend_Submit(const JkaVertex *verts, int count) { (void)verts; (void)count; }
