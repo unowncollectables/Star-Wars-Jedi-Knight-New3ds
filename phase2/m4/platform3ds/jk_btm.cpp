@@ -745,10 +745,17 @@ extern "C" void JKBtm_DrawIntoFrame(void) {
 	 * Azahar-unverified assumption (Azahar never presented this panel);
 	 * hardware says the opposite, so v is swapped: the panel's top edge
 	 * samples v=0. */
-	jkaGLTexCoord2f(0.0f, 0.0f); jkaGLVertex2f(0.0f, 0.0f);
-	jkaGLTexCoord2f((float)PANEL_W / (float)TEX_W, 0.0f); jkaGLVertex2f((float)PANEL_W, 0.0f);
-	jkaGLTexCoord2f((float)PANEL_W / (float)TEX_W, vTop); jkaGLVertex2f((float)PANEL_W, (float)PANEL_H);
-	jkaGLTexCoord2f(0.0f, vTop); jkaGLVertex2f(0.0f, (float)PANEL_H);
+	/* JK M5B27 BOTTOMCROP: M5B26 sampled v in [0,vTop], but the layer's
+	 * row flip puts surface row r at v=(255-r)/256, so the content lives in
+	 * v in [1-vTop, 1], and [0,vTop] showed 16 rows of padding and cut the
+	 * 16-row header (hardware: status strip gone). Orientation from the
+	 * M5B25 photo: vertex y=0 lands at the screen bottom, header (high v)
+	 * must be at the top, so y=0 -> 1-vTop and y=H -> 1. */
+	const float vLo = 1.0f - vTop;
+	jkaGLTexCoord2f(0.0f, vLo); jkaGLVertex2f(0.0f, 0.0f);
+	jkaGLTexCoord2f((float)PANEL_W / (float)TEX_W, vLo); jkaGLVertex2f((float)PANEL_W, 0.0f);
+	jkaGLTexCoord2f((float)PANEL_W / (float)TEX_W, 1.0f); jkaGLVertex2f((float)PANEL_W, (float)PANEL_H);
+	jkaGLTexCoord2f(0.0f, 1.0f); jkaGLVertex2f(0.0f, (float)PANEL_H);
 	jkaGLEnd();
 	jkaGLMatrixMode(GL_MODELVIEW);
 	jkaGLPopMatrix();
