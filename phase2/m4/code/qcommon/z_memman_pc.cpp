@@ -530,8 +530,13 @@ static JKArena_t jkArenaFilesystem = { NULL, NULL, 0, JK_FS_ARENA_BYTES, TAG_FIL
 static char jkFSReadName[256];
 static int  jkFSReadNameSet = 0;
 
+extern "C" void JKBtm_LoadPump(const char *psName); /* JK M5B22 (jk_btm.cpp) */
+
 void JK_FS_ReadNameBegin( const char *psName )
 {
+	/* JK M5B22: every file read during a map load ticks the bottom
+	 * screen's load panel (rate-limited, no-op outside LOADING). */
+	JKBtm_LoadPump(psName);
 	if (psName)
 	{
 		strncpy(jkFSReadName, psName, sizeof(jkFSReadName) - 1);

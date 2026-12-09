@@ -1735,6 +1735,7 @@ void jkaGLTexParameterfv(GLenum target, GLenum pname, const GLfloat *params)
 /* ------------------------------------------------------------------ */
 volatile unsigned int jkaGlTexSubApplied = 0;
 volatile unsigned int jkaGlTexSubDropped = 0;
+unsigned int jkaGlTexSubDroppedCount(void) { return jkaGlTexSubDropped; } /* JK M5B22: host-visible counter */
 
 unsigned jkaGLDebugTexSubApplied(void) { return jkaGlTexSubApplied; }
 unsigned jkaGLDebugTexSubDropped(void) { return jkaGlTexSubDropped; }

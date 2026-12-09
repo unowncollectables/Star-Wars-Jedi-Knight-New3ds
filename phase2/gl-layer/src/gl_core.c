@@ -524,6 +524,34 @@ unsigned jkaBackend_FrameCount(void) { return jkaFrames; }
 /* M5B14 Lane D: bottom target readiness for the UI module. */
 int jkaGL_BottomTargetReady(void) { return jkaBottomTarget != NULL; }
 
+/* JK M5B22 — LOAD PUMP: present the bottom screen ALONE while no
+ * engine frame is open. A JKA map load runs inside one Com_Frame
+ * and presents nothing for minutes, so the bottom LOADING panel
+ * (which only drew inside jkaBackend_Present) froze with the rest
+ * of the screen and the load looked hung. This opens a frame that
+ * draws ONLY the bottom target: C3D_FrameEnd transfers only targets
+ * drawn on this frame, so the top screen keeps its last image.
+ * Returns 1 when a bottom frame was presented. Never called with
+ * a frame open (checked), never from inside the GL layer. */
+int jkaGL_PumpBottomOnly(void)
+{
+    if (!jkaTarget || !jkaBottomTarget || !jkaBottomHook || jkaInFrame) return 0;
+    if (!C3D_FrameBegin(C3D_FRAME_SYNCDRAW)) return 0;
+    /* SYNCDRAW fenced the previous frame: rings restart, as in BeginFrame */
+    jkaVCursor = 0;
+    jkaICursor = 0;
+    C3D_FrameDrawOn(jkaBottomTarget);
+    jkaInFrame = 1;
+    jkaEmittedValid = GL_FALSE;
+    jkaBottomDrawing = 1;
+    jkaBottomHook();
+    jkaBottomDrawing = 0;
+    jkaEmittedValid = GL_FALSE; /* borrowed state: re-emit next submit */
+    C3D_FrameEnd(0);
+    jkaInFrame = 0;
+    return 1;
+}
+
 void jkaBackend_Finish(void)
 {
     /* Real fence when outside a frame (C3D_FrameSync waits for the GPU
@@ -2058,6 +2086,7 @@ void jkaBackend_Present(int eye) { (void)eye; jkaInFrameHost = 0; jkaFramesHost+
 int jkaBackend_InFrame(void) { return jkaInFrameHost; }
 unsigned jkaBackend_FrameCount(void) { return jkaFramesHost; }
 int jkaGL_BottomTargetReady(void) { return 0; } /* host check build: no target */
+int jkaGL_PumpBottomOnly(void) { return 0; } /* host check build */
 void jkaBackend_Finish(void) { }
 void jkaBackend_Clear(GLbitfield mask) { (void)mask; }
 void jkaBackend_Submit(const JkaVertex *verts, int count) { (void)verts; (void)count; }
