@@ -374,6 +374,47 @@ void RE_RegisterMedia_LevelLoadBegin(const char *psMapName, ForceReload_e eForce
 
 	tr.numBSPModels = 0;
 
+#ifndef JK_NO_MODELDUMP_ON_MAPCHANGE
+	/* JK 3DS — MODELDUMP: drop the model-binary cache BEFORE a new
+	 * map loads, not after it (stock JKA frees unused models only in
+	 * RE_RegisterMedia_LevelLoadEnd, i.e. once the load is complete).
+	 *
+	 * Why: the menu-first path arrives at BEGIN carrying the whole
+	 * character-creation residency (MODEL_GLM ~11 MB + MODEL_GLA
+	 * ~14.2 MB, load-phase-budget.md Phase 2) as early, scattered
+	 * libc pins. Stock JKA only dumps it at LevelLoadEnd, so on 3DS
+	 * it sits through the entire yavin1 load. M5B17/18/19 all died
+	 * mid-load on the same 65,581 B TAG_FILESYS request with the
+	 * 96 MiB extent pinned; the gate's old autoexec `map` loads,
+	 * which never carried this residency, are the only loads on
+	 * record that reached MAP REACHED.
+	 *
+	 * This is the engine's own eForceReload_MODELS path (the
+	 * `devmapmdl` console command), applied on every change of map
+	 * name. Hunk_Clear -> R_ClearStuffToStopGhoul2CrashingThings
+	 * wipes tr (and every model_t pointing into the freed binaries)
+	 * in the same SV_SpawnServer, as it does for devmapmdl. Models
+	 * the new map needs (player GLM, _humanoid.gla) are re-read
+	 * during its load. Same-map reloads are untouched. Build with
+	 * -DJK_NO_MODELDUMP_ON_MAPCHANGE to restore stock behaviour. */
+	{
+		static char sJkPrevMapForDump[MAX_QPATH] = {0};
+		const char *psJkMap = psMapName ? psMapName : "";
+		if (Q_stricmp(psJkMap, sJkPrevMapForDump) &&
+			eForceReload != eForceReload_MODELS && eForceReload != eForceReload_ALL)
+		{
+			const int iJkBefore = GetModelDataAllocSize();
+			const int iJkCount  = CachedModels ? (int)CachedModels->size() : 0;
+			RE_RegisterModels_DeleteAll();
+			const int iJkAfter  = GetModelDataAllocSize();
+			ri.Printf(PRINT_ALL, "JK MODELDUMP map=%s prev=%s models=%d bytes before=%d after=%d freed=%d\n",
+				psJkMap, sJkPrevMapForDump[0] ? sJkPrevMapForDump : "(menu)",
+				iJkCount, iJkBefore, iJkAfter, iJkBefore - iJkAfter);
+		}
+		Q_strncpyz(sJkPrevMapForDump, psJkMap, sizeof(sJkPrevMapForDump));
+	}
+#endif
+
 	// for development purposes we may want to ditch certain media just before loading a map...
 	//
 	switch (eForceReload)
