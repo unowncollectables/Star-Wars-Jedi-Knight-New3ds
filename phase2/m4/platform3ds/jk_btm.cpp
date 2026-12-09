@@ -739,10 +739,16 @@ extern "C" void JKBtm_DrawIntoFrame(void) {
 	const float vTop = (float)PANEL_H / (float)TEX_H;
 	jkaGLBegin(GL_QUADS);
 	jkaGLColor4f(1.0f, 1.0f, 1.0f, 1.0f);
-	jkaGLTexCoord2f(0.0f, vTop); jkaGLVertex2f(0.0f, 0.0f);
-	jkaGLTexCoord2f((float)PANEL_W / (float)TEX_W, vTop); jkaGLVertex2f((float)PANEL_W, 0.0f);
-	jkaGLTexCoord2f((float)PANEL_W / (float)TEX_W, 0.0f); jkaGLVertex2f((float)PANEL_W, (float)PANEL_H);
-	jkaGLTexCoord2f(0.0f, 0.0f); jkaGLVertex2f(0.0f, (float)PANEL_H);
+	/* JK M5B26 BOTTOMFLIP: M5B25's hardware photo shows the panel upright
+	 * left-to-right but flipped top-to-bottom (header at the bottom, status
+	 * strip at the top). The v pair below was the M5B14 design's
+	 * Azahar-unverified assumption (Azahar never presented this panel);
+	 * hardware says the opposite, so v is swapped: the panel's top edge
+	 * samples v=0. */
+	jkaGLTexCoord2f(0.0f, 0.0f); jkaGLVertex2f(0.0f, 0.0f);
+	jkaGLTexCoord2f((float)PANEL_W / (float)TEX_W, 0.0f); jkaGLVertex2f((float)PANEL_W, 0.0f);
+	jkaGLTexCoord2f((float)PANEL_W / (float)TEX_W, vTop); jkaGLVertex2f((float)PANEL_W, (float)PANEL_H);
+	jkaGLTexCoord2f(0.0f, vTop); jkaGLVertex2f(0.0f, (float)PANEL_H);
 	jkaGLEnd();
 	jkaGLMatrixMode(GL_MODELVIEW);
 	jkaGLPopMatrix();
