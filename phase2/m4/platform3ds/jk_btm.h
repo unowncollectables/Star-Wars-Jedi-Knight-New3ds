@@ -136,6 +136,10 @@ void JKBtm_Stats(int *draws, int *transfers);
  * (it is the one UI call that path sanctions, impl spec §4). */
 void JKBtm_LogExitStats(void);
 
+/* JK M5B22 load pump: call per file read; while LOADING it presents
+ * the bottom panel alone (<=4 Hz) so a long load visibly moves. */
+void JKBtm_LoadPump(const char *psName);
+
 #ifdef __cplusplus
 }
 #endif

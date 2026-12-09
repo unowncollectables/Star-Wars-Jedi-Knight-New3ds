@@ -193,8 +193,21 @@ static int   s_pulsePhase = 0;
 static int   s_prevState = JKBTM_MENU;  /* M5B14 int.: KEYS exit target */
 static int   s_touchWasDown = 0;        /* M5B14 int.: touch edge detect */
 static int   s_draws = 0, s_transfers = 0;
+static int   s_pumps = 0;              /* JK M5B22 load-pump presents */
 static unsigned int s_tex = 0;          /* GL texture name (0 = none) */
 static unsigned char *s_surface = NULL; /* TEX_W x TEX_H RGBA8 */
+/* JK M5B22: first full upload done -> later transfers use TexSubImage2D,
+ * which re-uploads into the SAME C3D texture. Re-issuing TexImage2D
+ * every transfer re-created the texture in linear memory each time;
+ * once linear filled (LINEAR free=2048 by BEGIN in M5B21) every
+ * re-create failed ("texture 1: C3D_TexInit 512x256 failed") and the
+ * panel presented pure white -- the F2 "emulator-only" white bottom. */
+static int   s_texUploaded = 0;
+/* JK M5B22 load pump: liveness while a map load presents nothing. */
+static unsigned long long s_loadStartMs = 0;
+static unsigned long long s_lastPumpMs = 0;
+static long  s_loadFiles = 0;
+static char  s_loadFile[48] = "";
 
 static const char *StateName(int st) {
 	switch (st) {
@@ -397,6 +410,14 @@ static void Compose(void) {
 		DrawText(MARGIN, 56, "LOADING", 1, 1, kDim);
 		DrawText(MARGIN, 72, s_stage[0] ? s_stage : "Loading map", 2, 0, kInk);
 		if (s_mapName[0]) DrawText(MARGIN, 100, s_mapName, 1, 0, kDim);
+		/* JK M5B22: live proof the load is moving (files read + seconds) */
+		if (s_loadStartMs) {
+			unsigned long long secs = (osGetTime() - s_loadStartMs) / 1000ULL;
+			snprintf(buf, sizeof(buf), "FILES %ld   TIME %um%02us", s_loadFiles,
+					 (unsigned)(secs / 60ULL), (unsigned)(secs % 60ULL));
+			DrawText(MARGIN, 112, buf, 1, 0, kInk);
+			if (s_loadFile[0]) DrawText(MARGIN, 144, s_loadFile, 1, 0, kDim);
+		}
 		/* bar: track always; fill + percentage ONLY on a truthful
 		 * n/total (§5.5) — else the dot pulse is the signal */
 		StrokeRoundRect(BAR_X0, BAR_Y, BAR_X1, BAR_Y + BAR_H, 5, kTrack);
@@ -511,6 +532,11 @@ extern "C" void JKBtm_SetState(int state) {
 	if (state == s_state && s_inited) return;
 	s_state = state;
 	s_statusFresh = 0;
+	if (state == JKBTM_LOADING) {
+		s_loadStartMs = osGetTime();
+		s_loadFiles = 0;
+		s_loadFile[0] = '\0';
+	}
 	MarkDirty();
 	s_forceTransfer = 1;
 	if (s_inited && !s_failed)
@@ -689,8 +715,18 @@ extern "C" void JKBtm_DrawIntoFrame(void) {
 	jkaGLActiveTextureARB(GL_TEXTURE0_ARB);
 	jkaGLEnable(GL_TEXTURE_2D);
 	jkaGLBindTexture(GL_TEXTURE_2D, s_tex);
-	jkaGLTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, TEX_W, TEX_H, 0,
-					GL_RGBA, GL_UNSIGNED_BYTE, s_surface);
+	if (!s_texUploaded) {
+		jkaGLTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, TEX_W, TEX_H, 0,
+						GL_RGBA, GL_UNSIGNED_BYTE, s_surface);
+		s_texUploaded = 1;
+	} else {
+		/* in-place re-upload; if the layer drops it (no texture or no
+		 * retained copy), fall back to a full upload next transfer */
+		unsigned int droppedBefore = jkaGlTexSubDroppedCount();
+		jkaGLTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, TEX_W, TEX_H,
+						   GL_RGBA, GL_UNSIGNED_BYTE, s_surface);
+		if (jkaGlTexSubDroppedCount() != droppedBefore) s_texUploaded = 0;
+	}
 	jkaGLMatrixMode(GL_PROJECTION);
 	jkaGLPushMatrix();
 	jkaGLLoadIdentity();
@@ -703,10 +739,16 @@ extern "C" void JKBtm_DrawIntoFrame(void) {
 	const float vTop = (float)PANEL_H / (float)TEX_H;
 	jkaGLBegin(GL_QUADS);
 	jkaGLColor4f(1.0f, 1.0f, 1.0f, 1.0f);
-	jkaGLTexCoord2f(0.0f, vTop); jkaGLVertex2f(0.0f, 0.0f);
-	jkaGLTexCoord2f((float)PANEL_W / (float)TEX_W, vTop); jkaGLVertex2f((float)PANEL_W, 0.0f);
-	jkaGLTexCoord2f((float)PANEL_W / (float)TEX_W, 0.0f); jkaGLVertex2f((float)PANEL_W, (float)PANEL_H);
-	jkaGLTexCoord2f(0.0f, 0.0f); jkaGLVertex2f(0.0f, (float)PANEL_H);
+	/* JK M5B26 BOTTOMFLIP: M5B25's hardware photo shows the panel upright
+	 * left-to-right but flipped top-to-bottom (header at the bottom, status
+	 * strip at the top). The v pair below was the M5B14 design's
+	 * Azahar-unverified assumption (Azahar never presented this panel);
+	 * hardware says the opposite, so v is swapped: the panel's top edge
+	 * samples v=0. */
+	jkaGLTexCoord2f(0.0f, 0.0f); jkaGLVertex2f(0.0f, 0.0f);
+	jkaGLTexCoord2f((float)PANEL_W / (float)TEX_W, 0.0f); jkaGLVertex2f((float)PANEL_W, 0.0f);
+	jkaGLTexCoord2f((float)PANEL_W / (float)TEX_W, vTop); jkaGLVertex2f((float)PANEL_W, (float)PANEL_H);
+	jkaGLTexCoord2f(0.0f, vTop); jkaGLVertex2f(0.0f, (float)PANEL_H);
 	jkaGLEnd();
 	jkaGLMatrixMode(GL_MODELVIEW);
 	jkaGLPopMatrix();
@@ -726,6 +768,29 @@ extern "C" void JKBtm_Stats(int *draws, int *transfers) {
 }
 
 extern "C" void JKBtm_LogExitStats(void) {
-	HLog("JKBTM draws=%d transfers=%d lastState=%s witlive=%d",
-		 s_draws, s_transfers, StateName(s_state), s_witLive);
+	HLog("JKBTM draws=%d transfers=%d lastState=%s witlive=%d loadpumps=%d",
+		 s_draws, s_transfers, StateName(s_state), s_witLive, s_pumps);
+}
+
+
+/* JK M5B22 — LOAD PUMP. Called on every FS_ReadFile (z_memman_pc.cpp
+ * JK_FS_ReadNameBegin). While LOADING, at most every 250 ms, it
+ * recomposes the panel (files read, elapsed time, current file, the
+ * pulse dot) and presents the bottom screen on its own through
+ * jkaGL_PumpBottomOnly -- a no-op whenever an engine frame is open.
+ * Outside LOADING it is one compare. */
+extern "C" void JKBtm_LoadPump(const char *psName) {
+	if (!s_inited || s_failed || s_state != JKBTM_LOADING) return;
+	s_loadFiles++;
+	if (psName) {
+		const char *b = strrchr(psName, '/');
+		b = b ? b + 1 : psName;
+		CopyBuf(s_loadFile, sizeof(s_loadFile), b);
+	}
+	unsigned long long now = osGetTime();
+	if (s_lastPumpMs && now - s_lastPumpMs < 250ULL) return;
+	s_lastPumpMs = now;
+	MarkDirty();
+	s_forceTransfer = 1;
+	if (jkaGL_PumpBottomOnly()) s_pumps++;
 }

@@ -705,9 +705,16 @@ qboolean FS_MoveUserGenFile( const char *filename_src, const char *filename_dst 
 	{
 		const int rename_errno = errno;
 
+		/* JK M5B27: hardware logged "Couldn't rename openjk_sp.tmp"
+		 * and an auto-save rename failure with no fallback receipt,
+		 * so the sdmc rename errno is outside the narrow class above
+		 * (libctru sdmc refuses to replace an existing file with
+		 * other errnos). Any failure now takes the remove+rename
+		 * fallback, and the errno is always logged. */
 		if ( rename_errno != EXDEV && rename_errno != EEXIST &&
 				rename_errno != EPERM ) {
-			return qfalse;
+			Com_Printf( "M5B27 FSMOVE rename failed errno=%d src=%s dst=%s, trying remove+rename\n",
+					rename_errno, from_ospath, to_ospath );
 		}
 
 		Com_Printf( "M5B19 FSMOVE fallback remove+rename dst=%s errno=%d\n",

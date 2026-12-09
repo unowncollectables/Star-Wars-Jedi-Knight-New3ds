@@ -179,6 +179,8 @@ typedef struct
     int     srcW, srcH;    /* dims the caller asked for */
     int     bpp;           /* bytes per pixel in the CPU copy / uncompressed GPU format: 4 (RGBA8) or 2 (RGB565) */
     int     gpuFmt565;     /* 1 if GPU_RGB565, 0 if GPU_RGBA8 (uncompressed builds only) */
+    int     gpuFmtRgba4;   /* JK M5B22 PACK16: 1 if GPU_RGBA4 (bpp 2) */
+    int     packed16;      /* JK M5B22 PACK16: cpuCopy was packed 8888->16 at build; TexSub packs its rect too */
     /* M5 rung 3: deferred build + ETC1 storage. pendingBuild: a
      * level-0 image is retained in cpuCopy but no GPU object
      * exists yet — the build fires at the first disambiguating
@@ -525,7 +527,7 @@ int jkaTexDebugMean(GLuint name, float outRGBA[4], int *outW, int *outH)
     size_t total, i;
     double sr = 0.0, sg = 0.0, sb = 0.0, sa = 0.0;
     long n = 0;
-    if (!t || !t->cpuCopy || t->w <= 0 || t->h <= 0) return 0;
+    if (!t || !t->cpuCopy || t->w <= 0 || t->h <= 0 || t->gpuFmtRgba4) return 0;
     total = (size_t)t->w * (size_t)t->h;
     if (t->gpuFmt565)
     {
@@ -1151,6 +1153,70 @@ static int jkaEtcABArmB(void)
 /* (Re)build the GPU texture from the retained CPU level-0 copy.
  * M4-7: called ONLY from the TexImage upload paths — no filter
  * parameter change anywhere in this file reaches this function. */
+/* JK M5B22 PACK16 — single-level (NoMip) uncompressed textures are
+ * the menu / creation / HUD art class, and they were all stored RGBA8:
+ * 12.8 MB of the 11 MB of linear memory left for textures after the
+ * boot carves (M5B21 log), so 77 of them failed C3D_TexInit before
+ * BEGIN and drew white (the "blown out" creation screen). At build,
+ * an opaque one is packed to RGB565 and a large (>= 512x512) one
+ * with alpha to RGBA4 -- half the linear bytes, half the retained
+ * CPU copy. Mipmapped textures keep the ETC1 path untouched.
+ * Build with -DJKA_GL_PACK16=0 to restore all-RGBA8. */
+#ifndef JKA_GL_PACK16
+#define JKA_GL_PACK16 1
+#endif
+#define JKA_PACK16_RGBA4_MINPIX (512 * 512)
+/* src texels are [A,B,G,R] bytes (the Build 13 order) */
+static void pack16(unsigned short *dst, const unsigned char *src, size_t n, int rgba4)
+{
+    size_t i;
+    for (i = 0; i < n; i++)
+    {
+        unsigned a = src[i*4+0], b = src[i*4+1], g = src[i*4+2], r = src[i*4+3];
+        dst[i] = rgba4 ? (unsigned short)(((r >> 4) << 12) | ((g >> 4) << 8) | ((b >> 4) << 4) | (a >> 4))
+                       : (unsigned short)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+    }
+}
+static int allOpaque(const unsigned char *src, size_t n)
+{
+    size_t i;
+    for (i = 0; i < n; i++) if (src[i*4+0] != 255) return 0;
+    return 1;
+}
+static unsigned jkaPack16Count565 = 0, jkaPack16CountRgba4 = 0;
+static size_t jkaPack16BytesSaved = 0;
+static void __attribute__((unused)) texMaybePack16(JkaTex *t)
+{
+#if JKA_GL_PACK16
+    size_t n;
+    int opaque, rgba4;
+    unsigned short *p;
+    if (t->bpp != 4 || !t->cpuCopy || t->gpuFmt565 || t->w <= 0 || t->h <= 0) return;
+    n = (size_t)t->w * (size_t)t->h;
+    opaque = allOpaque(t->cpuCopy, n);
+    if (!opaque && n < (size_t)JKA_PACK16_RGBA4_MINPIX) return;
+    rgba4 = !opaque;
+    p = (unsigned short*)malloc(n * 2);
+    if (!p) return; /* stay RGBA8 */
+    pack16(p, t->cpuCopy, n, rgba4);
+    free(t->cpuCopy);
+    t->cpuCopy = (unsigned char*)p;
+    t->cpuCopyBytes = n * 2;
+    t->bpp = 2;
+    t->gpuFmt565 = !rgba4;
+    t->gpuFmtRgba4 = rgba4;
+    t->packed16 = 1;
+    jkaPack16BytesSaved += n * 2;
+    if (rgba4) jkaPack16CountRgba4++; else jkaPack16Count565++;
+    if (((jkaPack16Count565 + jkaPack16CountRgba4) % 16) == 1)
+        jkaGL_Log("jkaGL PACK16 rgb565=%u rgba4=%u saved=%u bytes (latest tex=%u %dx%d %s)",
+                  jkaPack16Count565, jkaPack16CountRgba4, (unsigned)jkaPack16BytesSaved,
+                  t->name, t->w, t->h, rgba4 ? "RGBA4" : "RGB565");
+#else
+    (void)t;
+#endif
+}
+
 static int texBuild(JkaTex *t, int wantMips)
 {
 #ifdef JKA_HAVE_C3D
@@ -1293,7 +1359,16 @@ static int texBuild(JkaTex *t, int wantMips)
          * zeros at the recorded address on both upload routes;
          * linear lands byte-exact). See the file header's M5 note
          * for the conditions under which a VRAM route may return. */
-        if (!C3D_TexInit(tex, (u16)t->w, (u16)t->h, t->gpuFmt565 ? GPU_RGB565 : GPU_RGBA8))
+        texMaybePack16(t); /* JK M5B22 PACK16: NoMip art -> 16-bit */
+        /* M5B22b: the pack frees and replaces cpuCopy -- re-read it.
+         * levelSrc was captured from the OLD buffer at the top of this
+         * function; uploading from it read freed memory, and the
+         * function's tail "if (levelSrc != t->cpuCopy) free(levelSrc)"
+         * then freed it a SECOND time (heap corruption: the M5B22
+         * hardware boot crash, a printf %s through 0x20202020). */
+        levelSrc = t->cpuCopy;
+        if (!C3D_TexInit(tex, (u16)t->w, (u16)t->h,
+                         t->gpuFmtRgba4 ? GPU_RGBA4 : (t->gpuFmt565 ? GPU_RGB565 : GPU_RGBA8)))
         { free(tex); jkaSetError(GL_OUT_OF_MEMORY); jkaGL_Log("jkaGL: texture %u: C3D_TexInit %dx%d failed", t->name, t->w, t->h); return 0; }
     }
     t->c3dTex = tex;
@@ -1301,13 +1376,13 @@ static int texBuild(JkaTex *t, int wantMips)
     t->allocLevels = levels;
     t->etc = 0; /* M5 rung 3: uncompressed build (also the ETC fallback) */
     t->etcAlpha = 0;
-    t->gpuFmt = t->gpuFmt565 ? GPU_RGB565 : GPU_RGBA8;
+    t->gpuFmt = t->gpuFmtRgba4 ? GPU_RGBA4 : (t->gpuFmt565 ? GPU_RGB565 : GPU_RGBA8);
     t->gpuSize0 = (size_t)t->w * (size_t)t->h * (size_t)t->bpp;
     t->dataPtr = tex->data; /* Build 15: upload record for re-assert/FLOORLOG */
     memset(t->lvlFnv, 0, sizeof(t->lvlFnv));
     memset(t->lvlBytes, 0, sizeof(t->lvlBytes));
     jkaGL_Log("jkaGL: texture %u: %dx%d fmt=%s storage=%s data=%p levels=%d",
-              t->name, t->w, t->h, t->gpuFmt565 ? "RGB565" : "RGBA8",
+              t->name, t->w, t->h, t->gpuFmtRgba4 ? "RGBA4" : (t->gpuFmt565 ? "RGB565" : "RGBA8"),
               wantMips ? "linear-mipmap" : "linear", (void*)tex->data, levels);
 
     for (lvl = 0; lvl < levels; lvl++)
@@ -1364,6 +1439,8 @@ static int texBuild(JkaTex *t, int wantMips)
  * periodic report — the hardware log's proof the release engaged
  * and its measure of the main-heap headroom it returns. */
 static unsigned jkaCpuCopiesReleased = 0;
+static unsigned jkaFailedCopiesFreed = 0;      /* JK M5B25 FAILEDCOPY */
+static size_t   jkaFailedCopyBytesFreed = 0;
 static size_t   jkaCpuCopyBytesReleased = 0;
 
 void jkaGLDebugCopyStats(unsigned *released, size_t *bytes)
@@ -1397,6 +1474,25 @@ static int texBuildPending(JkaTex *t, int wantMips)
      * jkaGLTexSubImage2D, with a LOG_ONCE — the tripwire is in the
      * log if this reasoning is ever wrong. cpuCopyBytes is kept as
      * the record of what the copy was. */
+    /* JK M5B25 FAILEDCOPY: a build that FAILED (C3D_TexInit refused --
+     * the linear heap is full) leaves pendingBuild cleared, no GPU
+     * object, and -- until now -- the full CPU copy retained forever,
+     * since the release below only ran for ok builds. M5B24's death
+     * dump: 181 failed textures x ~170 KB = ~30 MB of main heap held
+     * by images that can never be drawn or rebuilt (98.8 of 100.6 MB
+     * in use, only ~7.5 MB of it zone). Free the copy at the failure;
+     * the texture stays registered and draws as an unbuilt texture
+     * exactly as before. */
+    if (!ok && t->cpuCopy)
+    {
+        jkaFailedCopiesFreed++;
+        jkaFailedCopyBytesFreed += t->cpuCopyBytes;
+        free(t->cpuCopy);
+        t->cpuCopy = NULL;
+        if ((jkaFailedCopiesFreed % 32) == 1)
+            jkaGL_Log("jkaGL FAILEDCOPY freed=%u bytes=%u (latest tex=%u %dx%d)",
+                      jkaFailedCopiesFreed, (unsigned)jkaFailedCopyBytesFreed, t->name, t->w, t->h);
+    }
     if (ok && t->cpuCopy && (t->etc || t->allocLevels > 1))
     {
         jkaCpuCopiesReleased++;
@@ -1594,7 +1690,7 @@ void jkaGLTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei w
     t->cpuCopy = linear;
     t->cpuCopyBytes = (size_t)pw * ph * bpp;
     t->w = pw; t->h = ph; t->srcW = width; t->srcH = height;
-    t->bpp = bpp; t->gpuFmt565 = is565;
+    t->bpp = bpp; t->gpuFmt565 = is565; t->gpuFmtRgba4 = 0; t->packed16 = 0;
 
     /* M5 rung 3 DEFERRED BUILD: do not build yet. At this call
      * the layer cannot know the caller's intent — Upload32
@@ -1735,6 +1831,7 @@ void jkaGLTexParameterfv(GLenum target, GLenum pname, const GLfloat *params)
 /* ------------------------------------------------------------------ */
 volatile unsigned int jkaGlTexSubApplied = 0;
 volatile unsigned int jkaGlTexSubDropped = 0;
+unsigned int jkaGlTexSubDroppedCount(void) { return jkaGlTexSubDropped; } /* JK M5B22: host-visible counter */
 
 unsigned jkaGLDebugTexSubApplied(void) { return jkaGlTexSubApplied; }
 unsigned jkaGLDebugTexSubDropped(void) { return jkaGlTexSubDropped; }
@@ -1925,6 +2022,17 @@ void jkaGLTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset
     }
     conv = convertPixels(width, height, format, type, pixels, &bpp, &is565, t->name);
     if (!conv) { jkaGlTexSubDropped++; return; }
+    /* JK M5B22 PACK16: a packed texture takes its sub-rects packed the
+     * same way (565 drops alpha, as the build did for this opaque art) */
+    if (t->packed16 && bpp == 4)
+    {
+        unsigned short *p16 = (unsigned short*)malloc((size_t)width * (size_t)height * 2);
+        if (!p16) { free(conv); jkaGlTexSubDropped++; return; }
+        pack16(p16, conv, (size_t)width * (size_t)height, t->gpuFmtRgba4);
+        free(conv);
+        conv = (unsigned char*)p16;
+        bpp = 2;
+    }
     if (bpp != t->bpp)
     {
         free(conv);

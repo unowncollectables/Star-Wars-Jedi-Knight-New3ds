@@ -530,8 +530,13 @@ static JKArena_t jkArenaFilesystem = { NULL, NULL, 0, JK_FS_ARENA_BYTES, TAG_FIL
 static char jkFSReadName[256];
 static int  jkFSReadNameSet = 0;
 
+extern "C" void JKBtm_LoadPump(const char *psName); /* JK M5B22 (jk_btm.cpp) */
+
 void JK_FS_ReadNameBegin( const char *psName )
 {
+	/* JK M5B22: every file read during a map load ticks the bottom
+	 * screen's load panel (rate-limited, no-op outside LOADING). */
+	JKBtm_LoadPump(psName);
 	if (psName)
 	{
 		strncpy(jkFSReadName, psName, sizeof(jkFSReadName) - 1);
@@ -588,6 +593,11 @@ static const char *JK_FS_CurrentReadName( void )
  * the same way — its signature stays the stats line's
  * state=held at exit, and the churn gate's leg 6 makes
  * the bracket itself a gated property. */
+/* JK M5B24 GLMHUNK: pin-class (model disk image) reads may occupy at
+ * most this much of the hunk region; see the pin-class route in
+ * Z_Malloc. */
+#define JK_GLMHUNK_CAP (10 * 1024 * 1024)
+static int jkGlmHunkServes = 0;
 static int jkFSStructuralDepth = 0;
 static int jkFSStructuralBypass = 0;
 
@@ -2821,6 +2831,29 @@ void *Z_Malloc(int iSize, memtag_t eTag, qboolean bZeroit, int /*unusedAlign*/)
 					Com_Printf("M5B19 workspace arena miss size=%d live=%d largest=%d - libc fallback\n",
 						iSize, jkArenaWorkspace.iLivePayload, iLargest);
 				}
+				/* JK M5B26 WSMUSIC: M5B25 completed the whole yavin1 load
+				 * (autosave attempted, state PRIMED, 763 s) and died at
+				 * the very end on a 7,158,538 B TEMP_WORKSPACE request
+				 * (the cinematic_1.mp3 decode scratch) -- bigger than the
+				 * 5 MiB workspace arena, and the libc heap had only a
+				 * 3.7 MB largest hole (96.9 of 100.6 MB in use). The
+				 * music arena (12 MiB, linear heap) held 5.3 MB live with
+				 * a 7.3 MB hole. A scratch buffer is the one tenant that
+				 * lives for a single call, so a large workspace miss
+				 * borrows the music arena's free span (freed back to it
+				 * by the same pointer-discriminated free path), libc
+				 * only if that also misses. */
+				if (pMemory == NULL && iSize >= JK_IMAGESLOT_MIN && jkArenaMusic.pBase)
+				{
+					pMemory = JKArena_Alloc(&jkArenaMusic, iSize, iRealSize, bZeroit);
+					int iLargestM;
+					JKArena_Measure(&jkArenaMusic, NULL, &iLargestM, NULL);
+					if (pMemory)
+						Com_Printf("M5B26 WSMUSIC workspace request size=%d served from the music arena (live=%d largest=%d)\n",
+							iSize, jkArenaMusic.iLivePayload, iLargestM);
+					else
+						Com_Printf("M5B26 WSMUSIC music arena cannot serve size=%d (largest=%d) - libc fallback\n", iSize, iLargestM);
+				}
 			}
 		}
 	}
@@ -2889,7 +2922,33 @@ void *Z_Malloc(int iSize, memtag_t eTag, qboolean bZeroit, int /*unusedAlign*/)
 			else if (JK_FS_IsPinClassRead())
 			{
 				jkFSPinFallbacks++;
-				Com_Printf("M5B19 FSSLOT pin-class fallback size=%d name=%s (model/animation read - slot reserved for transients) - libc route\n", iSize, JK_FS_CurrentReadName());
+				/* JK M5B24 GLMHUNK: M5B23 died mid-yavin1-load on a
+				 * pin-class GLM read (models/players/jedi_tf/model.glm,
+				 * 1,303,181 B) with 14.2 MB free in 9,341 libc blocks
+				 * and the hunk region 90% EMPTY (peak 2.9 of 13.6 MB).
+				 * Pin-class reads (model disk images, morphed in place
+				 * to level-lifetime MODEL_GLM/GLA pins) are exactly the
+				 * long-lived fenceposts that shred the libc heap, so
+				 * they now try the hunk region first: it coalesces, it
+				 * is empty, and it is level-lifetime like they are
+				 * (MODELDUMP frees them at the next map change). Capped
+				 * so the pins can never starve the region's own
+				 * HUNKALLOC traffic (JK_GLMHUNK_CAP); a miss or the cap
+				 * falls to the libc route exactly as in M5B23. */
+				if (jkArenaHunk.pBase && iSize < JK_FS_ARENA_MAX &&
+					jkArenaHunk.iLivePayload + iSize <= JK_GLMHUNK_CAP)
+				{
+					pMemory = JKArena_Alloc(&jkArenaHunk, iSize, iRealSize, bZeroit);
+				}
+				if (pMemory)
+				{
+					jkGlmHunkServes++;
+					Com_Printf("M5B24 GLMHUNK serve size=%d name=%s hunklive=%d\n", iSize, JK_FS_CurrentReadName(), jkArenaHunk.iLivePayload);
+				}
+				else
+				{
+					Com_Printf("M5B19 FSSLOT pin-class fallback size=%d name=%s (model/animation read - slot reserved for transients; hunk miss/cap) - libc route\n", iSize, JK_FS_CurrentReadName());
+				}
 			}
 			else
 			{
