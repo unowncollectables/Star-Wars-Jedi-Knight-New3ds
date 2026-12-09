@@ -6,8 +6,16 @@
 #   LOAD PUMP: every FS_ReadFile while LOADING presents the bottom
 #     panel alone (<=4 Hz, jkaGL_PumpBottomOnly) with FILES n /
 #     TIME m:ss / current file, so a minutes-long load visibly moves.
+#   PACK16: NoMip (menu/creation/HUD) art is stored 16-bit at build --
+#     opaque -> RGB565, >=512x512 with alpha -> RGBA4 -- halving the
+#     12.8 MB of RGBA8 that overflowed the ~11 MB of linear left for
+#     textures (77 failed inits before BEGIN = the white creation
+#     screen). Music arena untouched (Nate's call). Opt-out:
+#     -DJKA_GL_PACK16=0 in the gl-layer CFLAGS.
 # Receipts: exit line "JKBTM ... loadpumps=<n>" (>0 after a load);
-# no "texture 1: C3D_TexInit 512x256 failed" lines after boot.
+# no "texture 1: C3D_TexInit 512x256 failed" lines after boot;
+# "jkaGL PACK16 rgb565=.. rgba4=.. saved=.." lines; far fewer
+# "C3D_TexInit ... failed" lines before BEGIN than M5B21's 77.
 # VER 27648 = 27.0.0.
 #
 # M5B22 = M5B18 whole (the ETC1 PACK-PIXIDX fix, the FSSLOT
