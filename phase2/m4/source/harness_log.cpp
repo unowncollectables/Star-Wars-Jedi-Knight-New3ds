@@ -41,6 +41,18 @@ void HLog(const char *fmt, ...) {
   std::lock_guard<std::mutex> lock(g_logMutex);
   if (g_logFile) {
     fprintf(g_logFile, "%s\n", buf);
+    /* JK M5B29 LOGBATCH: every line used to fflush to the SD card
+     * (~50-100 ms each on hardware). The M5B27 load emitted ~7000
+     * lines, mostly per-texture "GL jkaGL:" chatter, i.e. several
+     * minutes of the load were SD writes. GL-layer lines are now
+     * flushed every 128th line; any non-GL line (engine, receipts,
+     * deaths) still flushes immediately and takes the buffered GL
+     * lines with it, so crash diagnosis keeps its tail. */
+    static unsigned s_glPending = 0;
+    if (buf[0] == 'G' && buf[1] == 'L' && buf[2] == ' ') {
+      if (++s_glPending < 128) return;
+    }
+    s_glPending = 0;
     fflush(g_logFile);
   }
 }
