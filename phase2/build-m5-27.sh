@@ -1,0 +1,150 @@
+# Builds the JK M5B27 SHIP build (tag M5B27) on the base tree.
+# M5B27 = M5B21 (M5B19 + MODELDUMP) + the bottom-screen pair:
+#   WHITE FIX: jk_btm re-uploads its panel with TexSubImage2D after
+#     the first upload (no per-transfer re-create in linear memory;
+#     the re-create failing on a full linear heap was the white F2).
+#   LOAD PUMP: every FS_ReadFile while LOADING presents the bottom
+#     panel alone (<=4 Hz, jkaGL_PumpBottomOnly) with FILES n /
+#     TIME m:ss / current file, so a minutes-long load visibly moves.
+#   PACK16: NoMip (menu/creation/HUD) art is stored 16-bit at build --
+#     opaque -> RGB565, >=512x512 with alpha -> RGBA4 -- halving the
+#     12.8 MB of RGBA8 that overflowed the ~11 MB of linear left for
+#     textures (77 failed inits before BEGIN = the white creation
+#     screen). Music arena untouched (Nate's call). Opt-out:
+#     -DJKA_GL_PACK16=0 in the gl-layer CFLAGS.
+# Receipts: exit line "JKBTM ... loadpumps=<n>" (>0 after a load);
+# no "texture 1: C3D_TexInit 512x256 failed" lines after boot;
+# "jkaGL PACK16 rgb565=.. rgba4=.. saved=.." lines; far fewer
+# "C3D_TexInit ... failed" lines before BEGIN than M5B21's 77.
+# VER 32768 = 32.0.0. M5B27 = M5B25 + WSMUSIC (a large TEMP_WORKSPACE miss borrows the idle music arena: M5B25 finished the whole yavin1 load then died on the 7.16 MB cinematic_1.mp3 decode scratch; receipt "M5B27 WSMUSIC") + BOTTOMFLIP (bottom panel was vertically flipped on hardware).
+#
+# M5B27 = M5B18 whole (the ETC1 PACK-PIXIDX fix, the FSSLOT
+# structural bracket, the F3/F4 input fixes, music Option A,
+# the BSPSLOT deferral + claim-sized take, and the SS2
+# boundary reset machinery, carried unchanged) PLUS the one
+# scope correction the M5B18 Azahar visual gate priced
+# (phase2/m5b18-azahar-visual-gate.md, decision space 1):
+#   CORRECTED-SCOPE BOUNDARY RESET: the reset releases the
+#      WORKSPACE ARENA ONLY. M5B18's gate run 3 convicted
+#      the PNG half of SS2's scope -- the PNG arena is
+#      load-bearing during the load (census peak grew
+#      1,050,624 -> 2,099,200 B across the load leg), its
+#      released backing's re-carve failed in the churned
+#      pool, and the load died at a 2,097,152 B
+#      TAG_TEMP_PNG claim. PNG now keeps its backing for
+#      the whole load; the slot keeps return-at-release.
+#      Expected yield: +13,631,488 B in two large blocks
+#      against the 65,581 B contiguity death.
+# Brief: phase2/m5b19-brief.md. Impl: phase2/m5-19-impl.md.
+# Log is m5b19.log; bottom screen shows the tag.
+#
+# Gate twins (VARIANT=splitoff|census|previewclip|
+# arenachurn|witneserrtest|btmframe) are diagnostic
+# configurations only and NEVER ship. btmframe passes
+# JKBTMDEF=-DJK_GATE_BTM_EVERYFRAME to jk_btm.o only.
+# Configuration is the M5B3 ship configuration
+# (JK_CTRU_LINEAR_HEAP_MB=48, JKZDEF empty in the ship
+# build) so the gated code is the shipped code.
+#
+# FROZEN TITLE IDENTITY: UniqueId 0x4A4C2 / CTR-P-JKM4 (title
+# 0x0004000004A4C200) -- never increment. Version -ver 32768
+# (24.0.0) per the standing MAJOR-field rule; the TMD is
+# parsed back from the shipped CIA before delivery.
+set -e
+cd "$(dirname "$0")"
+export DEVKITPRO=${DEVKITPRO:-/opt/devkitpro}
+export DEVKITARM=$DEVKITPRO/devkitARM
+export PATH=$DEVKITARM/bin:$DEVKITPRO/tools/bin:$PATH
+MAKEROM=${MAKEROM:-$HOME/workspace/sam-3ds-port/tools/project_ctr/makerom/bin/makerom}
+OJ=$HOME/workspace/research_notes/jedi-knight-deep/round2/downloads/OpenJK
+OUT=$HOME/workspace/jedi-knight-3ds-port/builds
+mkdir -p "$OUT" dist
+
+VARIANT=${VARIANT:-ship}
+LAYEREXTRA=''
+case "$VARIANT" in
+  previewclip) LAYEREXTRA='-DJK_GATE_PREVIEWCLIP' ;;
+esac
+
+echo "=== gl-layer (JKA_GL_FLIP_UPLOAD_ROWS=1 $LAYEREXTRA) ==="
+make -C gl-layer clean >/dev/null
+make -C gl-layer -j2 JKA_GL_EXTRA_CFLAGS="-DJKA_GL_FLIP_UPLOAD_ROWS=1 $LAYEREXTRA"
+
+echo "=== m4 tree links (upstream dirs/files the engine includes) ==="
+M4=m4
+mkdir -p $M4/code/client $M4/code/qcommon $M4/code/server $M4/code/ui $M4/code/game $M4/code/ghoul2 $M4/code/mp3code $M4/code/cgame $M4/code/icarus $M4/code/Ratl $M4/code/Ravl $M4/code/Rufl $M4/sharedsys $M4/sharedq $M4/safeq $M4/minizip $M4/generated/qcommon
+link() { [ -e "$2" ] || ln -s "$1" "$2"; }
+for f in $OJ/code/client/*; do b=$(basename $f); [ "$b" = cl_main.cpp ] || [ "$b" = cl_cgame.cpp ] || link $f $M4/code/client/$b; done
+for f in $OJ/code/qcommon/*; do b=$(basename $f); [ "$b" = common.cpp ] || [ "$b" = hstring.cpp ] || [ "$b" = files.cpp ] || [ "$b" = ojk_saved_game.cpp ] || link $f $M4/code/qcommon/$b; done
+link $OJ/code/qcommon/safe $M4/code/qcommon/safe
+for f in $OJ/code/server/*; do b=$(basename $f); [ "$b" = sv_main.cpp ] || [ "$b" = sv_world.cpp ] || link $f $M4/code/server/$b; done
+for f in $OJ/code/ui/*; do link $f $M4/code/ui/$(basename $f); done
+for f in $OJ/code/game/*.h $OJ/code/game/*.cpp; do b=$(basename $f); [ "$b" = g_vehicleLoad.cpp ] || link $f $M4/code/game/$b; done
+for f in $OJ/code/ghoul2/*; do link $f $M4/code/ghoul2/$(basename $f); done
+for f in $OJ/code/mp3code/*; do link $f $M4/code/mp3code/$(basename $f); done
+for f in $OJ/code/cgame/*; do b=$(basename $f); [ "$b" = FxSystem.cpp ] || link $f $M4/code/cgame/$b; done
+[ -L $M4/code/game/g_headers.h ] && rm $M4/code/game/g_headers.h
+[ -e $M4/code/game/g_headers.h ] || cp $OJ/codeJK2/game/g_headers.h $M4/code/game/g_headers.h
+for f in $OJ/code/icarus/*; do link $f $M4/code/icarus/$(basename $f); done
+for f in $OJ/code/Ratl/*; do link $f $M4/code/Ratl/$(basename $f); done
+for f in $OJ/code/Ravl/*; do link $f $M4/code/Ravl/$(basename $f); done
+for f in $OJ/code/Rufl/*; do link $f $M4/code/Rufl/$(basename $f); done
+link $OJ/code/shared $M4/code/shared
+if [ -L $M4/rd-common ]; then rm $M4/rd-common; fi
+mkdir -p $M4/rd-common
+for f in $OJ/code/rd-common/*; do b=$(basename $f); [ "$b" = tr_image_png.cpp ] || link $f $M4/rd-common/$b; done
+[ -f $M4/rd-common/tr_image_png.cpp ] || { echo "MISSING vendored rd-common/tr_image_png.cpp (JK M5 rung 2)"; exit 1; }
+if [ -L $M4/rd-vanilla ]; then rm $M4/rd-vanilla; fi
+mkdir -p $M4/rd-vanilla
+for f in $PWD/m2/rd-vanilla/*; do b=$(basename $f); case "$b" in tr_image.cpp|tr_model.cpp) : ;; *) link $f $M4/rd-vanilla/$b;; esac; done
+[ -f $M4/rd-vanilla/tr_image.cpp ] || { echo "MISSING vendored rd-vanilla/tr_image.cpp (JK M5 rung 2)"; exit 1; }
+[ -f $M4/rd-vanilla/tr_model.cpp ] || { echo "MISSING vendored rd-vanilla/tr_model.cpp (JK M5 rung 2)"; exit 1; }
+link $OJ/shared/sys/sys_event.cpp $M4/sharedsys/sys_event.cpp
+link $OJ/shared/sys/con_log.cpp $M4/sharedsys/con_log.cpp
+link $OJ/shared/sys/snapvector.cpp $M4/sharedsys/snapvector.cpp
+link $OJ/shared/qcommon/q_math.c $M4/sharedq/q_math.c
+link $OJ/shared/qcommon/q_string.c $M4/sharedq/q_string.c
+link $OJ/shared/qcommon/q_color.c $M4/sharedq/q_color.c
+link $OJ/shared/qcommon/safe/string.cpp $M4/safeq/string.cpp
+link $OJ/shared/qcommon/safe/files.cpp $M4/safeq/ojk_safe_files.cpp
+link $OJ/lib/minizip/ioapi.c $M4/minizip/ioapi.c
+link $OJ/lib/minizip/unzip.c $M4/minizip/unzip.c
+[ -f $M4/generated/qcommon/q_version.h ] || printf '/* generated stand-in for the cmake-configured q_version.h (M4 build) */\n#ifndef Q_VERSION_H\n#define Q_VERSION_H\n#define GIT_TAG "vUNKNOWN-m4"\n#endif\n' > $M4/generated/qcommon/q_version.h
+[ -f $M4/icon.png ] || cp m2/icon.png $M4/icon.png
+
+# TAG and VER are the single source of truth — the
+# -DBUILD_TAG define (which drives the log filename, the log
+# header and the bottom-screen status) and the makerom -ver
+# stamp both derive from these two lines, so they can never
+# drift apart. VER is the MAJOR-field stamp: 20.0.0 = 20 << 10.
+TAG=M5B27
+VER=32768
+M5BOOTDEF=''
+JKZDEF=''
+JKWITDEF=''
+JKBTMDEF=''
+JKUIDEF=''
+case "$VARIANT" in
+  ship)     ;;
+  splitoff) TAG=M5B27S; M5BOOTDEF='-DJK_GATE_SPLIT_OFF' ;;
+  census)   TAG=M5B27C; M5BOOTDEF='-DJK_GATE_CENSUS' ;;
+  previewclip) TAG=M5B27PV ;;
+  arenachurn) TAG=M5B27G; JKZDEF='-DJK_GATE_ARENACHURN' ;;
+  witneserrtest) TAG=M5B27W; JKWITDEF='-DJK_GATE_WITNESS_ERRNO' ;;
+  btmframe) TAG=M5B27F; JKBTMDEF='-DJK_GATE_BTM_EVERYFRAME' ;;
+  uiprobe) TAG=M5B27U; JKUIDEF='-DJK_GATE_UIPROBE' ;;
+  *) echo "unknown VARIANT=$VARIANT (ship|splitoff|census|previewclip|arenachurn|witneserrtest|btmframe|uiprobe)"; exit 2 ;;
+esac
+tag=$TAG
+JKMAINDEF="-DBUILD_TAG=\\\"$TAG\\\" -DJK_CTRU_LINEAR_HEAP_MB=48"
+dir=m4 target=jka3ds_m5b1
+echo "=== $tag ($dir, rung 19 $VARIANT) ==="
+make -C "$dir" clean >/dev/null 2>&1 || true
+make -C "$dir" -j2 JKMAINDEF="$JKMAINDEF" JKZDEF="$JKZDEF" M5BOOTDEF="$M5BOOTDEF" JKWITDEF="$JKWITDEF" JKBTMDEF="$JKBTMDEF" JKUIDEF="$JKUIDEF"
+cp "$dir/$target.3dsx" "$OUT/jka3ds-$tag.3dsx"
+cp "$dir/$target.elf" dist/$tag.elf
+cp "$HOME/workspace/programme-support/icons/smdh/jk.icn" dist/$tag.icn
+echo "icon: dist/$tag.icn = programme-support/icons/smdh/jk.icn (md5 $(md5sum dist/$tag.icn | cut -d' ' -f1))"
+"$MAKEROM" -f cia -o "$OUT/jka3ds-$tag.cia" -elf dist/$tag.elf -rsf "$dir/jka-178.rsf" -icon dist/$tag.icn -target t -ver $VER
+echo "built: $OUT/jka3ds-$tag.cia + .3dsx"
+ls -la "$OUT"

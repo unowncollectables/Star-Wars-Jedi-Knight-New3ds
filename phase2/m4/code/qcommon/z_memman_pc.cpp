@@ -2831,6 +2831,29 @@ void *Z_Malloc(int iSize, memtag_t eTag, qboolean bZeroit, int /*unusedAlign*/)
 					Com_Printf("M5B19 workspace arena miss size=%d live=%d largest=%d - libc fallback\n",
 						iSize, jkArenaWorkspace.iLivePayload, iLargest);
 				}
+				/* JK M5B26 WSMUSIC: M5B25 completed the whole yavin1 load
+				 * (autosave attempted, state PRIMED, 763 s) and died at
+				 * the very end on a 7,158,538 B TEMP_WORKSPACE request
+				 * (the cinematic_1.mp3 decode scratch) -- bigger than the
+				 * 5 MiB workspace arena, and the libc heap had only a
+				 * 3.7 MB largest hole (96.9 of 100.6 MB in use). The
+				 * music arena (12 MiB, linear heap) held 5.3 MB live with
+				 * a 7.3 MB hole. A scratch buffer is the one tenant that
+				 * lives for a single call, so a large workspace miss
+				 * borrows the music arena's free span (freed back to it
+				 * by the same pointer-discriminated free path), libc
+				 * only if that also misses. */
+				if (pMemory == NULL && iSize >= JK_IMAGESLOT_MIN && jkArenaMusic.pBase)
+				{
+					pMemory = JKArena_Alloc(&jkArenaMusic, iSize, iRealSize, bZeroit);
+					int iLargestM;
+					JKArena_Measure(&jkArenaMusic, NULL, &iLargestM, NULL);
+					if (pMemory)
+						Com_Printf("M5B26 WSMUSIC workspace request size=%d served from the music arena (live=%d largest=%d)\n",
+							iSize, jkArenaMusic.iLivePayload, iLargestM);
+					else
+						Com_Printf("M5B26 WSMUSIC music arena cannot serve size=%d (largest=%d) - libc fallback\n", iSize, iLargestM);
+				}
 			}
 		}
 	}
