@@ -1360,6 +1360,13 @@ static int texBuild(JkaTex *t, int wantMips)
          * linear lands byte-exact). See the file header's M5 note
          * for the conditions under which a VRAM route may return. */
         texMaybePack16(t); /* JK M5B22 PACK16: NoMip art -> 16-bit */
+        /* M5B22b: the pack frees and replaces cpuCopy -- re-read it.
+         * levelSrc was captured from the OLD buffer at the top of this
+         * function; uploading from it read freed memory, and the
+         * function's tail "if (levelSrc != t->cpuCopy) free(levelSrc)"
+         * then freed it a SECOND time (heap corruption: the M5B22
+         * hardware boot crash, a printf %s through 0x20202020). */
+        levelSrc = t->cpuCopy;
         if (!C3D_TexInit(tex, (u16)t->w, (u16)t->h,
                          t->gpuFmtRgba4 ? GPU_RGBA4 : (t->gpuFmt565 ? GPU_RGB565 : GPU_RGBA8)))
         { free(tex); jkaSetError(GL_OUT_OF_MEMORY); jkaGL_Log("jkaGL: texture %u: C3D_TexInit %dx%d failed", t->name, t->w, t->h); return 0; }
