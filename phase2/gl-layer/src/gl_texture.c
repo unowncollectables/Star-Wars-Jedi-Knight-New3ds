@@ -1439,6 +1439,8 @@ static int texBuild(JkaTex *t, int wantMips)
  * periodic report — the hardware log's proof the release engaged
  * and its measure of the main-heap headroom it returns. */
 static unsigned jkaCpuCopiesReleased = 0;
+static unsigned jkaFailedCopiesFreed = 0;      /* JK M5B25 FAILEDCOPY */
+static size_t   jkaFailedCopyBytesFreed = 0;
 static size_t   jkaCpuCopyBytesReleased = 0;
 
 void jkaGLDebugCopyStats(unsigned *released, size_t *bytes)
@@ -1472,6 +1474,25 @@ static int texBuildPending(JkaTex *t, int wantMips)
      * jkaGLTexSubImage2D, with a LOG_ONCE — the tripwire is in the
      * log if this reasoning is ever wrong. cpuCopyBytes is kept as
      * the record of what the copy was. */
+    /* JK M5B25 FAILEDCOPY: a build that FAILED (C3D_TexInit refused --
+     * the linear heap is full) leaves pendingBuild cleared, no GPU
+     * object, and -- until now -- the full CPU copy retained forever,
+     * since the release below only ran for ok builds. M5B24's death
+     * dump: 181 failed textures x ~170 KB = ~30 MB of main heap held
+     * by images that can never be drawn or rebuilt (98.8 of 100.6 MB
+     * in use, only ~7.5 MB of it zone). Free the copy at the failure;
+     * the texture stays registered and draws as an unbuilt texture
+     * exactly as before. */
+    if (!ok && t->cpuCopy)
+    {
+        jkaFailedCopiesFreed++;
+        jkaFailedCopyBytesFreed += t->cpuCopyBytes;
+        free(t->cpuCopy);
+        t->cpuCopy = NULL;
+        if ((jkaFailedCopiesFreed % 32) == 1)
+            jkaGL_Log("jkaGL FAILEDCOPY freed=%u bytes=%u (latest tex=%u %dx%d)",
+                      jkaFailedCopiesFreed, (unsigned)jkaFailedCopyBytesFreed, t->name, t->w, t->h);
+    }
     if (ok && t->cpuCopy && (t->etc || t->allocLevels > 1))
     {
         jkaCpuCopiesReleased++;

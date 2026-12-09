@@ -1001,15 +1001,23 @@ static void tevStage(int stage, int unit)
  * frame and A=C=1, B=D=0 — the fold is the identity and behaviour
  * is bit-identical to the pre-M5B9 layer. The scissor gets the
  * same reflection (it previously carried the same pure swap). */
+/* JK M5B25 BOTTOMFIX: the reflection and clamp below hardcoded the TOP
+ * screen's 400-wide framebuffer. The bottom target is 320 wide, so on
+ * hardware the whole bottom panel landed 80 fb rows off (a 20% noise
+ * strip of uncleared target memory) and mirrored (Nate's M5B24 photo:
+ * the header at the bottom upside down, noise strip on the right).
+ * While the bottom hook draws, the screen width is 320. */
+static int jkaScrW(void) { return jkaBottomDrawing ? 320 : JKA_SCREEN_W; }
+
 static void jkaFbRect(const GLint r[4], int *ix, int *iy, int *iw, int *ih)
 {
     int fx0 = r[1];
-    int fy0 = JKA_SCREEN_W - r[0] - r[2];
+    int fy0 = jkaScrW() - r[0] - r[2];
     int fx1 = fx0 + r[3];
     int fy1 = fy0 + r[2];
     int x0 = fx0 < 0 ? 0 : fx0, y0 = fy0 < 0 ? 0 : fy0;
     int x1 = fx1 > JKA_SCREEN_H ? JKA_SCREEN_H : fx1;
-    int y1 = fy1 > JKA_SCREEN_W ? JKA_SCREEN_W : fy1;
+    int y1 = fy1 > jkaScrW() ? jkaScrW() : fy1;
     *ix = x0; *iy = y0;
     *iw = x1 - x0 > 0 ? x1 - x0 : 0;
     *ih = y1 - y0 > 0 ? y1 - y0 : 0;
@@ -1167,7 +1175,7 @@ static void jkaClipRows(const GLfloat m[16], float rows[4][4])
                 const float A = (float)vp[3] / (float)iw;
                 const float B = 2.0f * (float)(vp[1] - ix) / (float)iw - 1.0f + A;
                 const float C = (float)vp[2] / (float)ih;
-                const float D = 2.0f * (float)(JKA_SCREEN_W - vp[0] - iy) / (float)ih - 1.0f - C;
+                const float D = 2.0f * (float)(jkaScrW() - vp[0] - iy) / (float)ih - 1.0f - C;
                 for (j = 0; j < 4; j++)
                 {
                     rows[0][j] = A * rows[0][j] + B * r[3][j];
