@@ -193,6 +193,26 @@ static int   s_pulsePhase = 0;
 static int   s_prevState = JKBTM_MENU;  /* M5B14 int.: KEYS exit target */
 static int   s_touchWasDown = 0;        /* M5B14 int.: touch edge detect */
 static int   s_draws = 0, s_transfers = 0;
+/* JK M5B30 T3: the panel's own TexSub drop / full-re-upload
+ * counts (the surface-side half of the panel-corruption
+ * witness pair — see JKBtm_DrawIntoFrame). */
+static int   s_panelDrops = 0, s_panelFullUps = 0;
+/* JK M5B31 LANE8: panel texture rebuild at LOADING entry. The
+ * boot-time panel texture (tex 1, data=0x144a9c00 in the M5B29
+ * and M5B30 hardware logs) is allocated before any engine
+ * texture exists, and the map load's linear allocator sweep
+ * treats its 512 KB block as free: in both logs a contiguous
+ * run of load textures is allocated straight through it
+ * (storage rows 0-256, no gap) and uploads over it — the
+ * panel body noise. Load-epoch allocations never overlap
+ * each other, so deleting and re-creating the panel texture
+ * at load entry moves its storage into the allocator's own
+ * bookkeeping. Set by JKBtm_SetState (no GL in setters);
+ * executed by JKBtm_DrawIntoFrame before the transfer.
+ * (Lane 8's fix diff did not apply cleanly — malformed hunk
+ * counts — so its three parts are implemented by hand to the
+ * same spec in this build; see m5-31-impl.md.) */
+static int   s_texRebuild = 0;
 static int   s_pumps = 0;              /* JK M5B22 load-pump presents */
 static unsigned int s_tex = 0;          /* GL texture name (0 = none) */
 static unsigned char *s_surface = NULL; /* TEX_W x TEX_H RGBA8 */
@@ -518,6 +538,11 @@ extern "C" void JKBtm_Init(void) {
 	jkaGLTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 	jkaGLTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
 	jkaGLTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	/* JK M5B30 T3: register the panel texture with the GL
+	 * layer so TEXSUBCHK witnesses its transfers across the
+	 * load and cinematic windows, not only through creation
+	 * (hardware-verdict-m5b29.md section 6). */
+	jkaGLDebugSetPanelTex(s_tex);
 	s_state = JKBTM_BOOT;
 	s_statusFresh = 0;
 	MarkDirty();
@@ -536,6 +561,10 @@ extern "C" void JKBtm_SetState(int state) {
 		s_loadStartMs = osGetTime();
 		s_loadFiles = 0;
 		s_loadFile[0] = '\0';
+		/* JK M5B31 LANE8: re-create the panel texture in the
+		 * load allocator epoch at the next transfer (see
+		 * s_texRebuild). */
+		s_texRebuild = 1;
 	}
 	MarkDirty();
 	s_forceTransfer = 1;
@@ -715,17 +744,78 @@ extern "C" void JKBtm_DrawIntoFrame(void) {
 	jkaGLActiveTextureARB(GL_TEXTURE0_ARB);
 	jkaGLEnable(GL_TEXTURE_2D);
 	jkaGLBindTexture(GL_TEXTURE_2D, s_tex);
+	/* JK M5B31 LANE8: LOADING-entry texture rebuild (see
+	 * s_texRebuild). Delete first — the freed 512 KB funds the
+	 * re-creation — then re-gen, re-apply the panel's params
+	 * and re-register the (new) name with the TEXSUBCHK panel
+	 * witness. s_texUploaded=0 routes this same transfer
+	 * through the full-upload branch below, which re-uploads
+	 * the surface into the new texture. */
+	if (s_texRebuild) {
+		unsigned int oldTex = s_tex;
+		s_texRebuild = 0;
+		if (s_tex) {
+			jkaGLDeleteTextures(1, &s_tex);
+			s_tex = 0;
+		}
+		jkaGLGenTextures(1, &s_tex);
+		jkaGLBindTexture(GL_TEXTURE_2D, s_tex);
+		jkaGLTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		jkaGLTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		jkaGLTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		jkaGLTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		jkaGLDebugSetPanelTex(s_tex);
+		s_texUploaded = 0;
+		HLog("JKBTM panel tex rebuilt at LOADING (old=%u new=%u) - storage re-allocated in the load allocator epoch (M5B31 LANE8)",
+			 oldTex, s_tex);
+	}
 	if (!s_texUploaded) {
 		jkaGLTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, TEX_W, TEX_H, 0,
 						GL_RGBA, GL_UNSIGNED_BYTE, s_surface);
 		s_texUploaded = 1;
+		/* JK M5B30 T3: a full upload after the first is a
+		 * re-upload — the recovery half of a dropped TexSub
+		 * (see the drop branch below). Through M5B29 neither
+		 * event was logged for the panel, so the load /
+		 * cinematic window — the window in which B29's
+		 * photo shows the panel body corrupted — had no
+		 * receipts at all. First event and every 32nd are
+		 * printed; the counts ride JKBtm_LogExitStats. */
+		if (s_transfers > 0) {
+			s_panelFullUps++;
+			if (s_panelFullUps == 1 || (s_panelFullUps % 32) == 0)
+				HLog("JKBTM panel full re-upload #%d (transfer=%d) - recovering a dropped TexSub",
+					 s_panelFullUps, s_transfers + 1);
+		}
 	} else {
 		/* in-place re-upload; if the layer drops it (no texture or no
 		 * retained copy), fall back to a full upload next transfer */
 		unsigned int droppedBefore = jkaGlTexSubDroppedCount();
+		/* JK M5B31 LANE8: a FROZEN panel sub is a failed transfer
+		 * too. Through M5B30 the drop check watched only the
+		 * dropped counter, and the M4-4 freeze arm's early return
+		 * moves only the frozen counter — so a frozen panel
+		 * transfer was indistinguishable from success and the
+		 * full-re-upload fallback never fired. (The layer now
+		 * exempts the panel from the freeze; this is the
+		 * belt-and-braces half, so no future early-return class
+		 * can fail silently under an unwatched counter.) */
+		unsigned int frozenBefore = jkaGLDebugTexSubFrozen();
 		jkaGLTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, TEX_W, TEX_H,
 						   GL_RGBA, GL_UNSIGNED_BYTE, s_surface);
-		if (jkaGlTexSubDroppedCount() != droppedBefore) s_texUploaded = 0;
+		if (jkaGlTexSubDroppedCount() != droppedBefore ||
+			jkaGLDebugTexSubFrozen() != frozenBefore) {
+			s_texUploaded = 0;
+			/* JK M5B30 T3: the drop event itself, logged
+			 * (cadence as the re-upload line above). The
+			 * dropped counter is layer-global, but the
+			 * delta is measured around this call alone, so
+			 * the count is the panel's own. */
+			s_panelDrops++;
+			if (s_panelDrops == 1 || (s_panelDrops % 32) == 0)
+				HLog("JKBTM panel texsub dropped #%d (transfer=%d) - full re-upload next transfer",
+					 s_panelDrops, s_transfers + 1);
+		}
 	}
 	jkaGLMatrixMode(GL_PROJECTION);
 	jkaGLPushMatrix();
@@ -745,10 +835,17 @@ extern "C" void JKBtm_DrawIntoFrame(void) {
 	 * Azahar-unverified assumption (Azahar never presented this panel);
 	 * hardware says the opposite, so v is swapped: the panel's top edge
 	 * samples v=0. */
-	jkaGLTexCoord2f(0.0f, 0.0f); jkaGLVertex2f(0.0f, 0.0f);
-	jkaGLTexCoord2f((float)PANEL_W / (float)TEX_W, 0.0f); jkaGLVertex2f((float)PANEL_W, 0.0f);
-	jkaGLTexCoord2f((float)PANEL_W / (float)TEX_W, vTop); jkaGLVertex2f((float)PANEL_W, (float)PANEL_H);
-	jkaGLTexCoord2f(0.0f, vTop); jkaGLVertex2f(0.0f, (float)PANEL_H);
+	/* JK M5B27 BOTTOMCROP: M5B26 sampled v in [0,vTop], but the layer's
+	 * row flip puts surface row r at v=(255-r)/256, so the content lives in
+	 * v in [1-vTop, 1], and [0,vTop] showed 16 rows of padding and cut the
+	 * 16-row header (hardware: status strip gone). Orientation from the
+	 * M5B25 photo: vertex y=0 lands at the screen bottom, header (high v)
+	 * must be at the top, so y=0 -> 1-vTop and y=H -> 1. */
+	const float vLo = 1.0f - vTop;
+	jkaGLTexCoord2f(0.0f, vLo); jkaGLVertex2f(0.0f, 0.0f);
+	jkaGLTexCoord2f((float)PANEL_W / (float)TEX_W, vLo); jkaGLVertex2f((float)PANEL_W, 0.0f);
+	jkaGLTexCoord2f((float)PANEL_W / (float)TEX_W, 1.0f); jkaGLVertex2f((float)PANEL_W, (float)PANEL_H);
+	jkaGLTexCoord2f(0.0f, 1.0f); jkaGLVertex2f(0.0f, (float)PANEL_H);
 	jkaGLEnd();
 	jkaGLMatrixMode(GL_MODELVIEW);
 	jkaGLPopMatrix();
@@ -768,8 +865,9 @@ extern "C" void JKBtm_Stats(int *draws, int *transfers) {
 }
 
 extern "C" void JKBtm_LogExitStats(void) {
-	HLog("JKBTM draws=%d transfers=%d lastState=%s witlive=%d loadpumps=%d",
-		 s_draws, s_transfers, StateName(s_state), s_witLive, s_pumps);
+	HLog("JKBTM draws=%d transfers=%d lastState=%s witlive=%d loadpumps=%d panelDrops=%d panelFullUps=%d",
+		 s_draws, s_transfers, StateName(s_state), s_witLive, s_pumps,
+		 s_panelDrops, s_panelFullUps);
 }
 
 

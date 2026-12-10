@@ -194,6 +194,13 @@ void jkaGLDebugWitnessRing(unsigned *stagedBytes, unsigned *ringOffBytes,
  * hardware log's proof the menu-path load headroom was returned. */
 void jkaGLDebugCopyStats(unsigned *released, size_t *bytes);
 
+/* JK M5B31 T1/R5: aggregate ETC1 encode cost since boot —
+ * call count, total encode milliseconds, total 4x4 blocks
+ * encoded. Read by the host at MAP REACHED, beside the COPY
+ * RELEASE line (lane 4 R5: the encode share of the load was
+ * unmeasured on hardware before this build). */
+void jkaGLDebugEtcStats(unsigned *calls, unsigned *ms, unsigned *blocks);
+
 /* M5B5 PREVIEWDRAW: since-boot totals of submits that arrived
  * under a sub-rect viewport (the character-creation preview's
  * signature — see jkaSubmitInternal in gl_core.c) and their
@@ -246,6 +253,14 @@ unsigned jkaGLDebugTexSubFrozen(void);
  *   the jkaGLDebugSetTexSubFreeze pattern for later re-arms). */
 unsigned jkaGLDebugCpuCopyFnv(unsigned name, size_t *bytesOut);
 unsigned jkaGLDebugCinTexName(void);
+/* JK M5B30 T3: register the bottom panel's GL texture name
+ * (jk_btm's tex, the first texture created) so TEXSUBCHK
+ * can give the panel's transfers their own readback cadence
+ * across the load and cinematic windows (the global cadence
+ * — first 3 subs + every 60th — only ever witnessed the
+ * panel through creation). 0 (never called) = no panel
+ * cadence, the pre-M5B30 behaviour. */
+void jkaGLDebugSetPanelTex(unsigned name);
 void jkaGLDebugTexFrameStats(unsigned *uploads, unsigned *bytes,
                              unsigned long long *ticks);
 void jkaGLDebugResetTexFrameStats(void);

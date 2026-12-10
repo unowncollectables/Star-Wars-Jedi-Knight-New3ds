@@ -798,7 +798,43 @@ extern "C" void JKBtm_SetMapName( const char *name );
  * live, peak, largest hole), and JKArena_PrintStats appends
  * the HUNKREGION aggregate — so every zone dump (including
  * the post-load watchdog dump) carries the hunk state. */
-#define JK_HUNK_ARENA_BYTES	(13 * 1024 * 1024)	/* M5B7: sized 16 MiB in the first
+/* JK M5B32 — the hunk region is RESIZED 13 MiB -> 18 MiB.
+ * The M5B31 gate convicted the 13 MiB sizing, not the
+ * container: at the late-load R_LoadPlanes claim
+ * (4,869,520 B TAG_HUNKALLOC, yavin1's planes lump x2,
+ * convicted to the byte in the M5B7 note above) the
+ * region read live=11,314,068 free=2,298,008
+ * largest=2,297,096 — the claim could NEVER be served
+ * from its own container at that point in the load, in
+ * ANY build (M5B30's gate shows the identical state:
+ * live=11,348,800 at the same claim). It fell to the
+ * libc route both times; M5B30's malloc happened to
+ * succeed and M5B31's did not (process mallinfo
+ * arena=97,255,424 of the 100,663,296 B extent —
+ * 3,407,872 B of top left, less than the request — and
+ * fordblks=17,344,968 in 8,097 blocks with no fitting
+ * hole), and the Sys_Error unwind's second music claim
+ * (2,047,732 B) died on the same exhausted pool. The
+ * M5B7 whole-path mandate ("the relief must cover the
+ * WHOLE load path") was right; its sizing arithmetic
+ * assumed inter-phase frees the gates do not show —
+ * live at planes arrival is 11,314,068 with the planes
+ * NOT yet served. Measured whole-path need:
+ * 11,314,068 + 4,869,520 = 16,183,588 B, plus per-block
+ * overhead, plus the largest post-planes serve the
+ * gates have measured (862,868 B, M5B30 gate) wanting a
+ * hole after the planes land. 18 MiB (18,874,368 B)
+ * leaves ~2.69 MB over the measured need. FUNDING: the
+ * same eager process-heap malloc at Com_InitZoneMemory
+ * (youngest heap), +5,242,880 B of carve; the planes
+ * payload it absorbs (4,869,520 B) is demand the pool
+ * no longer has to find a hole for, and the gate's
+ * mallinfo lines are the receipt that prices the trade.
+ * The taspir named limit in the M5B7 note stands: a
+ * ~2x planes lump still overflows to the libc route,
+ * loudly, via the existing fallback line. */
+#define JK_HUNK_ARENA_BYTES	(18 * 1024 * 1024)	/* M5B32: 18 MiB (see the
+ * M5B32 note above). M5B7 history: sized 16 MiB in the first
  * M5B7 tree, resized to 13 before shipping — the census
  * gate measured the precache-era peak at 2,915,782 B
  * across four runs, and the static world increment
@@ -928,6 +964,169 @@ static int jkMiscModelsLargest = 0;
  * M5B13. */
 static JKArena_t jkArenaMusic = { NULL, NULL, 0, JK_MUSIC_ARENA_BYTES, TAG_SND_DYNAMICMUSIC, "music", 0, 0 };
 
+/* JK M5B31 ITEM 1a — the MUSIC arena's carve is DEFERRED to
+ * its first serve (the SNDSLOT pattern, M5B30 T1), and the
+ * arena keeps its FULL 12 MiB — only the carve timing moves.
+ * Lane 1's audit of the M5B30 hardware run: this carve sat
+ * eager at boot with livepayload=0 peakpayload=0 through the
+ * entire texture-failure window (all 373 failures land in
+ * lines 636-4230; the arena's first serve is at line 7200,
+ * map entry), holding 12,582,912 B of the 48 MiB linear heap
+ * out of the window for nothing. Lane 6 priced shrinking the
+ * arena and found NO safe shrink (the first byte of shrink
+ * breaks the WSMUSIC cinematic borrow, whose B30 hole was
+ * 7,311,920 B against a 7,158,538 B request) — so the size
+ * does not move; the timing does. Com_InitZoneMemory no
+ * longer calls JKArena_Init(&jkArenaMusic); JKArena_Alloc's
+ * lazy init IS the carve point, retried per claim (the music
+ * branch of JKArena_Init clears bTried on failure, like the
+ * snd branch). The process-heap fallback the eager shape
+ * carried is REMOVED: lane 6 ruled a 12 MiB process carve
+ * out by measurement (the M5B13 death band), and a deferred
+ * carve that falls back to the process heap at first claim
+ * is not deferred in any sense that matters. If the carve
+ * never lands, music claims ride the libc route with miss
+ * lines — never worse than M5B12, and the deferred receipts
+ * name the world. Landing discipline vs the SNDSLOT carve:
+ * see JKLinearReserveForMusic below. */
+static int jkMusicCarveAttempts = 0;
+
+/* JK M5B31 ITEM 1 — the landing discipline between the
+ * deferred linear carves. Lane 6's catch on deferring the
+ * music carve: in B30's timeline, at music's first serve the
+ * linear free was 11,734,528 B < the arena's 12,582,912 B,
+ * because SNDSLOT's 24 MiB carve had already landed. So the
+ * other deferred carves (SNDSLOT, MAPGLA) may only land
+ * while the uncarved music arena still fits AFTER them:
+ * each reserves JK_MUSIC_ARENA_BYTES of linear free until
+ * the music carve lands. Music's own carve needs no reserve
+ * (it IS the reservation). Once music is backed, the
+ * reserve is 0 and the other carves behave exactly as
+ * before. This is arithmetic, not ordering luck: after any
+ * permitted carve, free >= 12,582,912 B remains for music,
+ * and music's first serve is a burst of claims (the set
+ * loads file by file), each retrying the carve. */
+static int JKLinearReserveForMusic(void)
+{
+	return jkArenaMusic.pBase ? 0 : JK_MUSIC_ARENA_BYTES;
+}
+
+/* JK M5B32 — the reserve's arithmetic, receipted by the
+ * M5B31 gate and left AS BUILT (see m5-32-impl.md for
+ * the full diagnosis): SNDSLOT (25,165,824 B) + the
+ * music reserve (12,582,912 B) = 37,748,736 B > the
+ * 35,742,720 B of linear free after the eager IMAGESLOT
+ * carve, so SNDSLOT cannot land pre-release while music
+ * is uncarved — by construction, not by accident: the
+ * four linear carves (IMAGESLOT 8,388,608 + MAPGLA
+ * 11,534,336 + MUSIC 12,582,912 + SNDSLOT 25,165,824 =
+ * 57,671,680 B) exceed the 44,131,328 B of usable linear
+ * free outright, before any texture residency, so no
+ * carve order lands them all; something must wait for
+ * the map-entry release, and the gates show music's
+ * first serve is post-load in every surviving run
+ * (M5B30 gate line 6447) while SNDSLOT's gate claims
+ * were transient (zone SND_RAWDATA live=4,096 B at the
+ * M5B31 death; its 42 libc rides freed as they came).
+ * The reserve therefore stays: it protects the one
+ * carve whose claims are level-lifetime, and SNDSLOT's
+ * window opens post-release, when free can again
+ * exceed 37,748,736 B. M5B31's deaths are NOT charged
+ * to this rule — neither fatal claim was SNDSLOT's,
+ * and SNDSLOT's first gate claim arrived at linear
+ * free=2,888,960 B, below its own size alone, reserve
+ * or no reserve. */
+
+/* JK M5B30 T1 — sixth arena: TAG_SND_RAWDATA, the SNDSLOT
+ * (scoped by hardware-verdict-m5b29.md section 7, T1).
+ *
+ * THE CLASS: every decoded sound the engine keeps — WAV
+ * data and MP3 rawdata alike (tags.h: "raw sound data,
+ * either MP3 or WAV"). B29's final zone table prices it:
+ * 16,638,522 B live in 419 blocks, the largest zone tenant
+ * still riding the fragmenting main heap — and the run's
+ * only fatal allocation is this tag's: a 3,578,112 B
+ * request for the opening cinematic's rawdata, refused by
+ * a heap holding 3,582,560 B free (4,448 B MORE than the
+ * request) in 6,185 blocks. Fragmentation, the line's
+ * standing conviction, in its purest certificate yet.
+ * WSMUSIC carried B29 past B25's death (the workspace
+ * request) and the run died on the NEXT sound allocation;
+ * this is that allocation's class, given a home.
+ *
+ * SHAPE: a tag-routed free-list arena on this file's
+ * shared allocator — the music/hunk shape, NOT a
+ * single-holder slot: 419 coexisting blocks is a
+ * population, not a pin. The M5B13 geometry fix covers
+ * its coalescing by construction, and Zone_FreeBlock
+ * routes its frees back by pointer range through
+ * JKArena_FromPtr, tag morphs notwithstanding.
+ *
+ * CLAIM DISCIPLINE: by size floor in Z_Malloc —
+ * TAG_SND_RAWDATA at >= JK_SND_ARENA_MIN (64 KiB) routes
+ * here before the libc loop. The floor is the brief's
+ * "small threshold": the fatal request is 56x it, the
+ * tag's byte bulk (registered sound data) sits above it,
+ * and the sub-floor remainder (small clips and headers;
+ * B29's pre-load census averaged ~24 KB over 13 blocks)
+ * keeps the libc route it has always had. A miss —
+ * unbacked, or backed but without a hole — falls through
+ * to the libc loop, logged at census size: never worse
+ * than B29.
+ *
+ * SIZE: 24 MiB from the census, not by feel: B29's live
+ * total (16,638,522 B) + the request that died
+ * (3,578,112 B) = 20,216,634 B is the floor a B29 replay
+ * must survive; 24 MiB (25,165,824 B) covers it with
+ * 4,949,190 B (~24%) of headroom, the 419 blocks'
+ * header+tail overhead inside that margin. It is also
+ * 1.51x the census live total.
+ *
+ * FUNDING: the LINEAR heap — with the carve DEFERRED to
+ * the first routed claim and RETRIED at each later one
+ * until it lands. An eager carve is arithmetically
+ * impossible in the current layout: B29's hardware ladder
+ * leaves 11,363,328 B of linear free after MAPGLA ->
+ * IMAGESLOT -> MUSIC at zone init, less than half this
+ * backing. The BSPSLOT deferral (M5B17) is the precedent:
+ * a carve whose first use is provably late leaves the
+ * eager set. Sound registration is a load-time event, and
+ * B29's linear arc runs opposite to the process heap's:
+ * squeezed at LOAD STARTED (LINEAR free=768, the creation
+ * texture set resident) and roomy in game (free=
+ * 38,736,000 at the death census, the creation set
+ * released and the run's carves all counted in that
+ * figure). The carve retries across the load's claims and
+ * needs to land once; the cinematic's rawdata — the claim
+ * the falsifier names — is the load's last sound traffic,
+ * when linear is at its roomiest. There is NO process-
+ * heap fallback: a 24 MiB process carve enters the M5B13
+ * death band (process carves alive at 60,817,408 B total,
+ * dead at 63,963,136 B, and the current set already
+ * reaches the alive figure at load peak) — refused by
+ * design, and the refusal is stated here rather than
+ * discovered on hardware. If the carve never lands, the
+ * tag rides the libc route exactly as in B29, with the
+ * deferred lines as the receipt.
+ *
+ * RECEIPTS: the init line (linear before/after + the
+ * attempt it landed on), a deferred line on the first
+ * failed attempt and every 64th, per-serve lines at
+ * census size (>= JK_SND_LOG_MIN, the HUNKCENSUS
+ * discipline — the tag serves in the hundreds, and B29's
+ * LOGBATCH lesson is that per-line SD flushes are load
+ * time), miss lines at census size, and the M5ZARENA snd
+ * line + the SNDSLOT aggregate in every zone dump. */
+#define JK_SND_ARENA_BYTES	(24 * 1024 * 1024)
+#define JK_SND_ARENA_MIN	(64 * 1024)
+#define JK_SND_LOG_MIN		(1 * 1024 * 1024)
+
+static JKArena_t jkArenaSnd = { NULL, NULL, 0, JK_SND_ARENA_BYTES, TAG_SND_RAWDATA, "snd", 0, 0 };
+static int jkSndServes = 0;
+static int jkSndBigServes = 0;
+static int jkSndFallbacks = 0;
+static int jkSndCarveAttempts = 0;
+
 static int JKTempBlockTotal(const zoneHeader_t *p)
 {
 	return (int)(sizeof(zoneHeader_t) + p->iSize + sizeof(zoneTail_t));
@@ -957,8 +1156,8 @@ static void JKArena_Measure(JKArena_t *a, int *pFree, int *pLargest, int *pBlock
 
 static JKArena_t *JKArena_FromPtr(const void *p)
 {
-	JKArena_t *arenas[5] = { &jkArenaWorkspace, &jkArenaPng, &jkArenaFilesystem, &jkArenaHunk, &jkArenaMusic };
-	for (int i = 0; i < 5; i++)
+	JKArena_t *arenas[6] = { &jkArenaWorkspace, &jkArenaPng, &jkArenaFilesystem, &jkArenaHunk, &jkArenaMusic, &jkArenaSnd };
+	for (int i = 0; i < 6; i++)
 	{
 		JKArena_t *a = arenas[i];
 		if (a->pBase
@@ -991,30 +1190,100 @@ static int JKArena_Init(JKArena_t *a)
 	{
 		/* JK M5B14: the music arena's backing comes from
 		 * the LINEAR heap (music-arena-funding.md Option
-		 * A), with MAPGLA's exact init shape: linearAlloc
-		 * first, linearSpaceFree() before/after receipts
-		 * on the init line, a logged process-heap malloc
-		 * fallback, and a FAILED line if both refuse.
-		 * Every other arena keeps the process-heap malloc
+		 * A). Every other arena keeps the process-heap malloc
 		 * below, unchanged. (jkArenaMusic is defined above
 		 * this function; the comparison is by identity,
-		 * like the slot FromPtr tests.) */
+		 * like the slot FromPtr tests.)
+		 * JK M5B31 ITEM 1a: the carve is DEFERRED + RETRYING
+		 * (see the jkArenaMusic note): a failed linearAlloc
+		 * clears bTried so the next music claim attempts the
+		 * carve again, and the process-heap fallback the
+		 * M5B14 eager shape carried is gone (lane 6 ruled a
+		 * 12 MiB process carve out by measurement). The init
+		 * OK line keeps its M5B19 shape and gains the attempt
+		 * count; because JKArena_Alloc inits before it
+		 * serves, the init OK line in the log necessarily
+		 * precedes the first MUSIC serve line — the receipt
+		 * that the carve landed before first serve. */
 		const unsigned int uiLinFreeBefore = linearSpaceFree();
+		jkMusicCarveAttempts++;
 		a->pBase = (unsigned char *)linearAlloc(a->iBytes);
 		if (a->pBase)
 		{
-			Com_Printf("M5B19 MUSIC arena init OK backing=%d (linear heap, free before=%u after=%u)\n",
-				a->iBytes, uiLinFreeBefore, linearSpaceFree());
+			Com_Printf("M5B19 MUSIC arena init OK backing=%d (linear heap, free before=%u after=%u) - M5B31 deferred carve landed at first serve, attempt %d\n",
+				a->iBytes, uiLinFreeBefore, linearSpaceFree(), jkMusicCarveAttempts);
 		}
 		else
 		{
-			Com_Printf("M5B19 MUSIC arena linearAlloc failed (free=%u) - falling back to the process heap\n", uiLinFreeBefore);
-			a->pBase = (unsigned char *)malloc(a->iBytes);
-			if (a->pBase)
+			a->bTried = 0;	/* retry at the next music claim */
+			if (jkMusicCarveAttempts == 1 || (jkMusicCarveAttempts % 16) == 0)
 			{
-				Com_Printf("M5B19 MUSIC arena init OK backing=%d (process heap fallback)\n", a->iBytes);
+				Com_Printf("M5B31 MUSIC arena carve deferred (linear free=%u, attempt %d) - dynamic music rides the libc route until the carve lands\n",
+					uiLinFreeBefore, jkMusicCarveAttempts);
 			}
 		}
+	}
+	else if (a == &jkArenaSnd)
+	{
+		/* JK M5B30 T1: the SNDSLOT's backing comes from the
+		 * LINEAR heap only, and the carve is DEFERRED +
+		 * RETRYING (see the jkArenaSnd note): a failed
+		 * linearAlloc clears bTried so the next routed
+		 * claim attempts the carve again. No process-heap
+		 * fallback — refused by design (the note prices
+		 * it). The success line follows MAPGLA/MUSIC's
+		 * shape, with the attempt count added.
+		 * JK M5B31 ITEM 1: the size does NOT move (24 MiB).
+		 * B30's live peak was only 5,842,932 B, but that
+		 * number is an artefact of the carve landing at
+		 * attempt 43, minutes into the load — 42 routed
+		 * claims had already ridden libc fallbacks, and
+		 * B30's zone table still showed the tag at
+		 * 20,244,282 B live in total. B31's window opens
+		 * the carve much earlier, so MORE of the tag's
+		 * population routes here, toward B29's census
+		 * (16,638,522 B live + the 3,578,112 B fatal
+		 * request = the 20,216,634 B floor this size was
+		 * set from). Shrinking toward B30's peak would
+		 * re-open exactly the miss the slot exists to
+		 * prevent, at the cinematic claim. What moves
+		 * instead is the LANDING DISCIPLINE: while the
+		 * music arena is still uncarved, this carve may
+		 * only land if the music arena still fits after
+		 * it (JKLinearReserveForMusic) — lane 6's priced
+		 * catch on the music deferral, answered in
+		 * arithmetic rather than by shrinking either
+		 * arena. */
+		const unsigned int uiLinFreeBefore = linearSpaceFree();
+		jkSndCarveAttempts++;
+		if (uiLinFreeBefore < (unsigned int)(a->iBytes + JKLinearReserveForMusic()))
+		{
+			a->bTried = 0;	/* retry at the next routed claim */
+			if (jkSndCarveAttempts == 1 || (jkSndCarveAttempts % 64) == 0)
+			{
+				Com_Printf("M5B31 SNDSLOT carve deferred (linear free=%u, attempt %d) - reserving %d B for the uncarved music arena; TAG_SND_RAWDATA rides the libc route until both fit\n",
+					uiLinFreeBefore, jkSndCarveAttempts, JKLinearReserveForMusic());
+			}
+			/* fall through to the not-backed handling below */
+		}
+		else
+		{
+		a->pBase = (unsigned char *)linearAlloc(a->iBytes);
+		if (a->pBase)
+		{
+			Com_Printf("M5B30 SNDSLOT init OK backing=%d (linear heap, free before=%u after=%u, attempt %d)\n",
+				a->iBytes, uiLinFreeBefore, linearSpaceFree(), jkSndCarveAttempts);
+		}
+		else
+		{
+			a->bTried = 0;	/* retry at the next routed claim */
+			if (jkSndCarveAttempts == 1 || (jkSndCarveAttempts % 64) == 0)
+			{
+				Com_Printf("M5B30 SNDSLOT carve deferred (linear free=%u, attempt %d) - TAG_SND_RAWDATA rides the libc route until the carve lands\n",
+					uiLinFreeBefore, jkSndCarveAttempts);
+			}
+		}
+		} /* JK M5B31: end of the reserve-guard else */
 	}
 	else
 	{
@@ -1032,9 +1301,16 @@ static int JKArena_Init(JKArena_t *a)
 		 * Say which world we're in, once. */
 		if (a == &jkArenaMusic)
 		{
-			/* JK M5B14: the music arena's own FAILED line,
-			 * MAPGLA's shape (see the music branch above). */
-			Com_Printf("M5B19 MUSIC arena init FAILED (backing %d bytes) - dynamic music stays on the libc path\n", a->iBytes);
+			/* JK M5B31 ITEM 1a: no FAILED line — the carve is
+			 * retrying by design, and its deferred line above
+			 * is the receipt (the M5B14 FAILED line belonged
+			 * to the eager shape, where a failure was final). */
+		}
+		else if (a == &jkArenaSnd)
+		{
+			/* JK M5B30 T1: no FAILED line — the carve is
+			 * retrying by design, and its deferred line
+			 * above is the receipt. */
 		}
 		else
 		{
@@ -1408,7 +1684,10 @@ static void JKArena_Free(JKArena_t *a, zoneHeader_t *pMemory)
  * instead. The boundary reset therefore releases
  * the WORKSPACE ARENA ONLY — PNG keeps its backing
  * for the whole load — and this slot keeps
- * return-at-release. Expected yield: +13,631,488 B
+ * return-at-release (M5B33 SUPERSEDES the slot half:
+ * the backing is now retained at release — see
+ * JKBSPSlot_Release's M5B33 note; the workspace half
+ * stands). Expected yield: +13,631,488 B
  * in two large blocks (workspace 5,242,880 + slot
  * 8,388,608) against a death that needed a 65,581 B
  * contiguous span. If the load still dies at the
@@ -1559,9 +1838,12 @@ static int JKBSPSlot_EnsureBacking(int iNeed, int iSize, const char *psClaimant)
 		 * slot's design block). These lines are the carve's
 		 * receipt: their position in the log — inside the
 		 * load, never at zone init — is the deferral's
-		 * proof. M5B18 sizes the take to the claim, and
-		 * (SS2) takes it again at every claim, the backing
-		 * being returned at release. */
+		 * proof. M5B18 sizes the take to the claim; SS2
+		 * took it again at every claim, the backing being
+		 * returned at release — M5B33 retains the backing
+		 * (see JKBSPSlot_Release), so this branch now runs
+		 * only for the first carve and for growth past the
+		 * retained take. */
 		Com_Printf("M5B19 BSPSLOT claim-sized carve taken for claim size=%d (%s)\n", iSize, psClaimant);
 		Com_Printf("M5B19 BSPSLOT init OK backing=%d (claim-sized take; census bound %d)\n", iTake, JK_BSP_SLOT_BYTES);
 	}
@@ -1639,24 +1921,54 @@ static void JKBSPSlot_Release(zoneHeader_t *pMemory)
 {
 	Com_Printf("M5B19 BSPSLOT release size=%d\n", pMemory->iSize);
 	jkBspSlotBlock = NULL;
-	/* JK M5B18 SS2: the backing returns to the pool at
-	 * release — it does not sit idle through the load.
-	 * The M5B18 gate's first run convicted the held
-	 * shape: CM released the image early in the load and
-	 * the load died ~2,800 lines later at a 65,581 B
+	/* JK M5B18 SS2 (superseded by M5B33, below): the backing
+	 * returned to the pool at release — it did not sit idle
+	 * through the load. The M5B18 gate's first run convicted
+	 * the held shape: CM released the image early in the load
+	 * and the load died ~2,800 lines later at a 65,581 B
 	 * request while the slot's 8,388,608 B backing sat
 	 * empty (death dump: BSPSLOT state=free). Under the
 	 * claim-sized design the backing has no tenant
 	 * between claims by definition; the next claim
 	 * re-carves its own size through JKBSPSlot_
 	 * EnsureBacking (receipted), which is the same
-	 * mechanism that took this one. */
+	 * mechanism that took this one.
+	 *
+	 * JK M5B33 — THE BACKING IS RETAINED AT RELEASE. The
+	 * M5B32 Azahar gate (m5b32-azahar-visual-gate.md)
+	 * convicted SS2's return-at-release on the yavin1 path:
+	 * the CM image released mid-load (the engine's own
+	 * cache-ditch — CM_DeleteCachedMap, reached from
+	 * Z_Malloc's failure-recovery purge or a media reload;
+	 * its timing varies run to run: B30 hardware released
+	 * AFTER the renderer had consumed the cache, B31's gate
+	 * never released before its death, B32's gate released
+	 * BEFORE the renderer's read), the returned 8,388,608 B
+	 * block was spent/fragmented by the intervening load
+	 * traffic, and the renderer's re-read of the same file
+	 * (8,153,501 B, TAG_FILESYS) then needed a fresh carve
+	 * the pool could not serve (arena=98,816,000 of the
+	 * 100,663,296 B extent, 1,847,296 B of top left,
+	 * fordblks=21,171,112 in 7,942 blocks) — Z_Malloc
+	 * failure, Sys_Error, load dead. The M5B18 shape the
+	 * return was built for (an idle backing beside a
+	 * 65,581 B contiguity death) is not this load's shape
+	 * any more: every other slot in this file (BIGSLOT,
+	 * FSSLOT, MAPGLA, IMAGESLOT) already keeps its backing
+	 * across releases, and the BSP slot now joins them.
+	 * The release frees the CONTENTS (the block), never
+	 * the carve: a later claim of the same or smaller size
+	 * re-serves from the retained backing with no malloc
+	 * at all, in any claim order. Growth past the retained
+	 * take still mallocs the new take FIRST and frees the
+	 * old backing only on success (JKBSPSlot_
+	 * EnsureBacking), so a failed growth keeps the working
+	 * backing. The pool price is the one already paid at
+	 * the first carve: the take stays carved for the
+	 * session instead of returning mid-load. */
 	if (jkBspSlotBase)
 	{
-		Com_Printf("M5B19 BSPSLOT backing returned to the pool (%d bytes) - next claim re-carves claim-sized\n", jkBspSlotBacking);
-		free(jkBspSlotBase);
-		jkBspSlotBase = NULL;
-		jkBspSlotBacking = 0;
+		Com_Printf("M5B33 BSPSLOT backing retained (%d bytes) - next claim re-serves from the retained backing, no re-carve\n", jkBspSlotBacking);
 	}
 }
 
@@ -2111,37 +2423,57 @@ static int            jkMapGLABusyFallbacks = 0;
 static int            jkMapGLAOversizeFallbacks = 0;
 static int            jkMapGLAPeakPayload = 0;
 
+static int jkMapGLACarveAttempts = 0;
+
 static int JKMapGLASlot_Init(void)
 {
-	if (jkMapGLASlotTried)
+	/* JK M5B31 ITEM 1b: the MAPGLA carve is DEFERRED to first
+	 * serve and RETRIED per claim (the SNDSLOT pattern).
+	 * Lane 1's census proof: at B30's load-boundary dump the
+	 * slot read state=free held=0 serves=0 — the eager carve
+	 * held 11,534,336 B of linear through the whole texture
+	 * failure window and served nothing in it. Com_InitZoneMemory
+	 * no longer calls this function; JKMapGLASlot_Alloc's call
+	 * below is the carve point. Two shape changes ride the
+	 * deferral: (1) the process-heap fallback is REMOVED — a
+	 * deferred carve that mallocs 11 MiB of process heap at
+	 * first claim is not deferred, and per-map GLA reads have
+	 * a proven libc route (every pre-M5B12 build) for the
+	 * claims the carve has not landed for yet; (2) the
+	 * landing discipline — while the music arena is uncarved,
+	 * this carve may only land if the music arena still fits
+	 * after it (JKLinearReserveForMusic). The backing is
+	 * never freed once landed (as before), so linearFree is
+	 * never owed. */
+	if (jkMapGLASlotBase)
 	{
-		return jkMapGLASlotBase != NULL;
+		return 1;
 	}
 	jkMapGLASlotTried = 1;
-	/* Linear heap first (see the funding note above):
-	 * linearAlloc'd memory is ordinary CPU-addressable RAM
-	 * for the zone layer's purposes — the block is parsed
-	 * in place and routed at free by pointer identity,
-	 * like every other slot's. The backing is never freed
-	 * (the other slots' malloc'd backings aren't either),
-	 * so linearFree is never owed. */
+	jkMapGLACarveAttempts++;
 	const unsigned int uiLinFreeBefore = linearSpaceFree();
+	if (uiLinFreeBefore < (unsigned int)(JK_MAPGLA_SLOT_BYTES + JKLinearReserveForMusic()))
+	{
+		if (jkMapGLACarveAttempts == 1 || (jkMapGLACarveAttempts % 16) == 0)
+		{
+			Com_Printf("M5B31 MAPGLA carve deferred (linear free=%u, attempt %d) - reserving %d B for the uncarved music arena; per-map GLA reads ride the libc route until both fit\n",
+				uiLinFreeBefore, jkMapGLACarveAttempts, JKLinearReserveForMusic());
+		}
+		return 0;
+	}
 	jkMapGLASlotBase = (unsigned char *)linearAlloc(JK_MAPGLA_SLOT_BYTES);
 	if (jkMapGLASlotBase)
 	{
-		Com_Printf("M5B19 MAPGLA init OK backing=%d (linear heap, free before=%u after=%u)\n",
-			JK_MAPGLA_SLOT_BYTES, uiLinFreeBefore, linearSpaceFree());
+		Com_Printf("M5B19 MAPGLA init OK backing=%d (linear heap, free before=%u after=%u) - M5B31 deferred carve landed at first serve, attempt %d\n",
+			JK_MAPGLA_SLOT_BYTES, uiLinFreeBefore, linearSpaceFree(), jkMapGLACarveAttempts);
 		return 1;
 	}
-	Com_Printf("M5B19 MAPGLA linearAlloc failed (free=%u) - falling back to the process heap\n", uiLinFreeBefore);
-	jkMapGLASlotBase = (unsigned char *)malloc(JK_MAPGLA_SLOT_BYTES);
-	if (!jkMapGLASlotBase)
+	if (jkMapGLACarveAttempts == 1 || (jkMapGLACarveAttempts % 16) == 0)
 	{
-		Com_Printf("M5B19 MAPGLA init FAILED (backing %d bytes) - per-map humanoid GLA reads stay on the libc route\n", JK_MAPGLA_SLOT_BYTES);
-		return 0;
+		Com_Printf("M5B31 MAPGLA carve deferred (linear free=%u, attempt %d) - per-map humanoid GLA reads ride the libc route until the carve lands\n",
+			uiLinFreeBefore, jkMapGLACarveAttempts);
 	}
-	Com_Printf("M5B19 MAPGLA init OK backing=%d (process heap fallback)\n", JK_MAPGLA_SLOT_BYTES);
-	return 1;
+	return 0;
 }
 
 /* Carve the slot's single zone block for a per-map
@@ -2362,8 +2694,8 @@ static void JKImageSlot_Release(zoneHeader_t *pMemory)
  * the BSP slot's state line. */
 static void JKArena_PrintStats(void)
 {
-	JKArena_t *arenas[5] = { &jkArenaWorkspace, &jkArenaPng, &jkArenaFilesystem, &jkArenaHunk, &jkArenaMusic };
-	for (int i = 0; i < 5; i++)
+	JKArena_t *arenas[6] = { &jkArenaWorkspace, &jkArenaPng, &jkArenaFilesystem, &jkArenaHunk, &jkArenaMusic, &jkArenaSnd };
+	for (int i = 0; i < 6; i++)
 	{
 		JKArena_t *a = arenas[i];
 		if (!a->pBase)
@@ -2379,8 +2711,11 @@ static void JKArena_PrintStats(void)
 	/* JK M5B18: size= is the current claim-sized take
 	 * (0 = no backing held); bound= is the census ceiling
 	 * the take is capped by. With SS2's return-at-release,
-	 * a slot that has served and emptied reads "released",
-	 * not "not-initialised". */
+	 * a slot that has served and emptied read "released",
+	 * not "not-initialised" — M5B33 retains the backing,
+	 * so an emptied slot now reads size=<take> state=free
+	 * below, and the "released" line survives only for
+	 * the gate-only JKBSPSlot_TestReset path. */
 	if (!jkBspSlotBase && !jkBspSlotFailedTake && jkBspServes == 0)
 	{
 		Com_Printf("M5B19 BSPSLOT size=0 bound=%d not-initialised serves=0 busyfallbacks=0 oversizefallbacks=0 heldundersize=0 peakpayload=0\n", JK_BSP_SLOT_BYTES);
@@ -2416,6 +2751,36 @@ static void JKArena_PrintStats(void)
 		Com_Printf("M5B19 HUNKREGION size=%d live=%d peak=%d serves=%d bigserves=%d fallbacks=%d\n",
 			JK_HUNK_ARENA_BYTES, jkArenaHunk.iLivePayload, jkArenaHunk.iPeakPayload,
 			jkHunkServes, jkHunkBigServes, jkHunkFallbacks);
+	}
+	/* JK M5B30 T1: the SNDSLOT's aggregate, beside the
+	 * hunk region's (same print family, same dumps). A
+	 * not-initialised line means the carve never landed
+	 * in this run — the deferred lines above it in the
+	 * log carry the attempt count's story. */
+	if (!jkArenaSnd.pBase)
+	{
+		Com_Printf("M5B30 SNDSLOT size=%d not-initialised live=0 peak=0 serves=%d bigserves=%d fallbacks=%d carveattempts=%d\n",
+			JK_SND_ARENA_BYTES, jkSndServes, jkSndBigServes, jkSndFallbacks, jkSndCarveAttempts);
+	}
+	else
+	{
+		Com_Printf("M5B30 SNDSLOT size=%d live=%d peak=%d serves=%d bigserves=%d fallbacks=%d carveattempts=%d\n",
+			JK_SND_ARENA_BYTES, jkArenaSnd.iLivePayload, jkArenaSnd.iPeakPayload,
+			jkSndServes, jkSndBigServes, jkSndFallbacks, jkSndCarveAttempts);
+	}
+	/* JK M5B31 ITEM 1a: the music arena's carve aggregate,
+	 * beside the SNDSLOT's — a not-initialised line in a dump
+	 * taken before map entry is the deferred design working,
+	 * and carveattempts carries its story. */
+	if (!jkArenaMusic.pBase)
+	{
+		Com_Printf("M5B31 MUSIC size=%d not-initialised live=0 peak=0 carveattempts=%d (deferred carve, full size kept)\n",
+			JK_MUSIC_ARENA_BYTES, jkMusicCarveAttempts);
+	}
+	else
+	{
+		Com_Printf("M5B31 MUSIC size=%d live=%d peak=%d carveattempts=%d (deferred carve, full size kept)\n",
+			JK_MUSIC_ARENA_BYTES, jkArenaMusic.iLivePayload, jkArenaMusic.iPeakPayload, jkMusicCarveAttempts);
 	}
 	/* JK M5B7: the big-file slot's state, beside the BSP
 	 * slot's (same print family, same dumps). */
@@ -2468,15 +2833,15 @@ static void JKArena_PrintStats(void)
 	}
 	else if (!jkMapGLASlotBase)
 	{
-		Com_Printf("M5B19 MAPGLA size=%d init-failed serves=%d busyfallbacks=%d oversizefallbacks=%d peakpayload=%d\n",
-			JK_MAPGLA_SLOT_BYTES, jkMapGLAServes, jkMapGLABusyFallbacks, jkMapGLAOversizeFallbacks, jkMapGLAPeakPayload);
+		Com_Printf("M5B19 MAPGLA size=%d init-failed serves=%d busyfallbacks=%d oversizefallbacks=%d peakpayload=%d carveattempts=%d\n",
+			JK_MAPGLA_SLOT_BYTES, jkMapGLAServes, jkMapGLABusyFallbacks, jkMapGLAOversizeFallbacks, jkMapGLAPeakPayload, jkMapGLACarveAttempts);
 	}
 	else
 	{
-		Com_Printf("M5B19 MAPGLA size=%d state=%s held=%d serves=%d busyfallbacks=%d oversizefallbacks=%d peakpayload=%d\n",
+		Com_Printf("M5B19 MAPGLA size=%d state=%s held=%d serves=%d busyfallbacks=%d oversizefallbacks=%d peakpayload=%d carveattempts=%d\n",
 			JK_MAPGLA_SLOT_BYTES, jkMapGLASlotBlock ? "held" : "free",
 			jkMapGLASlotBlock ? jkMapGLASlotBlock->iSize : 0,
-			jkMapGLAServes, jkMapGLABusyFallbacks, jkMapGLAOversizeFallbacks, jkMapGLAPeakPayload);
+			jkMapGLAServes, jkMapGLABusyFallbacks, jkMapGLAOversizeFallbacks, jkMapGLAPeakPayload, jkMapGLACarveAttempts);
 	}
 	/* JK M5B13 Item 1: the image-decode slot's state, beside
 	 * the other slots' (same print family, same dumps).
@@ -3056,6 +3421,41 @@ void *Z_Malloc(int iSize, memtag_t eTag, qboolean bZeroit, int /*unusedAlign*/)
 		{
 			Com_Printf("M5B19 MUSIC arena miss size=%d live=%d largest=%d - libc fallback\n",
 				iSize, jkArenaMusic.iLivePayload, iLargest);
+		}
+	}
+	/* JK M5B30 T1: TAG_SND_RAWDATA at >= JK_SND_ARENA_MIN
+	 * is served from the SNDSLOT (see the jkArenaSnd note).
+	 * The arena's backing carve is deferred to the first
+	 * routed claim and retries per claim until it lands
+	 * (JKArena_Init's snd branch); a miss falls through to
+	 * the libc loop below, logged at census size — never
+	 * worse than M5B29. Serves are counted always and
+	 * printed at census size (the HUNKCENSUS discipline:
+	 * the tag serves in the hundreds, and per-line SD
+	 * flushes are load time — B29's LOGBATCH lesson). */
+	if (pMemory == NULL && eTag == TAG_SND_RAWDATA && iSize >= JK_SND_ARENA_MIN)
+	{
+		pMemory = JKArena_Alloc(&jkArenaSnd, iSize, iRealSize, bZeroit);
+		int iLargest;
+		JKArena_Measure(&jkArenaSnd, NULL, &iLargest, NULL);
+		if (pMemory)
+		{
+			jkSndServes++;
+			if (iSize >= JK_SND_LOG_MIN)
+			{
+				jkSndBigServes++;
+				Com_Printf("M5B30 SNDSLOT serve size=%d live=%d largest=%d\n",
+					iSize, jkArenaSnd.iLivePayload, iLargest);
+			}
+		}
+		else
+		{
+			jkSndFallbacks++;
+			if (iSize >= JK_SND_LOG_MIN)
+			{
+				Com_Printf("M5B30 SNDSLOT arena miss size=%d live=%d largest=%d - libc fallback\n",
+					iSize, jkArenaSnd.iLivePayload, iLargest);
+			}
 		}
 	}
 	while (pMemory == NULL)
@@ -4306,15 +4706,18 @@ static void JKArenaChurnGate(void)
 		if (!bLeg6) iFails++;
 	}
 
-	/* Leg 7 — CLAIM-SIZED BSP CARVE (M5B18 SS1+SS2): the
-	 * claim ladder described at the gate's head comment,
-	 * driven through the real Z_Malloc/Z_Free path. The
-	 * take assertions are the rung's mechanism in
-	 * numbers: take(claim) = roundup256K(iNeed), capped
-	 * at the 18,874,368 B census bound — yavin1
-	 * 8,388,608, taspir2 18,087,936, academy5 1,835,008 —
-	 * and SS2's return-at-release reads backing == 0
-	 * after every release. */
+	/* Leg 7 — CLAIM-SIZED BSP CARVE (M5B18 SS1, M5B33
+	 * retention): the claim ladder described at the
+	 * gate's head comment, driven through the real
+	 * Z_Malloc/Z_Free path. The take assertions are the
+	 * rung's mechanism in numbers: take(claim) =
+	 * roundup256K(iNeed), capped at the 18,874,368 B
+	 * census bound — yavin1 8,388,608, taspir2
+	 * 18,087,936, academy5 1,835,008 — and M5B33's
+	 * retention reads backing == the current take after
+	 * every release (the carve is never returned; a
+	 * smaller later claim re-serves from the retained
+	 * backing and the take does not shrink). */
 	{
 		int bBspOk = 1;
 		int iTake1 = 0, iTake2 = 0, iTake3 = 0;
@@ -4329,14 +4732,16 @@ static void JKArenaChurnGate(void)
 		{
 			bBspOk = 0;
 		}
-		/* (ii) release RETURNS the backing (SS2). */
+		/* (ii) release RETAINS the backing (M5B33): the
+		 * block clears, the take stays carved. */
 		if (pvYavin) { Z_Free(pvYavin); pvYavin = NULL; }
-		if (jkBspSlotBlock != NULL || jkBspSlotBacking != 0)
+		if (jkBspSlotBlock != NULL || jkBspSlotBacking != 8388608)
 		{
 			bBspOk = 0;
 		}
-		/* (iii) taspir2's claim takes a fresh claim-sized
-		 * backing and serves. */
+		/* (iii) taspir2's claim GROWS the retained backing
+		 * (malloc-first; the old backing is freed only
+		 * after the new take succeeds) and serves. */
 		void *pvTaspir = Z_Malloc(18006317, TAG_BSP_DISKIMAGE, qfalse);
 		if (!pvTaspir || !JKBSPSlot_FromPtr(JKChurnHeader(pvTaspir)))
 		{
@@ -4360,26 +4765,28 @@ static void JKArenaChurnGate(void)
 			bBspOk = 0;
 		}
 		if (pvBusy) { Z_Free(pvBusy); pvBusy = NULL; }
-		/* (v) release returns this backing too. */
+		/* (v) release retains this backing too (M5B33). */
 		if (pvTaspir) { Z_Free(pvTaspir); pvTaspir = NULL; }
-		if (jkBspSlotBlock != NULL || jkBspSlotBacking != 0)
+		if (jkBspSlotBlock != NULL || jkBspSlotBacking != 18087936)
 		{
 			bBspOk = 0;
 		}
-		/* (vi) a small claim takes its OWN size — no
-		 * residue of the taspir2 take survives. */
+		/* (vi) a small claim re-serves from the RETAINED
+		 * taspir2 backing — no new carve, and the take
+		 * does not shrink (M5B33: the backing, once
+		 * carved, is never returned or downsized). */
 		void *pvSmall = Z_Malloc(1601177, TAG_BSP_DISKIMAGE, qfalse);
 		if (!pvSmall || !JKBSPSlot_FromPtr(JKChurnHeader(pvSmall)))
 		{
 			bBspOk = 0;
 		}
 		iTake3 = jkBspSlotBacking;
-		if (iTake3 != 1835008)
+		if (iTake3 != 18087936)
 		{
 			bBspOk = 0;
 		}
 		if (pvSmall) { Z_Free(pvSmall); pvSmall = NULL; }
-		if (jkBspSlotBacking != 0)
+		if (jkBspSlotBacking != 18087936)
 		{
 			bBspOk = 0;
 		}
@@ -4491,14 +4898,30 @@ void Com_InitZoneMemory( void )
 	 * hunk region 13, big-file slot 12, FSSLOT 5, FS arena
 	 * 0 — order and sizes untouched; the linear group
 	 * (MAPGLA -> IMAGESLOT -> MUSIC) is untouched. */
+	/* JK M5B32: the hunk region's eager carve grows
+	 * 13 MiB -> 18 MiB (see the M5B32 note at
+	 * JK_HUNK_ARENA_BYTES); it stays FIRST in the eager
+	 * set, at the heap's youngest moment. Nothing else
+	 * in the eager set or the linear group moves. */
 	/* JK M5B17: no JKBSPSlot_Init() here — deferred to
 	 * first BSP-class claim by design (see above). */
 	JKArena_Init(&jkArenaHunk);
 	JKBigFileSlot_Init();
 	JKFSSlot_Init();
-	JKMapGLASlot_Init();
+	/* JK M5B31 ITEM 1: no JKMapGLASlot_Init() and no
+	 * JKArena_Init(&jkArenaMusic) here — both linear carves
+	 * are deferred to their first serve and retry per claim
+	 * (see the jkArenaMusic and JKMapGLASlot_Init notes).
+	 * The boot linear ladder is now IMAGESLOT alone of the
+	 * old MAPGLA -> IMAGESLOT -> MUSIC group: the window the
+	 * M5B30 texture burst died in (LINEAR free=768) opens by
+	 * 11,534,336 + 12,582,912 = 24,117,248 B. IMAGESLOT stays
+	 * eager — it serves 19 times before the load boundary
+	 * (lane 1), so deferring it would buy nothing. */
 	JKImageSlot_Init();
-	JKArena_Init(&jkArenaMusic);
+	/* JK M5B30 T1: no JKArena_Init(&jkArenaSnd) here — the
+	 * SNDSLOT's carve is deferred to its first routed claim
+	 * by design (see the jkArenaSnd note). */
 	JKArena_Init(&jkArenaFilesystem);
 #ifdef JK_GATE_ARENACHURN
 	/* JK M5B13 gate twin only: the churn proof runs here,

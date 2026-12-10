@@ -720,7 +720,25 @@ qboolean FS_MoveUserGenFile( const char *filename_src, const char *filename_dst 
 		Com_Printf( "M5B19 FSMOVE fallback remove+rename dst=%s errno=%d\n",
 				to_ospath, rename_errno );
 		remove( to_ospath );
-		return (qboolean)!rename( from_ospath, to_ospath );
+		{
+			const int fb_result = rename( from_ospath, to_ospath );
+			const int fb_errno = fb_result ? errno : 0;
+
+			/* JK M5B30 T2: the fallback's OWN outcome,
+			 * printed after every fire. Through M5B29 the
+			 * fallback executed unlogged — its result
+			 * travelled only in this function's return
+			 * value, so a hardware log could show the
+			 * retry firing but never whether the save or
+			 * config actually persisted (four fires in
+			 * B29, zero receipts; hardware-verdict-m5b29
+			 * section 3). Success or failure, with the
+			 * fallback rename's errno, is now on the
+			 * record at the fire itself. */
+			Com_Printf( "M5B30 FSMOVE fallback outcome dst=%s result=%s errno=%d\n",
+					to_ospath, fb_result ? "FAILED" : "OK", fb_errno );
+			return (qboolean)!fb_result;
+		}
 	}
 }
 

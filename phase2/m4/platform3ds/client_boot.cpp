@@ -313,6 +313,8 @@ void M4_RunClient(void) {
 	bool menuLogged = false;
 	bool mapLogged = false;     /* M5 rung 1: M5 MAP REACHED printed */
 	bool mapMissLogged = false; /* M5 rung 1: M5 MAP NOT REACHED printed */
+	bool ingamePanelLogged = false; /* JK M5B30 T3: panel INGAME hook latch */
+	bool prevLoadStarted = false;   /* JK M5B30 T3: load-start edge (latch re-arm) */
 	/* M5B11: loadStarted/loadStartFrame are the file statics
 	 * s_loadStarted/s_loadStartFrame now — set by
 	 * M5_LoadStartedHook from inside the load, not by this
@@ -427,6 +429,16 @@ void M4_RunClient(void) {
 					HLog("M5B4 COPY RELEASE at MAP REACHED (since boot): copies released=%u bytes returned=%u",
 						 crel, (unsigned)cbytes);
 				}
+				/* JK M5B31 T1/R5: the ETC encode aggregate, on
+				 * the COPY RELEASE line's cadence and place —
+				 * the load's encode share, measured on hardware
+				 * for the first time (lane 4 R5 / lane 7). */
+				{
+					unsigned ecalls, ems, eblocks;
+					jkaGLDebugEtcStats(&ecalls, &ems, &eblocks);
+					HLog("M5B31 ETCENCODE at MAP REACHED (since boot): calls=%u ms=%u blocks=%u",
+						 ecalls, ems, eblocks);
+				}
 				/* M5B7 Item 1: thread/core census in game — the
 				 * skin worker's job totals and tick split land
 				 * here, next to the load's other receipts. */
@@ -444,6 +456,37 @@ void M4_RunClient(void) {
 				HLog("M5 MAP NOT REACHED lastState=%d frames=%u (budget %d from LOAD START exhausted; loop continues)",
 					 st, frames, M5_MAP_FRAME_BUDGET);
 				StackMark("at M5 MAP NOT REACHED");
+			}
+			/* JK M5B30 T3 — the panel's INGAME hook. Through
+			 * M5B29 the MAP REACHED block above was the panel's
+			 * only INGAME caller, and it is gated on CA_ACTIVE.
+			 * B29's hardware run completed its load, autosaved
+			 * and played its opening cinematic at CA_PRIMED /
+			 * CA_CINEMATIC, then died ~7 s in — CA_ACTIVE never
+			 * occurred, MAP REACHED never printed, and the
+			 * panel sat in LOADING for the whole run
+			 * (hardware-verdict-m5b29.md section 6). The load
+			 * is DONE at CA_PRIMED (gamestate in, first frame
+			 * pending — the harness's own load bracket closes
+			 * there), so the panel's transition latches at the
+			 * first of CA_PRIMED / CA_CINEMATIC / CA_ACTIVE
+			 * after a load start, logged with its trigger
+			 * state. The MAP REACHED landmark itself does not
+			 * move: the instrument bundle above stays
+			 * CA_ACTIVE-gated, and the per-frame poll's
+			 * PAUSED/INGAME discipline still takes over once
+			 * mapLogged sets. The latch re-arms on each load
+			 * start's rising edge. */
+			if (s_loadStarted && !prevLoadStarted) {
+				ingamePanelLogged = false;
+			}
+			prevLoadStarted = s_loadStarted;
+			if (!ingamePanelLogged && s_loadStarted &&
+				(st == CA_PRIMED || st == CA_CINEMATIC || st == CA_ACTIVE)) {
+				ingamePanelLogged = true;
+				JKBtm_SetState(JKBTM_INGAME);
+				HLog("M5B30 JKBTM INGAME hook fired at map entry state=%d frames=%u (panel leaves LOADING; M5 MAP REACHED remains the CA_ACTIVE landmark)",
+					 st, frames);
 			}
 		}
 		if (!menuLogged && frames >= 300) {

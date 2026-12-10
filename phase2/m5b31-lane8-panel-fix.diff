@@ -1,0 +1,135 @@
+JEDI KNIGHT M5B31 — LANE 8 PANEL-NOISE FIX
+Apply from the tree root (phase2/) with:  patch -p1 < m5b31-lane8-panel-fix.diff
+Rationale: phase2/m5b31-lane8-panel-noise.md (CONVICTED: load-time linear
+allocator sweep overwrites tex 1's boot-epoch storage; M4-4 ARM E TexSub
+freeze disables the panel's re-upload path for the whole window).
+
+--- a/gl-layer/src/gl_texture.c
++++ b/gl-layer/src/gl_texture.c
+@@ -2055,8 +2055,17 @@
+     if (jkaTexSubFreeze)
+     {
+         /* M4-4 freeze arm: hold the texture's current frame. The call
+          * is well-formed and would have applied; it is counted
+-         * separately (not applied, not dropped). */
++         * separately (not applied, not dropped).
++         * JK M5B31 LANE8: the registered bottom-panel texture is
++         * EXEMPT. The arm is a menu-window diagnostic aimed at the
++         * cinematic texture, but its OFF trigger is menu-frame
++         * counted, so on hardware it stayed on for the whole map
++         * load and cinematic (M5B30 log: ARM E ON line 1310, first
++         * frozen call on texture 1 — the panel — line 1496, OFF
++         * only at engine frames=1584, in-game). Every panel
++         * transfer of the load was frozen (texSubApplied pinned
++         * at 7 while btmTransfers climbed to 469), which disabled
++         * the panel's only repair path while load textures
++         * overwrote its storage. The panel must never freeze. */
++        if (jkaPanelTexName && t->name == jkaPanelTexName)
++        {
++            /* panel texture: fall through and apply normally */
++        }
++        else
+         if (!jkaTexSubFreezeLogged)
+         {
+             jkaTexSubFreezeLogged = 1;
+             jkaGL_Log("jkaGL: TexSub FREEZE ARM active — first frozen call on texture %u (%dx%d); its content now holds while the menu runs (M4-4 §9b arm)",
+                       t->name, t->w, t->h);
+         }
+         jkaGlTexSubFrozen++;
+         return;
+     }
+--- a/m4/platform3ds/jk_btm.cpp
++++ b/m4/platform3ds/jk_btm.cpp
+@@ -196,6 +196,17 @@
+ /* JK M5B30 T3: the panel's own TexSub drop / full-re-upload
+  * counts (the surface-side half of the panel-corruption
+  * witness pair — see JKBtm_DrawIntoFrame). */
+ static int   s_panelDrops = 0, s_panelFullUps = 0;
++/* JK M5B31 LANE8: panel texture rebuild at LOADING entry. The
++ * boot-time panel texture (tex 1, data=0x144a9c00 in the M5B29
++ * and M5B30 hardware logs) is allocated before any engine
++ * texture exists, and the map load's linear allocator sweep
++ * treats its 512 KB block as free: in both logs a contiguous
++ * run of load textures is allocated straight through it
++ * (storage rows 0-256, no gap) and uploads over it — the
++ * panel body noise. Load-epoch allocations never overlap
++ * each other, so deleting and re-creating the panel texture
++ * at load entry moves its storage into the allocator's own
++ * bookkeeping. Set by JKBtm_SetState (no GL in setters);
++ * executed by JKBtm_DrawIntoFrame before the transfer. */
++static int   s_texRebuild = 0;
+ static int   s_pumps = 0;              /* JK M5B22 load-pump presents */
+ static unsigned int s_tex = 0;          /* GL texture name (0 = none) */
+ static unsigned char *s_surface = NULL; /* TEX_W x TEX_H RGBA8 */
+@@ -545,6 +556,10 @@
+ 	s_state = state;
+ 	s_statusFresh = 0;
+ 	if (state == JKBTM_LOADING) {
+ 		s_loadStartMs = osGetTime();
+ 		s_loadFiles = 0;
+ 		s_loadFile[0] = '\0';
++		/* JK M5B31 LANE8: re-create the panel texture in the
++		 * load allocator epoch at the next transfer (see
++		 * s_texRebuild). */
++		s_texRebuild = 1;
+ 	}
+ 	MarkDirty();
+ 	s_forceTransfer = 1;
+@@ -715,6 +730,35 @@
+ 	jkaGLActiveTextureARB(GL_TEXTURE0_ARB);
+ 	jkaGLEnable(GL_TEXTURE_2D);
+ 	jkaGLBindTexture(GL_TEXTURE_2D, s_tex);
++	/* JK M5B31 LANE8: LOADING-entry texture rebuild (see
++	 * s_texRebuild). Delete first — the freed 512 KB funds the
++	 * re-creation — then re-gen, re-apply the panel's params
++	 * and re-register the (new) name with the TEXSUBCHK panel
++	 * witness. s_texUploaded=0 routes this same transfer
++	 * through the full-upload branch below, which re-uploads
++	 * the surface into the new texture. */
++	if (s_texRebuild) {
++		unsigned int oldTex = s_tex;
++		s_texRebuild = 0;
++		if (s_tex) {
++			jkaGLDeleteTextures(1, &s_tex);
++			s_tex = 0;
++		}
++		jkaGLGenTextures(1, &s_tex);
++		jkaGLBindTexture(GL_TEXTURE_2D, s_tex);
++		jkaGLTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++		jkaGLTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++		jkaGLTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++		jkaGLTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++		jkaGLDebugSetPanelTex(s_tex);
++		s_texUploaded = 0;
++		HLog("JKBTM panel tex rebuilt at LOADING (old=%u new=%u) - storage re-allocated in the load allocator epoch (M5B31 LANE8)",
++			 oldTex, s_tex);
++	}
+ 	if (!s_texUploaded) {
+ 		jkaGLTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, TEX_W, TEX_H, 0,
+ 						GL_RGBA, GL_UNSIGNED_BYTE, s_surface);
+@@ -745,10 +789,22 @@
+ 	} else {
+ 		/* in-place re-upload; if the layer drops it (no texture or no
+ 		 * retained copy), fall back to a full upload next transfer */
+ 		unsigned int droppedBefore = jkaGlTexSubDroppedCount();
++		/* JK M5B31 LANE8: a FROZEN panel sub is a failed transfer
++		 * too. Through M5B30 the drop check watched only the
++		 * dropped counter, and the M4-4 freeze arm's early return
++		 * moves only the frozen counter — so a frozen panel
++		 * transfer was indistinguishable from success and the
++		 * full-re-upload fallback never fired. (The layer now
++		 * exempts the panel from the freeze; this is the
++		 * belt-and-braces half, so no future early-return class
++		 * can fail silently under an unwatched counter.) */
++		unsigned int frozenBefore = jkaGLDebugTexSubFrozen();
+ 		jkaGLTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, TEX_W, TEX_H,
+ 						   GL_RGBA, GL_UNSIGNED_BYTE, s_surface);
+-		if (jkaGlTexSubDroppedCount() != droppedBefore) {
++		if (jkaGlTexSubDroppedCount() != droppedBefore ||
++			jkaGLDebugTexSubFrozen() != frozenBefore) {
+ 			s_texUploaded = 0;
+ 			/* JK M5B30 T3: the drop event itself, logged
+ 			 * (cadence as the re-upload line above). The
+ 			 * dropped counter is layer-global, but the
+ 			 * delta is measured around this call alone, so
+ 			 * the count is the panel's own. */

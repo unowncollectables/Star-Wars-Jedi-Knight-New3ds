@@ -180,7 +180,10 @@ typedef struct
     int     bpp;           /* bytes per pixel in the CPU copy / uncompressed GPU format: 4 (RGBA8) or 2 (RGB565) */
     int     gpuFmt565;     /* 1 if GPU_RGB565, 0 if GPU_RGBA8 (uncompressed builds only) */
     int     gpuFmtRgba4;   /* JK M5B22 PACK16: 1 if GPU_RGBA4 (bpp 2) */
+    int     gpuFmt5551;    /* JK M5B31: 1 if GPU_RGBA5551 (bpp 2, two-level alpha) */
     int     packed16;      /* JK M5B22 PACK16: cpuCopy was packed 8888->16 at build; TexSub packs its rect too */
+    size_t  residentBytes; /* JK M5B31 T1: linear bytes this texture's built object holds (the layer's own books) */
+    int     ladderHalf;    /* JK M5B31 T3: this slot already took the half-res ladder rung (recursion guard) */
     /* M5 rung 3: deferred build + ETC1 storage. pendingBuild: a
      * level-0 image is retained in cpuCopy but no GPU object
      * exists yet — the build fires at the first disambiguating
@@ -527,7 +530,7 @@ int jkaTexDebugMean(GLuint name, float outRGBA[4], int *outW, int *outH)
     size_t total, i;
     double sr = 0.0, sg = 0.0, sb = 0.0, sa = 0.0;
     long n = 0;
-    if (!t || !t->cpuCopy || t->w <= 0 || t->h <= 0 || t->gpuFmtRgba4) return 0;
+    if (!t || !t->cpuCopy || t->w <= 0 || t->h <= 0 || t->gpuFmtRgba4 || t->gpuFmt5551) return 0;
     total = (size_t)t->w * (size_t)t->h;
     if (t->gpuFmt565)
     {
@@ -958,25 +961,54 @@ static int uploadStagedLevel(JkaTex *t, int level, const unsigned char *src, int
  * compiled in, is applied to a temp copy first — exactly the
  * discipline uploadStagedLevel applies at staging time, so ETC
  * levels agree with uncompressed levels on orientation. */
+/* JK M5B31 T1/R5 (lane 4): aggregate ETC encode cost. Lane 7
+ * priced the load's texture pipeline at ~440-500 s of 585 s with
+ * the encode share only modelled (55-70% of the texture-active
+ * bucket) because no build ever receipted encode time. Every
+ * encodeLevelFlipped call is timed (system tick; the ARM11 tick
+ * runs at 268,123,480 Hz) and accumulated; the host reads the
+ * aggregate at MAP REACHED via jkaGLDebugEtcStats, beside the
+ * COPY RELEASE line. Log-only; no behaviour change. */
+static unsigned jkaEtcEncodeCalls = 0;
+static unsigned long long jkaEtcEncodeTicks = 0;
+static unsigned long long jkaEtcEncodeBlocks = 0;
+
+void jkaGLDebugEtcStats(unsigned *calls, unsigned *ms, unsigned *blocks)
+{
+    if (calls) *calls = jkaEtcEncodeCalls;
+    if (ms) *ms = (unsigned)(jkaEtcEncodeTicks / 268123ULL);
+    if (blocks) *blocks = (unsigned)jkaEtcEncodeBlocks;
+}
+
 static int encodeLevelFlipped(const unsigned char *src, int w, int h,
                               int withAlpha, unsigned char *out,
                               unsigned *sseOut)
 {
+    int r;
+#ifdef JKA_HAVE_C3D
+    const u64 jkaEncT0 = svcGetSystemTick();
+#endif
 #if JKA_GL_FLIP_UPLOAD_ROWS
     unsigned char *fl;
     size_t row = (size_t)w * 4;
-    int y, r;
-    if (h <= 1) return jkaEtc1EncodeLevelTiled(src, w, h, withAlpha, out, sseOut);
+    int y;
+    if (h <= 1) { r = jkaEtc1EncodeLevelTiled(src, w, h, withAlpha, out, sseOut); goto jkaEncDone; }
     fl = (unsigned char*)malloc((size_t)w * (size_t)h * 4);
-    if (!fl) return -1;
+    if (!fl) { r = -1; goto jkaEncDone; }
     for (y = 0; y < h; y++)
         memcpy(fl + (size_t)y * row, src + (size_t)(h - 1 - y) * row, row);
     r = jkaEtc1EncodeLevelTiled(fl, w, h, withAlpha, out, sseOut);
     free(fl);
-    return r;
 #else
-    return jkaEtc1EncodeLevelTiled(src, w, h, withAlpha, out, sseOut);
+    r = jkaEtc1EncodeLevelTiled(src, w, h, withAlpha, out, sseOut);
 #endif
+jkaEncDone:
+#ifdef JKA_HAVE_C3D
+    jkaEtcEncodeTicks += svcGetSystemTick() - jkaEncT0;
+#endif
+    jkaEtcEncodeCalls++;
+    jkaEtcEncodeBlocks += (unsigned long long)((w + 3) / 4) * ((h + 3) / 4);
+    return r;
 }
 
 /* M5 rung 3: upload one already-encoded level. ETC builds are
@@ -1165,56 +1197,209 @@ static int jkaEtcABArmB(void)
 #ifndef JKA_GL_PACK16
 #define JKA_GL_PACK16 1
 #endif
-#define JKA_PACK16_RGBA4_MINPIX (512 * 512)
+/* JK M5B31 (lane 4 R2 / lane 5 section 4.3): the alpha-class
+ * threshold drops from >=512x512 px to >=128x128 px, and the
+ * alpha arm splits by alpha class — graded alpha -> RGBA4
+ * (4-bit alpha ramp preserved), two-level alpha -> RGBA5551
+ * (alpha reproduced EXACTLY at 0/255, 5-bit colour — strictly
+ * better than RGBA4 for cutout art). Both are 2 B/texel; the
+ * saving is identical, only the quality trade differs. Below
+ * the threshold, alpha art stays RGBA8 — the tiny tail is
+ * glyph/icon class whose graded coverage must not be
+ * thresholded (lane 4 section 4.2). The classifier's counts
+ * ride the PACK16 aggregate line, so the two-level population
+ * is measured, not guessed (lane 5: it was not measurable
+ * from any prior log). */
+#define JKA_PACK16_RGBA4_MINPIX (128 * 128)
+/* pack modes for pack16() */
+#define JKA_PACK_565   0
+#define JKA_PACK_RGBA4 1
+#define JKA_PACK_5551  2
 /* src texels are [A,B,G,R] bytes (the Build 13 order) */
-static void pack16(unsigned short *dst, const unsigned char *src, size_t n, int rgba4)
+static void pack16(unsigned short *dst, const unsigned char *src, size_t n, int mode)
 {
     size_t i;
     for (i = 0; i < n; i++)
     {
         unsigned a = src[i*4+0], b = src[i*4+1], g = src[i*4+2], r = src[i*4+3];
-        dst[i] = rgba4 ? (unsigned short)(((r >> 4) << 12) | ((g >> 4) << 8) | ((b >> 4) << 4) | (a >> 4))
-                       : (unsigned short)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+        if (mode == JKA_PACK_RGBA4)
+            dst[i] = (unsigned short)(((r >> 4) << 12) | ((g >> 4) << 8) | ((b >> 4) << 4) | (a >> 4));
+        else if (mode == JKA_PACK_5551)
+            dst[i] = (unsigned short)(((r >> 3) << 11) | ((g >> 3) << 6) | ((b >> 3) << 1) | (a >= 128 ? 1 : 0));
+        else
+            dst[i] = (unsigned short)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
     }
 }
-static int allOpaque(const unsigned char *src, size_t n)
+/* (allOpaque, the M5B22 opacity scan, is subsumed by
+ * alphaClass below — JK M5B31.) */
+/* JK M5B31: alpha classification in one pass over the [A,B,G,R]
+ * copy — 0 = opaque, 1 = two-level (every alpha is 0 or 255,
+ * at least one is 0), 2 = graded (some alpha strictly between). */
+static int alphaClass(const unsigned char *src, size_t n)
 {
     size_t i;
-    for (i = 0; i < n; i++) if (src[i*4+0] != 255) return 0;
-    return 1;
+    int cls = 0;
+    for (i = 0; i < n; i++)
+    {
+        unsigned a = src[i*4+0];
+        if (a == 255) continue;
+        if (a == 0) { if (cls == 0) cls = 1; continue; }
+        return 2;
+    }
+    return cls;
 }
-static unsigned jkaPack16Count565 = 0, jkaPack16CountRgba4 = 0;
+static unsigned jkaPack16Count565 = 0, jkaPack16CountRgba4 = 0, jkaPack16Count5551 = 0;
+static unsigned jkaAlphaTwoLevel = 0, jkaAlphaGraded = 0; /* JK M5B31: the alpha census */
 static size_t jkaPack16BytesSaved = 0;
-static void __attribute__((unused)) texMaybePack16(JkaTex *t)
+/* JK M5B31: pack the retained RGBA8 copy to a 16-bit mode and
+ * set the format flags — the shared body of texMaybePack16,
+ * the ETC-escape rung and the Class C ladder rung. Returns 1
+ * if packed. */
+static int texPackCopy16(JkaTex *t, int mode)
 {
-#if JKA_GL_PACK16
-    size_t n;
-    int opaque, rgba4;
-    unsigned short *p;
-    if (t->bpp != 4 || !t->cpuCopy || t->gpuFmt565 || t->w <= 0 || t->h <= 0) return;
-    n = (size_t)t->w * (size_t)t->h;
-    opaque = allOpaque(t->cpuCopy, n);
-    if (!opaque && n < (size_t)JKA_PACK16_RGBA4_MINPIX) return;
-    rgba4 = !opaque;
-    p = (unsigned short*)malloc(n * 2);
-    if (!p) return; /* stay RGBA8 */
-    pack16(p, t->cpuCopy, n, rgba4);
+    size_t n = (size_t)t->w * (size_t)t->h;
+    unsigned short *p = (unsigned short*)malloc(n * 2);
+    if (!p) return 0; /* stay RGBA8 */
+    pack16(p, t->cpuCopy, n, mode);
     free(t->cpuCopy);
     t->cpuCopy = (unsigned char*)p;
     t->cpuCopyBytes = n * 2;
     t->bpp = 2;
-    t->gpuFmt565 = !rgba4;
-    t->gpuFmtRgba4 = rgba4;
+    t->gpuFmt565 = (mode == JKA_PACK_565);
+    t->gpuFmtRgba4 = (mode == JKA_PACK_RGBA4);
+    t->gpuFmt5551 = (mode == JKA_PACK_5551);
     t->packed16 = 1;
     jkaPack16BytesSaved += n * 2;
-    if (rgba4) jkaPack16CountRgba4++; else jkaPack16Count565++;
-    if (((jkaPack16Count565 + jkaPack16CountRgba4) % 16) == 1)
-        jkaGL_Log("jkaGL PACK16 rgb565=%u rgba4=%u saved=%u bytes (latest tex=%u %dx%d %s)",
-                  jkaPack16Count565, jkaPack16CountRgba4, (unsigned)jkaPack16BytesSaved,
-                  t->name, t->w, t->h, rgba4 ? "RGBA4" : "RGB565");
+    if (mode == JKA_PACK_RGBA4) jkaPack16CountRgba4++;
+    else if (mode == JKA_PACK_5551) jkaPack16Count5551++;
+    else jkaPack16Count565++;
+    if (((jkaPack16Count565 + jkaPack16CountRgba4 + jkaPack16Count5551) % 16) == 1)
+        jkaGL_Log("jkaGL PACK16 rgb565=%u rgba4=%u rgba5551=%u twolevel=%u graded=%u saved=%u bytes (latest tex=%u %dx%d %s)",
+                  jkaPack16Count565, jkaPack16CountRgba4, jkaPack16Count5551,
+                  jkaAlphaTwoLevel, jkaAlphaGraded, (unsigned)jkaPack16BytesSaved,
+                  t->name, t->w, t->h,
+                  mode == JKA_PACK_RGBA4 ? "RGBA4" : (mode == JKA_PACK_5551 ? "RGBA5551" : "RGB565"));
+    return 1;
+}
+static void __attribute__((unused)) texMaybePack16(JkaTex *t)
+{
+#if JKA_GL_PACK16
+    size_t n;
+    int cls;
+    if (t->bpp != 4 || !t->cpuCopy || t->gpuFmt565 || t->w <= 0 || t->h <= 0) return;
+    n = (size_t)t->w * (size_t)t->h;
+    cls = alphaClass(t->cpuCopy, n);
+    if (cls == 1) jkaAlphaTwoLevel++;
+    else if (cls == 2) jkaAlphaGraded++;
+    if (cls == 0) { texPackCopy16(t, JKA_PACK_565); return; }
+    if (n < (size_t)JKA_PACK16_RGBA4_MINPIX) return;
+    texPackCopy16(t, cls == 1 ? JKA_PACK_5551 : JKA_PACK_RGBA4);
 #else
     (void)t;
 #endif
+}
+
+/* ------------------------------------------------------------------ */
+/* JK M5B31 T1 — the layer's own texture books (brief target T1;   */
+/* lane 1 move 6, lane 4 R5's sibling, lane 5 section 4.4's cheap  */
+/* half). Per-texture resident cost at build time (bytes, from    */
+/* the built object's real format and dims), a running resident   */
+/* total + high-water, per-format resident totals, a failure-time */
+/* dump naming the largest residents, and a LINEAR free= watch    */
+/* that receipts the load's great release when it happens (lane 1 */
+/* section 5: 41,966,720 B returned between B30 log lines 4230    */
+/* and 6364 with NO release line — the return must be receipted,  */
+/* not guessed). Log-only; zero behaviour change.                 */
+/* ------------------------------------------------------------------ */
+static size_t   jkaTexResidentTotal = 0;
+static size_t   jkaTexResidentHighWater = 0;
+static unsigned jkaTexResidentCount = 0;
+static size_t   jkaTexResidentByFmt[16]; /* indexed by GPU_TEXCOLOR value */
+static unsigned jkaTexFailDumps = 0;
+#ifdef JKA_HAVE_C3D
+static unsigned jkaLinearFreePrev = 0;
+static void texLinearWatch(JkaTex *t, const char *where)
+{
+    unsigned f = (unsigned)linearSpaceFree();
+    if (jkaLinearFreePrev && f > jkaLinearFreePrev + 4u * 1024u * 1024u)
+        jkaGL_Log("jkaGL M5B31 LINEAR release detected at %s tex=%u: free=%u prev=%u (+%u) — the load-boundary return, receipted (lane 1 section 5 gap)",
+                  where, t ? t->name : 0, f, jkaLinearFreePrev, f - jkaLinearFreePrev);
+    jkaLinearFreePrev = f;
+}
+#else
+static void texLinearWatch(JkaTex *t, const char *where) { (void)t; (void)where; }
+#endif
+static const char *texFmtName(unsigned fmt)
+{
+    switch (fmt)
+    {
+    case 0: return "RGBA8";
+    case 1: return "RGB8";
+    case 2: return "RGBA5551";
+    case 3: return "RGB565";
+    case 4: return "RGBA4";
+    case 12: return "ETC1";
+    case 13: return "ETC1A4";
+    default: return "fmt?";
+    }
+}
+static void texAccountSub(JkaTex *t);
+static void texAccountAdd(JkaTex *t, size_t bytes)
+{
+    if (t->residentBytes) texAccountSub(t);
+    t->residentBytes = bytes;
+    jkaTexResidentTotal += bytes;
+    jkaTexResidentCount++;
+    if (t->gpuFmt < 16) jkaTexResidentByFmt[t->gpuFmt] += bytes;
+    if (jkaTexResidentTotal > jkaTexResidentHighWater)
+        jkaTexResidentHighWater = jkaTexResidentTotal;
+    texLinearWatch(t, "build");
+}
+static void texAccountSub(JkaTex *t)
+{
+    if (!t->residentBytes) return;
+    jkaTexResidentTotal -= t->residentBytes;
+    if (jkaTexResidentCount) jkaTexResidentCount--;
+    if (t->gpuFmt < 16 && jkaTexResidentByFmt[t->gpuFmt] >= t->residentBytes)
+        jkaTexResidentByFmt[t->gpuFmt] -= t->residentBytes;
+    t->residentBytes = 0;
+}
+/* Failure-time dump: the resident total, the high-water, the
+ * linear free at the failure, and the 8 largest residents by
+ * name — the budget conversation priced from the layer's books
+ * (brief T1's falsifier). Cadence-capped: first 4 failures and
+ * every 32nd after, so the dump cannot become load time. */
+static void texAccountFailDump(JkaTex *t)
+{
+    JkaTex *top[8];
+    int i, k;
+    jkaTexFailDumps++;
+    texLinearWatch(t, "fail");
+    if (!(jkaTexFailDumps <= 4 || (jkaTexFailDumps % 32) == 0)) return;
+    for (i = 0; i < 8; i++) top[i] = NULL;
+    for (i = 0; i < JKA_TEX_SLOTS; i++)
+    {
+        JkaTex *c = &jkaTexTable[i];
+        if (!c->used || !c->residentBytes) continue;
+        for (k = 0; k < 8; k++)
+            if (!top[k] || c->residentBytes > top[k]->residentBytes)
+            { memmove(&top[k + 1], &top[k], (size_t)(7 - k) * sizeof(top[0])); top[k] = c; break; }
+    }
+    jkaGL_Log("jkaGL M5B31 TEXCENSUS fail tex=%u %dx%d: resident=%u (%u tex) highwater=%u linearfree=%u byfmt[RGBA8=%u RGB565=%u RGBA4=%u RGBA5551=%u ETC1=%u ETC1A4=%u]",
+              t->name, t->w, t->h, (unsigned)jkaTexResidentTotal, jkaTexResidentCount,
+              (unsigned)jkaTexResidentHighWater,
+#ifdef JKA_HAVE_C3D
+              (unsigned)linearSpaceFree(),
+#else
+              0u,
+#endif
+              (unsigned)jkaTexResidentByFmt[0], (unsigned)jkaTexResidentByFmt[3],
+              (unsigned)jkaTexResidentByFmt[4], (unsigned)jkaTexResidentByFmt[2],
+              (unsigned)jkaTexResidentByFmt[12], (unsigned)jkaTexResidentByFmt[13]);
+    for (k = 0; k < 8 && top[k]; k++)
+        jkaGL_Log("jkaGL M5B31 TEXCENSUS resident #%d tex=%u %dx%d fmt=%s bytes=%u",
+                  k + 1, top[k]->name, top[k]->w, top[k]->h,
+                  texFmtName(top[k]->gpuFmt), (unsigned)top[k]->residentBytes);
 }
 
 static int texBuild(JkaTex *t, int wantMips)
@@ -1225,6 +1410,11 @@ static int texBuild(JkaTex *t, int wantMips)
     const unsigned char *levelSrc = t->cpuCopy;
     unsigned char *owned = NULL;
     int lw = t->w, lh = t->h;
+    /* JK M5B31 T3: the ladder state. ladder16 >= 0 = a pack16
+     * mode (JKA_PACK_*) the uncompressed build below must apply
+     * first — set by the ETC-failure ladder and the ETC escape
+     * rung (lane 2 class A, lane 4 R4). */
+    int ladder16 = -1;
 
     if (t->c3dTex)
     {
@@ -1261,9 +1451,41 @@ static int texBuild(JkaTex *t, int wantMips)
     {
         size_t npix = (size_t)t->w * (size_t)t->h, i;
         int etcAlpha = 0;
+        int etcInitOk = 0, etcTry;
         for (i = 0; i < npix; i++)
             if (t->cpuCopy[i * 4 + 0] != 255) { etcAlpha = 1; break; }
-        if (C3D_TexInitMipmap(tex, (u16)t->w, (u16)t->h, etcAlpha ? GPU_ETC1A4 : GPU_ETC1))
+        /* JK M5B31 R1 (lane 4): allocate SINGLE-LEVEL only. The
+         * standing M5B4 policy pins maxLevel=0 at build and at
+         * every bind, so levels 1+ of a C3D_TexInitMipmap chain
+         * are generated, stored and uploaded but NEVER sampled —
+         * 2.68 MiB of B30's successful set bought nothing the
+         * sampler ever read. C3D_TexInit allocates level 0 only;
+         * sampled output is identical by construction, and
+         * caller-supplied levels >0 drop at the door on the
+         * existing BEYOND-chain path. If true mip sampling is
+         * ever wanted back, restore the chain deliberately, as
+         * its own build (lane 4 section 5 caveat).
+         * JK M5B31 T3 LADDER (lane 2 class A): on refusal, retry
+         * the ETC init once — B31's deferred carves open the
+         * window the B30 burst died in, and a refusal can be a
+         * momentary contiguity state — and if the retry also
+         * refuses, fall to a genuinely SMALLER resident (the
+         * 16-bit class, alpha-gated) instead of B30's ~8x RGBA8
+         * chain, which spent a second, larger attempt to learn
+         * the same answer 232 times. */
+        for (etcTry = 0; etcTry < 2 && !etcInitOk; etcTry++)
+        {
+            if (etcTry > 0)
+            {
+                jkaGL_Log("jkaGL M5B31 LADDER tex=%u ETC %dx%d retry (attempt 2, after the window) — linearfree=%u",
+                          t->name, t->w, t->h, (unsigned)linearSpaceFree());
+                free(tex);
+                tex = (C3D_Tex*)malloc(sizeof(C3D_Tex));
+                if (!tex) { jkaSetError(GL_OUT_OF_MEMORY); return 0; }
+            }
+            etcInitOk = C3D_TexInit(tex, (u16)t->w, (u16)t->h, etcAlpha ? GPU_ETC1A4 : GPU_ETC1);
+        }
+        if (etcInitOk)
         {
             int levelsE = tex->maxLevel + 1;
             /* M5B4 single-level pin at build (see jkaTexReassert):
@@ -1317,25 +1539,52 @@ static int texBuild(JkaTex *t, int wantMips)
                     for (k = 0; k < levelsE && k < 9; k++) chain += (unsigned)t->lvlBytes[k];
                     t->etcChainBytes = chain;
                 }
-                jkaGL_Log("jkaGL: texture %u: %dx%d fmt=%s storage=linear-mipmap data=%p levels=%d chainbytes=%u etcrmse=%.2f",
+                jkaGL_Log("jkaGL: texture %u: %dx%d fmt=%s storage=linear-single data=%p levels=%d chainbytes=%u etcrmse=%.2f",
                           t->name, t->w, t->h, etcAlpha ? "ETC1A4" : "ETC1",
                           (void*)tex->data, levelsE, t->etcChainBytes, (double)t->etcRmse);
                 C3D_TexFlush(tex);
                 texApplyParams(t);
                 t->hasImage = 1;
+                texAccountAdd(t, bytes0); /* JK M5B31 T1 */
                 return 1;
             }
             if (encOk)
-                jkaGL_Log("jkaGL ETC1ESCAPE tex=%u %dx%d level0 rmse=%.2f > %.1f — uncompressed RGBA8 build instead (M5 rung 3 quality escape)",
+                jkaGL_Log("jkaGL ETC1ESCAPE tex=%u %dx%d level0 rmse=%.2f > %.1f — uncompressed build instead (M5 rung 3 quality escape)",
                           t->name, t->w, t->h, rmse, JKA_ETC1_RMSE_MAX);
             else
-                jkaGL_Log("jkaGL: texture %u: ETC1 level-0 encode failed — uncompressed RGBA8 build instead", t->name);
+                jkaGL_Log("jkaGL: texture %u: ETC1 level-0 encode failed — uncompressed build instead", t->name);
             free(stage);
             C3D_TexDelete(tex);
             tex = (C3D_Tex*)malloc(sizeof(C3D_Tex));
             if (!tex) { jkaSetError(GL_OUT_OF_MEMORY); return 0; }
+            /* JK M5B31 R4 (lane 4): the escape population is the
+             * highest-detail content ETC handles worst and 16-bit
+             * handles best. Alpha-gated: opaque -> RGB565,
+             * two-level -> RGBA5551, graded -> stays RGBA8 (the
+             * ladder stays unset and the build below is the
+             * uncompressed one, single-level under R1). */
+            {
+                int cls = alphaClass(t->cpuCopy, npix);
+                if (cls == 0) ladder16 = JKA_PACK_565;
+                else if (cls == 1) ladder16 = JKA_PACK_5551;
+                if (ladder16 >= 0)
+                    jkaGL_Log("jkaGL M5B31 LADDER tex=%u ETC escape -> %s single-level (alpha class %s)",
+                              t->name, ladder16 == JKA_PACK_565 ? "RGB565" : "RGBA5551",
+                              cls == 0 ? "opaque" : "two-level");
+            }
         } else {
-            jkaGL_Log("jkaGL: texture %u: C3D_TexInitMipmap ETC %dx%d failed — falling back to RGBA8", t->name, t->w, t->h);
+            /* JK M5B31 T3 LADDER: both ETC attempts refused. The
+             * B30 shape — fall through to an ~8x RGBA8 chain —
+             * is replaced by the smaller resident: the 16-bit
+             * class, alpha-gated (opaque -> 565, two-level ->
+             * 5551, graded -> RGBA4). The uncompressed build
+             * below applies the pack and allocates single-level. */
+            int cls = alphaClass(t->cpuCopy, npix);
+            ladder16 = (cls == 0) ? JKA_PACK_565 : (cls == 1) ? JKA_PACK_5551 : JKA_PACK_RGBA4;
+            jkaGL_Log("jkaGL M5B31 LADDER tex=%u ETC %dx%d refused twice — falling to %s single-level instead of the RGBA8 chain (linearfree=%u)",
+                      t->name, t->w, t->h,
+                      ladder16 == JKA_PACK_565 ? "RGB565" : (ladder16 == JKA_PACK_5551 ? "RGBA5551" : "RGBA4"),
+                      (unsigned)linearSpaceFree());
             free(tex);
             tex = (C3D_Tex*)malloc(sizeof(C3D_Tex));
             if (!tex) { jkaSetError(GL_OUT_OF_MEMORY); return 0; }
@@ -1345,13 +1594,20 @@ static int texBuild(JkaTex *t, int wantMips)
 
     if (wantMips)
     {
-        if (!C3D_TexInitMipmap(tex, (u16)t->w, (u16)t->h, t->gpuFmt565 ? GPU_RGB565 : GPU_RGBA8))
-        { free(tex); jkaSetError(GL_OUT_OF_MEMORY); jkaGL_Log("jkaGL: texture %u: C3D_TexInitMipmap %dx%d failed", t->name, t->w, t->h); return 0; }
-        levels = tex->maxLevel + 1;
-        /* M5B4 single-level pin at build (see the ETC branch's
-         * note and jkaTexReassert): full chain allocated and
-         * uploaded, sampler capped at level 0 from birth. */
-        tex->maxLevel = 0;
+        /* JK M5B31 R1 + T3: mip-intent uncompressed builds also
+         * allocate single-level only (the chain was never
+         * sampled — see the ETC branch's R1 note), and the
+         * ladder's 16-bit pack, when the ETC path set one, is
+         * applied to the retained copy first. */
+        if (ladder16 >= 0 && t->bpp == 4 && t->cpuCopy)
+        {
+            if (texPackCopy16(t, ladder16))
+                levelSrc = t->cpuCopy; /* M5B22b: re-read after a pack */
+        }
+        if (!C3D_TexInit(tex, (u16)t->w, (u16)t->h,
+                         t->gpuFmtRgba4 ? GPU_RGBA4 : (t->gpuFmt5551 ? GPU_RGBA5551 : (t->gpuFmt565 ? GPU_RGB565 : GPU_RGBA8))))
+        { free(tex); jkaSetError(GL_OUT_OF_MEMORY); jkaGL_Log("jkaGL: texture %u: C3D_TexInit %dx%d failed", t->name, t->w, t->h); texAccountFailDump(t); return 0; }
+        levels = 1;
     } else {
         /* M5 combined build: LINEAR destination, unconditionally.
          * The VRAM-first attempt that stood here is removed per
@@ -1368,22 +1624,77 @@ static int texBuild(JkaTex *t, int wantMips)
          * hardware boot crash, a printf %s through 0x20202020). */
         levelSrc = t->cpuCopy;
         if (!C3D_TexInit(tex, (u16)t->w, (u16)t->h,
-                         t->gpuFmtRgba4 ? GPU_RGBA4 : (t->gpuFmt565 ? GPU_RGB565 : GPU_RGBA8)))
-        { free(tex); jkaSetError(GL_OUT_OF_MEMORY); jkaGL_Log("jkaGL: texture %u: C3D_TexInit %dx%d failed", t->name, t->w, t->h); return 0; }
+                         t->gpuFmtRgba4 ? GPU_RGBA4 : (t->gpuFmt5551 ? GPU_RGBA5551 : (t->gpuFmt565 ? GPU_RGB565 : GPU_RGBA8))))
+        {
+            /* JK M5B31 T3 — CLASS C LADDER (lane 2): the NoMip
+             * branch had NO fallback at all in B30 — one shot at
+             * whatever the heap state happened to be, and 140
+             * textures died on it. Rung 1: if the copy is still
+             * unpacked RGBA8 (graded alpha under the PACK16
+             * threshold, or PACK16 off), force the alpha-class
+             * pack now — failure-only, so the quality trade is
+             * spent only when the alternative is no texture.
+             * Rung 2: half resolution (the copy is downsampled,
+             * the slot's dims follow it; GL texcoords are 0..1,
+             * so the quad still maps — the texture reads at half
+             * res). Rung 2 is limited to RGBA8/RGB565 copies:
+             * downsample()'s 2-byte path speaks 565 layout only.
+             * Each rung retries the init once. */
+            int initOk = 0;
+            if (!t->packed16 && t->bpp == 4 && t->cpuCopy)
+            {
+                int cls = alphaClass(t->cpuCopy, (size_t)t->w * (size_t)t->h);
+                int mode = (cls == 0) ? JKA_PACK_565 : (cls == 1) ? JKA_PACK_5551 : JKA_PACK_RGBA4;
+                if (texPackCopy16(t, mode))
+                {
+                    levelSrc = t->cpuCopy;
+                    jkaGL_Log("jkaGL M5B31 LADDER tex=%u Class C rung 1: force-pack to %s, retrying C3D_TexInit %dx%d (linearfree=%u)",
+                              t->name, mode == JKA_PACK_565 ? "RGB565" : (mode == JKA_PACK_5551 ? "RGBA5551" : "RGBA4"),
+                              t->w, t->h, (unsigned)linearSpaceFree());
+                    free(tex);
+                    tex = (C3D_Tex*)malloc(sizeof(C3D_Tex));
+                    if (!tex) { jkaSetError(GL_OUT_OF_MEMORY); return 0; }
+                    initOk = C3D_TexInit(tex, (u16)t->w, (u16)t->h,
+                                         t->gpuFmtRgba4 ? GPU_RGBA4 : (t->gpuFmt5551 ? GPU_RGBA5551 : (t->gpuFmt565 ? GPU_RGB565 : GPU_RGBA8)));
+                }
+            }
+            if (!initOk && !t->ladderHalf && t->cpuCopy && t->w >= 4 && t->h >= 4
+                && (t->bpp == 4 || t->gpuFmt565))
+            {
+                unsigned char *ds = downsample(t->cpuCopy, t->w, t->h, t->bpp);
+                if (ds)
+                {
+                    int ow = t->w, oh = t->h;
+                    free(t->cpuCopy);
+                    t->cpuCopy = ds;
+                    t->w = t->w > 1 ? t->w / 2 : 1;
+                    t->h = t->h > 1 ? t->h / 2 : 1;
+                    t->cpuCopyBytes = (size_t)t->w * (size_t)t->h * (size_t)t->bpp;
+                    t->ladderHalf = 1;
+                    jkaGL_Log("jkaGL M5B31 LADDER tex=%u Class C rung 2: half-res retry %dx%d -> %dx%d (linearfree=%u)",
+                              t->name, ow, oh, t->w, t->h, (unsigned)linearSpaceFree());
+                    free(tex);
+                    return texBuild(t, wantMips);
+                }
+            }
+            if (!initOk)
+            { free(tex); jkaSetError(GL_OUT_OF_MEMORY); jkaGL_Log("jkaGL: texture %u: C3D_TexInit %dx%d failed", t->name, t->w, t->h); texAccountFailDump(t); return 0; }
+        }
     }
     t->c3dTex = tex;
     t->mipmapped = wantMips;
     t->allocLevels = levels;
     t->etc = 0; /* M5 rung 3: uncompressed build (also the ETC fallback) */
     t->etcAlpha = 0;
-    t->gpuFmt = t->gpuFmtRgba4 ? GPU_RGBA4 : (t->gpuFmt565 ? GPU_RGB565 : GPU_RGBA8);
+    t->gpuFmt = t->gpuFmtRgba4 ? GPU_RGBA4 : (t->gpuFmt5551 ? GPU_RGBA5551 : (t->gpuFmt565 ? GPU_RGB565 : GPU_RGBA8));
     t->gpuSize0 = (size_t)t->w * (size_t)t->h * (size_t)t->bpp;
     t->dataPtr = tex->data; /* Build 15: upload record for re-assert/FLOORLOG */
     memset(t->lvlFnv, 0, sizeof(t->lvlFnv));
     memset(t->lvlBytes, 0, sizeof(t->lvlBytes));
     jkaGL_Log("jkaGL: texture %u: %dx%d fmt=%s storage=%s data=%p levels=%d",
-              t->name, t->w, t->h, t->gpuFmtRgba4 ? "RGBA4" : (t->gpuFmt565 ? "RGB565" : "RGBA8"),
-              wantMips ? "linear-mipmap" : "linear", (void*)tex->data, levels);
+              t->name, t->w, t->h, texFmtName(t->gpuFmt),
+              wantMips ? "linear-single" : "linear", (void*)tex->data, levels);
+    texAccountAdd(t, t->gpuSize0); /* JK M5B31 T1 */
 
     for (lvl = 0; lvl < levels; lvl++)
     {
@@ -1690,7 +2001,7 @@ void jkaGLTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei w
     t->cpuCopy = linear;
     t->cpuCopyBytes = (size_t)pw * ph * bpp;
     t->w = pw; t->h = ph; t->srcW = width; t->srcH = height;
-    t->bpp = bpp; t->gpuFmt565 = is565; t->gpuFmtRgba4 = 0; t->packed16 = 0;
+    t->bpp = bpp; t->gpuFmt565 = is565; t->gpuFmtRgba4 = 0; t->gpuFmt5551 = 0; t->packed16 = 0; t->ladderHalf = 0;
 
     /* M5 rung 3 DEFERRED BUILD: do not build yet. At this call
      * the layer cannot know the caller's intent — Upload32
@@ -1855,6 +2166,26 @@ unsigned jkaGLDebugCpuCopyFnv(GLuint name, size_t *bytesOut)
  * is the only TexSub caller class). 0 until then. */
 unsigned jkaGLDebugCinTexName(void) { return jkaCinTexName; }
 
+/* JK M5B30 T3: the bottom panel's texture identity, registered
+ * by jk_btm at init (its tex is the first texture created —
+ * tex 1 in every log of the line). TEXSUBCHK's global cadence
+ * (first 3 subs + every 60th, below) witnessed the panel only
+ * through creation in B29: subs 1-7 carried MATCH receipts and
+ * then nothing for the ~330 panel transfers of the load and
+ * cinematic — exactly the window in which Nate's B29 photo
+ * shows the panel body as regional noise inside this texture
+ * (hardware-verdict-m5b29.md section 6). The panel therefore
+ * gets its own cadence in jkaGLTexSubImage2D: its first 3
+ * subs and every 30th after, armed into the same witness
+ * slots, read by the same tick — staged!=readback convicts
+ * the upload path, a changed surface checksum would convict
+ * the CPU surface (jk_btm's drop/full-upload lines are the
+ * surface-side half of that pair), clean checks beside a
+ * noisy photo convict VRAM/presentation. */
+static GLuint   jkaPanelTexName = 0;
+static unsigned jkaPanelSubCount = 0;
+void jkaGLDebugSetPanelTex(unsigned name) { jkaPanelTexName = (GLuint)name; }
+
 /* ------------------------------------------------------------------ */
 /* M5B5 TEXSUBCHK — staged-vs-readback witness for the cinematic    */
 /* backdrop texture (hardware-verdict-m5-4.md §7a: Nate's menu      */
@@ -2000,15 +2331,39 @@ void jkaGLTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset
     {
         /* M4-4 freeze arm: hold the texture's current frame. The call
          * is well-formed and would have applied; it is counted
-         * separately (not applied, not dropped). */
-        if (!jkaTexSubFreezeLogged)
+         * separately (not applied, not dropped).
+         * JK M5B31 LANE8: the registered bottom-panel texture is
+         * EXEMPT. The arm is a menu-window diagnostic aimed at the
+         * cinematic texture, but its OFF trigger is menu-frame
+         * counted, so on hardware it stayed on for the whole map
+         * load and cinematic (M5B30 log: ARM E ON line 1310, first
+         * frozen call on texture 1 — the panel — line 1496, OFF
+         * only at engine frames=1584, in-game). Every panel
+         * transfer of the load was frozen (texSubApplied pinned
+         * at 7 while btmTransfers climbed to 469), which disabled
+         * the panel's only repair path while load textures
+         * overwrote its storage. The panel must never freeze. */
+        if (jkaPanelTexName && t->name == jkaPanelTexName)
         {
-            jkaTexSubFreezeLogged = 1;
-            jkaGL_Log("jkaGL: TexSub FREEZE ARM active — first frozen call on texture %u (%dx%d); its content now holds while the menu runs (M4-4 §9b arm)",
-                      t->name, t->w, t->h);
+            /* JK M5B31 LANE8: panel texture — fall through and
+             * apply normally (exempt from the freeze; see the
+             * note above). Lane 8's diff wrote this as an
+             * if/else-if chain that still reached the frozen
+             * return below; implemented here as a real skip of
+             * the whole freeze block, to the diff's stated
+             * spec ("the panel must never freeze"). */
         }
-        jkaGlTexSubFrozen++;
-        return;
+        else
+        {
+            if (!jkaTexSubFreezeLogged)
+            {
+                jkaTexSubFreezeLogged = 1;
+                jkaGL_Log("jkaGL: TexSub FREEZE ARM active — first frozen call on texture %u (%dx%d); its content now holds while the menu runs (M4-4 §9b arm)",
+                          t->name, t->w, t->h);
+            }
+            jkaGlTexSubFrozen++;
+            return;
+        }
     }
     if (!pixels || width <= 0 || height <= 0)
     { jkaGlTexSubDropped++; return; }
@@ -2028,7 +2383,8 @@ void jkaGLTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset
     {
         unsigned short *p16 = (unsigned short*)malloc((size_t)width * (size_t)height * 2);
         if (!p16) { free(conv); jkaGlTexSubDropped++; return; }
-        pack16(p16, conv, (size_t)width * (size_t)height, t->gpuFmtRgba4);
+        pack16(p16, conv, (size_t)width * (size_t)height,
+               t->gpuFmtRgba4 ? JKA_PACK_RGBA4 : (t->gpuFmt5551 ? JKA_PACK_5551 : JKA_PACK_565));
         free(conv);
         conv = (unsigned char*)p16;
         bpp = 2;
@@ -2067,6 +2423,19 @@ void jkaGLTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset
     if (jkaGlTexSubApplied <= 3 || (jkaGlTexSubApplied % 60) == 0)
         if (!jkaCinTexName) jkaCinTexName = t->name; /* M5B14 D3: first applied sub names the cinematic texture */
         texSubChkArm(t, jkaGlTexSubApplied);
+    /* JK M5B30 T3: the panel's own cadence (see the panel
+     * witness note at jkaGLDebugSetPanelTex). A sub the
+     * global cadence already armed on this same call is not
+     * armed twice — the two cadences share the 4 witness
+     * slots, and a double arm would spend two slots on one
+     * staged snapshot. */
+    if (jkaPanelTexName && t->name == jkaPanelTexName)
+    {
+        jkaPanelSubCount++;
+        if ((jkaPanelSubCount <= 3 || (jkaPanelSubCount % 30) == 0)
+            && !(jkaGlTexSubApplied <= 3 || (jkaGlTexSubApplied % 60) == 0))
+            texSubChkArm(t, jkaGlTexSubApplied);
+    }
     if ((jkaGlTexSubApplied % 120) == 0)
         jkaGL_Log("jkaGL: TexSubImage2D applied=%u dropped=%u (level-0 merge + full-level re-upload)",
                   jkaGlTexSubApplied, jkaGlTexSubDropped);
@@ -2088,6 +2457,7 @@ void jkaGLDeleteTextures(GLsizei n, const GLuint *textures)
     {
         JkaTex *t = texFind(textures[i], 0);
         if (!t) continue;
+        texAccountSub(t); /* JK M5B31 T1: the books follow the object */
         for (u = 0; u < JKA_MAX_UNITS; u++)
             if (jkaTexBound[u] == textures[i]) jkaTexBound[u] = 0;
         if (t->c3dTex)
