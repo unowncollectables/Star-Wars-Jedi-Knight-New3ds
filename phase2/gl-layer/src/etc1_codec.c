@@ -43,7 +43,7 @@ typedef struct
  * whose span first covers the subblock's deviation from the base
  * goes first, then outward), each with early termination against
  * the incumbent best. */
-static void evalSubblock(const unsigned char px[8][3], const int base[3], SubEval *out)
+static void __attribute__((unused)) evalSubblock(const unsigned char px[8][3], const int base[3], SubEval *out)
 {
     int need = 0, i, c, start, k;
     for (i = 0; i < 8; i++)
@@ -93,6 +93,97 @@ static void evalSubblock(const unsigned char px[8][3], const int base[3], SubEva
 }
 
 /* Quantised-average base candidates for one subblock. */
+/* JK M5B34 FASTSEL: the load-speed encoder. ETC1 adds ONE
+ * modifier to all three channels, so for an unclamped candidate
+ * the squared error sum_c (b_c + m - p_c)^2 is minimised by the
+ * modifier nearest to the pixel's mean channel delta
+ * D/3, D = sum_c (p_c - b_c). Selection therefore needs one
+ * delta per pixel and three threshold compares per table, not
+ * 4 modifiers x 3 channels x clamp per pixel per table (M5B30's
+ * load-cost lane priced the old search at 3-7 s per 256-512 px
+ * texture, ~270 s of the yavin1 load). The chosen texel's error
+ * is still computed EXACTLY against the clamped candidate colour,
+ * so the reported SSE (and the RMSE escape that reads it) is
+ * honest. Where clamping bites (near-black/near-white texels with
+ * a big modifier) the nearest-by-delta pick can be one step off
+ * the exhaustive pick; the host comparison in
+ * phase2/m5-34-impl.md prices that difference. Same candidate
+ * bases, same tables, same packing as before; JKA_ETC1_EXHAUSTIVE
+ * restores the old per-pixel search (kept for the KAT). */
+static void evalSubblockFast(const unsigned char px[8][3], const int base[3], SubEval *out)
+{
+    int D[8], i, t, bsum = base[0] + base[1] + base[2];
+    for (i = 0; i < 8; i++)
+        D[i] = (int)px[i][0] + (int)px[i][1] + (int)px[i][2] - bsum;
+    out->sse = 0x7fffffff;
+    out->table = 0;
+    for (t = 0; t < 8; t++)
+    {
+        const short *mt = kEtc1Table[t];
+        /* thresholds on D between neighbouring modifiers, in units
+         * of 3*mod: midpoints of (3*m0,3*m1), (3*m1,3*m2), (3*m2,3*m3) */
+        int th0 = (3 * (mt[0] + mt[1])) / 2;
+        int th1 = (3 * (mt[1] + mt[2])) / 2; /* = 0 */
+        int th2 = (3 * (mt[2] + mt[3])) / 2;
+        int cand[4][3], m, sse = 0, clamped = 0;
+        unsigned char sel[8];
+        for (m = 0; m < 4; m++)
+        {
+            int c;
+            for (c = 0; c < 3; c++)
+            {
+                int v = base[c] + mt[m];
+                if (v < 0) { v = 0; clamped = 1; }
+                else if (v > 255) { v = 255; clamped = 1; }
+                cand[m][c] = v;
+            }
+        }
+        for (i = 0; i < 8; i++)
+        {
+            int s, e0, e1, e2, e;
+            if (!clamped)
+            {
+                /* unclamped: nearest-by-delta is the exact optimum */
+                int d = D[i];
+                s = d < th1 ? (d < th0 ? 0 : 1) : (d < th2 ? 2 : 3);
+                e0 = cand[s][0] - px[i][0];
+                e1 = cand[s][1] - px[i][1];
+                e2 = cand[s][2] - px[i][2];
+                e = e0 * e0 + e1 * e1 + e2 * e2;
+            } else {
+                /* a clamped candidate breaks the delta rule: exact
+                 * 4-way search against the precomputed colours */
+                int k;
+                e = 0x7fffffff; s = 0;
+                for (k = 0; k < 4; k++)
+                {
+                    int ek;
+                    e0 = cand[k][0] - px[i][0];
+                    e1 = cand[k][1] - px[i][1];
+                    e2 = cand[k][2] - px[i][2];
+                    ek = e0 * e0 + e1 * e1 + e2 * e2;
+                    if (ek < e) { e = ek; s = k; }
+                }
+            }
+            sel[i] = (unsigned char)s;
+            sse += e;
+            if (sse >= out->sse) break;
+        }
+        if (sse < out->sse)
+        {
+            out->sse = sse;
+            out->table = t;
+            memcpy(out->sel, sel, sizeof(sel));
+        }
+    }
+}
+
+#ifdef JKA_ETC1_EXHAUSTIVE
+#define EVAL_SUBBLOCK evalSubblock
+#else
+#define EVAL_SUBBLOCK evalSubblockFast
+#endif
+
 static void subblockAvgQ(const unsigned char px[8][3], int avg[3])
 {
     int c, i;
@@ -189,8 +280,8 @@ int jkaEtc1EncodeBlock(const unsigned char px[16][4], unsigned char out[8])
                 int dec[2][3];
                 for (s = 0; s < 2; s++)
                     for (c = 0; c < 3; c++) dec[s][c] = extend4(q4[s][c]);
-                evalSubblock(sub[0], dec[0], &ev[0]);
-                evalSubblock(sub[1], dec[1], &ev[1]);
+                EVAL_SUBBLOCK(sub[0], dec[0], &ev[0]);
+                EVAL_SUBBLOCK(sub[1], dec[1], &ev[1]);
                 sse = ev[0].sse + ev[1].sse;
                 if (sse < bestSse)
                 {
@@ -221,8 +312,8 @@ int jkaEtc1EncodeBlock(const unsigned char px[16][4], unsigned char out[8])
                     int dec[2][3];
                     for (s = 0; s < 2; s++)
                         for (c = 0; c < 3; c++) dec[s][c] = extend5(q5[s][c]);
-                    evalSubblock(sub[0], dec[0], &ev[0]);
-                    evalSubblock(sub[1], dec[1], &ev[1]);
+                    EVAL_SUBBLOCK(sub[0], dec[0], &ev[0]);
+                    EVAL_SUBBLOCK(sub[1], dec[1], &ev[1]);
                     sse = ev[0].sse + ev[1].sse;
                     if (sse < bestSse)
                     {
@@ -348,14 +439,17 @@ size_t jkaEtc1LevelBytes(int w, int h, int withAlpha)
     return (size_t)(w / 4) * (size_t)(h / 4) * (withAlpha ? 16 : 8);
 }
 
-int jkaEtc1EncodeLevelTiled(const unsigned char *abgr, int w, int h,
-                            int withAlpha, unsigned char *out,
-                            unsigned *sseOut)
+/* Encode block rows [by0, by1) of one level. Every block writes its
+ * own 8/16-byte destination, so disjoint row ranges never share an
+ * output byte and can run on two cores at once. */
+static unsigned encodeRows(const unsigned char *abgr, int w, int h,
+                           int withAlpha, unsigned char *out,
+                           int by0, int by1, int wantSse)
 {
-    int bw = w / 4, bh = h / 4, bx, by;
+    int bw = w / 4, bx, by;
     unsigned totalSse = 0;
-    if ((w & 3) || (h & 3) || w < 4 || h < 4) return -1;
-    for (by = 0; by < bh; by++)
+    (void)h;
+    for (by = by0; by < by1; by++)
         for (bx = 0; bx < bw; bx++)
         {
             unsigned char px[16][4];
@@ -383,7 +477,7 @@ int jkaEtc1EncodeLevelTiled(const unsigned char *abgr, int w, int h,
                     int nib = (a * 15 + 127) / 255;
                     if (i & 1) dst[i / 2] |= (unsigned char)(nib << 4);
                     else       dst[i / 2] |= (unsigned char)nib;
-                    if (sseOut)
+                    if (wantSse)
                     {
                         int d = nib * 17 - a;
                         totalSse += (unsigned)(d * d);
@@ -393,10 +487,115 @@ int jkaEtc1EncodeLevelTiled(const unsigned char *abgr, int w, int h,
             }
             {
                 int sse = jkaEtc1EncodeBlock(px, enc);
-                if (sseOut) totalSse += (unsigned)sse;
+                if (wantSse) totalSse += (unsigned)sse;
                 memcpy(dst, enc, 8);
             }
         }
+    return totalSse;
+}
+
+/* JK M5B34 ETCSPLIT (load speed): the encoder is ~75-85% of the
+ * texture share of a level load (m5b31-lane7-load-cost.md) and is
+ * single-threaded on the engine client's core. Levels of at least
+ * JKA_ETC1_SPLIT_MIN_BLOCKS blocks are split by block row: the
+ * calling thread encodes the top half while a persistent worker on
+ * the boot census's proven worker core (core 2 first, then core 1;
+ * g_jkCoreGranted, the same choice SKINSPLIT and the witness make)
+ * encodes the bottom half. Output bytes are identical to the serial
+ * encode (same blocks, same encoder, disjoint destinations). With no
+ * proven core, a failed threadCreate, or -DJKA_ETC1_NOSPLIT, the
+ * encode stays serial. */
+#if defined(__3DS__) && !defined(JKA_ETC1_NOSPLIT)
+#include <3ds.h>
+#include "jka_gl.h"
+#ifndef JKA_ETC1_SPLIT_MIN_BLOCKS
+#define JKA_ETC1_SPLIT_MIN_BLOCKS 1024 /* 128x128 px */
+#endif
+extern volatile int g_jkCoreGranted[3] __attribute__((weak));
+static int etcSplitState; /* 0 untried, 1 up, -1 serial for the session */
+static Thread etcSplitThread;
+static LightEvent etcSplitGo, etcSplitDone;
+static struct {
+    const unsigned char *abgr;
+    unsigned char *out;
+    int w, h, withAlpha, by0, by1, wantSse;
+    unsigned sse;
+} etcSplitJob;
+
+static void etcSplitWorker(void *arg)
+{
+    (void)arg;
+    for (;;)
+    {
+        LightEvent_Wait(&etcSplitGo);
+        __sync_synchronize(); /* job fields written before Go */
+        etcSplitJob.sse = encodeRows(etcSplitJob.abgr, etcSplitJob.w, etcSplitJob.h,
+                                     etcSplitJob.withAlpha, etcSplitJob.out,
+                                     etcSplitJob.by0, etcSplitJob.by1,
+                                     etcSplitJob.wantSse);
+        __sync_synchronize(); /* output visible before Done */
+        LightEvent_Signal(&etcSplitDone);
+    }
+}
+
+static int etcSplitEnsure(void)
+{
+    int core;
+    s32 prio = 0x30;
+    if (etcSplitState != 0) return etcSplitState > 0;
+    core = -1;
+    if (&g_jkCoreGranted != 0)
+        core = (g_jkCoreGranted[2] > 0) ? 2 : ((g_jkCoreGranted[1] > 0) ? 1 : -1);
+    if (core < 0)
+    {
+        etcSplitState = -1;
+        jkaGL_Log("jkaGL: M5B34 ETCSPLIT no proven worker core - serial encode");
+        return 0;
+    }
+    LightEvent_Init(&etcSplitGo, RESET_ONESHOT);
+    LightEvent_Init(&etcSplitDone, RESET_ONESHOT);
+    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+    etcSplitThread = threadCreate(etcSplitWorker, NULL, 64 * 1024, (int)prio, core, false);
+    if (!etcSplitThread)
+    {
+        etcSplitState = -1;
+        jkaGL_Log("jkaGL: M5B34 ETCSPLIT threadCreate FAILED core=%d - serial encode", core);
+        return 0;
+    }
+    etcSplitState = 1;
+    jkaGL_Log("jkaGL: M5B34 ETCSPLIT worker up core=%d prio=0x%x stack=64KiB min=%d blocks",
+              core, (unsigned)prio, JKA_ETC1_SPLIT_MIN_BLOCKS);
+    return 1;
+}
+#endif
+
+int jkaEtc1EncodeLevelTiled(const unsigned char *abgr, int w, int h,
+                            int withAlpha, unsigned char *out,
+                            unsigned *sseOut)
+{
+    int bw = w / 4, bh = h / 4;
+    unsigned totalSse;
+    if ((w & 3) || (h & 3) || w < 4 || h < 4) return -1;
+#if defined(__3DS__) && !defined(JKA_ETC1_NOSPLIT)
+    if (bw * bh >= JKA_ETC1_SPLIT_MIN_BLOCKS && bh >= 2 && etcSplitEnsure())
+    {
+        int mid = bh / 2;
+        etcSplitJob.abgr = abgr; etcSplitJob.out = out;
+        etcSplitJob.w = w; etcSplitJob.h = h; etcSplitJob.withAlpha = withAlpha;
+        etcSplitJob.by0 = mid; etcSplitJob.by1 = bh;
+        etcSplitJob.wantSse = sseOut != NULL; etcSplitJob.sse = 0;
+        __sync_synchronize();
+        LightEvent_Signal(&etcSplitGo);
+        totalSse = encodeRows(abgr, w, h, withAlpha, out, 0, mid, sseOut != NULL);
+        LightEvent_Wait(&etcSplitDone);
+        __sync_synchronize();
+        totalSse += etcSplitJob.sse;
+        if (sseOut) *sseOut = totalSse;
+        return 0;
+    }
+#endif
+    (void)bw;
+    totalSse = encodeRows(abgr, w, h, withAlpha, out, 0, bh, sseOut != NULL);
     if (sseOut) *sseOut = totalSse;
     return 0;
 }

@@ -974,7 +974,18 @@ static	void R_LoadPlanes( lump_t *l, world_t &worldData ) {
 	if (l->filelen % sizeof(*in))
 		Com_Error (ERR_DROP, "LoadMap: funny lump size in %s",worldData.name);
 	count = l->filelen / sizeof(*in);
+	/* JK M5B35 PLANESHALF: upstream allocates count*2 planes
+	 * (a Quake 3 leftover) but fills and indexes only count:
+	 * every reader (nodes, fogs) takes planeNum from the lump,
+	 * and the lump already holds both planes of each pair. On
+	 * yavin1 the unused half is 2,434,760 B of map-lifetime
+	 * hunk, and M5B34 died 50,048 B short of the very next big
+	 * hunk claim (R_LoadNodesAndLeafs, 1,337,600 B). */
+#ifdef __3DS__
+	out = (struct cplane_s *) R_Hunk_Alloc ( count*sizeof(*out), qtrue );
+#else
 	out = (struct cplane_s *) R_Hunk_Alloc ( count*2*sizeof(*out), qtrue );
+#endif
 
 	worldData.planes = out;
 	worldData.numplanes = count;

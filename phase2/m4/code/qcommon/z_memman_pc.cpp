@@ -833,7 +833,20 @@ extern "C" void JKBtm_SetMapName( const char *name );
  * The taspir named limit in the M5B7 note stands: a
  * ~2x planes lump still overflows to the libc route,
  * loudly, via the existing fallback line. */
-#define JK_HUNK_ARENA_BYTES	(18 * 1024 * 1024)	/* M5B32: 18 MiB (see the
+/* JK M5B35: 18 -> 20 MiB. The M5B34 hardware run (first load
+ * past the planes on hardware since B30) died on
+ * Z_Malloc 1,337,600 B TAG_HUNKALLOC = R_LoadNodesAndLeafs
+ * (20,900 nodes+leafs x 64 B): hunk live 17,550,228, free
+ * 1,287,552 (largest 1,287,528), and the fragmented pool had
+ * no hole for it (fordblks 10,451,280 in 7,797 blocks). The
+ * live load population is larger than B32 measured: the
+ * yavin1 NPC GLM disk images alone hold ~9.45 MB of hunk
+ * at the planes. Still to come after the nodes: visibility,
+ * light grid, light grid array (~2.4 MB by M5B7's world
+ * increment). With PLANESHALF (tr_bsp.cpp, -2,434,760 B)
+ * and +2 MiB here, ~4.48 MB is free for them after the
+ * nodes claim. */
+#define JK_HUNK_ARENA_BYTES	(20 * 1024 * 1024)	/* M5B35: 20 MiB; M5B32: 18 MiB (see the
  * M5B32 note above). M5B7 history: sized 16 MiB in the first
  * M5B7 tree, resized to 13 before shipping — the census
  * gate measured the precache-era peak at 2,915,782 B

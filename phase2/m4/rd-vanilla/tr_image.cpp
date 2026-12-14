@@ -703,7 +703,30 @@ static void Upload32( unsigned *data,
 
 	    qglTexImage2D (GL_TEXTURE_2D, 0, *pformat, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, data );
 
+#ifdef __3DS__
+	    /* JK M5B34 NOMIPCHAIN (load speed): since M5B31 the GL
+	     * layer allocates every texture single-level (the M5B4
+	     * pin means levels 1+ were never sampled), and every
+	     * caller level >0 is converted and then DROPPED at the
+	     * door ("upload dropped -- exceeds allocated mip chain").
+	     * The CPU chain below was therefore pure load cost: a
+	     * full R_MipMap pass per level, a convertPixels copy per
+	     * level, and a log line per level, for every mipmapped
+	     * image. Skip it. The deferred build still fires with
+	     * the mipmap class at the MIN_FILTER statement in done:
+	     * below (texParamCommon -> texBuildPending(wantMips=1)),
+	     * so the built texture -- ETC1/ETC1A4 single-level, or
+	     * the ladder's 16-bit fallback -- is the same object the
+	     * level-1 arrival used to build. Guard: that only holds
+	     * when the texture mode's min filter IS a mipmap filter
+	     * (r_textureMode default GL_LINEAR_MIPMAP_LINEAR); under
+	     * a non-mip texture mode the old chain runs, because its
+	     * level-1 arrival is then what makes the texture ETC. */
+	    if (mipmap && gl_filter_min != GL_LINEAR_MIPMAP_LINEAR && gl_filter_min != GL_LINEAR_MIPMAP_NEAREST
+	        && gl_filter_min != GL_NEAREST_MIPMAP_LINEAR && gl_filter_min != GL_NEAREST_MIPMAP_NEAREST)
+#else
 	    if (mipmap)
+#endif
 	    {
 		    int		miplevel;
 
