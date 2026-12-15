@@ -46,7 +46,7 @@ void HLogOpen(const char *path) {
 static int HLogIsUrgent(const char *b) {
   return strstr(b, "Failed") || strstr(b, "rror") || strstr(b, "ERROR") ||
          strstr(b, "EXIT") || strstr(b, "FATAL") || strstr(b, "SYS-") ||
-         strstr(b, "^1") || strstr(b, "abort") || strstr(b, "LOADPROF") ||
+         strstr(b, "^1") || strstr(b, "abort") || strstr(b, "LOADPROF") || strstr(b, "LOADSTEP") ||
          strstr(b, "MAP REACHED") || strstr(b, "crash");
 }
 
@@ -116,7 +116,7 @@ unsigned long long jkProfNow(void) { return svcGetSystemTick(); }
 }
 static unsigned JKProfMs(unsigned long long t) { return (unsigned)(t / (SYSCLOCK_ARM11 / 1000)); }
 extern "C" void jkProfReport(const char *why) {
-  static const char *names[] = { "fsread", "loosemiss", "imgdecode", "imgupload", "etc1", "btmpump", "sndreg", "modelreg", "", "", "", "", "", "", "", "" };
+  static const char *names[] = { "fsread", "loosemiss", "imgdecode", "imgupload", "etc1", "btmpump", "sndreg", "modelreg", "refinit", "sndinit", "uiinit", "cgameinit", "shaderparse", "pngdecode", "jpgdecode", "" };
   unsigned long long now = svcGetSystemTick();
   HLog("M5B37 LOADPROF %s load=%u ms logflush=%u ms in %u flushes", why,
        jkProfLoadStart ? JKProfMs(now - jkProfLoadStart) : 0, JKProfMs(g_jkLogFlushTicks), g_jkLogFlushes);
@@ -124,6 +124,13 @@ extern "C" void jkProfReport(const char *why) {
     if (!names[i][0]) continue;
     HLog("M5B37 LOADPROF %s %s=%u ms calls=%u", why, names[i], JKProfMs(jkProfTicks[i]), jkProfCount[i]);
   }
+}
+
+extern "C" void jkProfStep(int slot, unsigned long long t0, const char *what) {
+  unsigned long long now = svcGetSystemTick();
+  if (slot >= 0 && slot < 16) { jkProfTicks[slot] += now - t0; jkProfCount[slot]++; }
+  HLog("M5B38 LOADSTEP %s ms=%u sinceload=%u", what, JKProfMs(now - t0),
+       jkProfLoadStart ? JKProfMs(now - jkProfLoadStart) : 0);
 }
 
 /* The bottom screen's one live status line. Change-only: a repeat

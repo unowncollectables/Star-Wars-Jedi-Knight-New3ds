@@ -2429,6 +2429,13 @@ static void JKFSSlot_Release(zoneHeader_t *pMemory)
  * unchanged. */
 
 static unsigned char *jkMapGLASlotBase = NULL;
+/* M5B38: the slot is carved claim-sized (the BSPSLOT pattern) instead of
+ * a flat 11 MiB. M5B37 held 11,534,336 B of linear for a 2,178,413 B
+ * yavin1 GLA: ~9 MB of linear sat idle all level while music had no room
+ * to carve (M5B35's death was a TAG_SND_DYNAMICMUSIC claim). A larger
+ * later claim re-carves while the slot is free. */
+static int            jkMapGLASlotBytes = 0;
+#define JK_MAPGLA_CARVE_ROUND	(256 * 1024)
 static int            jkMapGLASlotTried = 0;
 static zoneHeader_t  *jkMapGLASlotBlock = NULL;	/* non-NULL while a per-map GLA holds the slot */
 static int            jkMapGLAServes = 0;
@@ -2438,7 +2445,7 @@ static int            jkMapGLAPeakPayload = 0;
 
 static int jkMapGLACarveAttempts = 0;
 
-static int JKMapGLASlot_Init(void)
+static int JKMapGLASlot_Init(int iNeed)
 {
 	/* JK M5B31 ITEM 1b: the MAPGLA carve is DEFERRED to first
 	 * serve and RETRIED per claim (the SNDSLOT pattern).
@@ -2458,14 +2465,30 @@ static int JKMapGLASlot_Init(void)
 	 * after it (JKLinearReserveForMusic). The backing is
 	 * never freed once landed (as before), so linearFree is
 	 * never owed. */
-	if (jkMapGLASlotBase)
+	if (jkMapGLASlotBase && iNeed <= jkMapGLASlotBytes)
 	{
 		return 1;
+	}
+	if (jkMapGLASlotBase)
+	{
+		if (jkMapGLASlotBlock)
+		{
+			return 1;	/* busy: the caller's busy fallback logs it */
+		}
+		Com_Printf("M5B38 MAPGLA re-carve: claim %d > backing %d, releasing the old carve\n", iNeed, jkMapGLASlotBytes);
+		linearFree(jkMapGLASlotBase);
+		jkMapGLASlotBase = NULL;
+		jkMapGLASlotBytes = 0;
+	}
+	const int iCarve = (iNeed + JK_MAPGLA_CARVE_ROUND - 1) & ~(JK_MAPGLA_CARVE_ROUND - 1);
+	if (iCarve > JK_MAPGLA_SLOT_BYTES)
+	{
+		return 0;	/* oversize: libc route, as before */
 	}
 	jkMapGLASlotTried = 1;
 	jkMapGLACarveAttempts++;
 	const unsigned int uiLinFreeBefore = linearSpaceFree();
-	if (uiLinFreeBefore < (unsigned int)(JK_MAPGLA_SLOT_BYTES + JKLinearReserveForMusic()))
+	if (uiLinFreeBefore < (unsigned int)(iCarve + JKLinearReserveForMusic()))
 	{
 		if (jkMapGLACarveAttempts == 1 || (jkMapGLACarveAttempts % 16) == 0)
 		{
@@ -2474,11 +2497,12 @@ static int JKMapGLASlot_Init(void)
 		}
 		return 0;
 	}
-	jkMapGLASlotBase = (unsigned char *)linearAlloc(JK_MAPGLA_SLOT_BYTES);
+	jkMapGLASlotBase = (unsigned char *)linearAlloc(iCarve);
 	if (jkMapGLASlotBase)
 	{
-		Com_Printf("M5B19 MAPGLA init OK backing=%d (linear heap, free before=%u after=%u) - M5B31 deferred carve landed at first serve, attempt %d\n",
-			JK_MAPGLA_SLOT_BYTES, uiLinFreeBefore, linearSpaceFree(), jkMapGLACarveAttempts);
+		jkMapGLASlotBytes = iCarve;
+		Com_Printf("M5B38 MAPGLA init OK backing=%d claim-sized (linear heap, free before=%u after=%u) - deferred carve landed at first serve, attempt %d\n",
+			iCarve, uiLinFreeBefore, linearSpaceFree(), jkMapGLACarveAttempts);
 		return 1;
 	}
 	if (jkMapGLACarveAttempts == 1 || (jkMapGLACarveAttempts % 16) == 0)
@@ -2497,8 +2521,14 @@ static int JKMapGLASlot_Init(void)
  * the pre-M5B12 routes. */
 static zoneHeader_t *JKMapGLASlot_Alloc(int iSize, int iRealSize, qboolean bZeroit)
 {
-	if (!JKMapGLASlot_Init())
+	const int iNeedCarve = (iRealSize + 7) & ~7;
+	if (!JKMapGLASlot_Init(iNeedCarve))
 	{
+		if (iNeedCarve > JK_MAPGLA_SLOT_BYTES)
+		{
+			jkMapGLAOversizeFallbacks++;
+			Com_Printf("M5B19 MAPGLA oversize fallback size=%d name=%s (slot %d) - libc route\n", iSize, JK_FS_CurrentReadName(), JK_MAPGLA_SLOT_BYTES);
+		}
 		return NULL;
 	}
 	if (jkMapGLASlotBlock)
@@ -2508,7 +2538,7 @@ static zoneHeader_t *JKMapGLASlot_Alloc(int iSize, int iRealSize, qboolean bZero
 		return NULL;
 	}
 	const int iNeed = (iRealSize + 7) & ~7;
-	if (iNeed > JK_MAPGLA_SLOT_BYTES)
+	if (iNeed > jkMapGLASlotBytes)
 	{
 		jkMapGLAOversizeFallbacks++;
 		Com_Printf("M5B19 MAPGLA oversize fallback size=%d name=%s (slot %d) - libc route\n", iSize, JK_FS_CurrentReadName(), JK_MAPGLA_SLOT_BYTES);
@@ -2847,12 +2877,12 @@ static void JKArena_PrintStats(void)
 	else if (!jkMapGLASlotBase)
 	{
 		Com_Printf("M5B19 MAPGLA size=%d init-failed serves=%d busyfallbacks=%d oversizefallbacks=%d peakpayload=%d carveattempts=%d\n",
-			JK_MAPGLA_SLOT_BYTES, jkMapGLAServes, jkMapGLABusyFallbacks, jkMapGLAOversizeFallbacks, jkMapGLAPeakPayload, jkMapGLACarveAttempts);
+			jkMapGLASlotBytes, jkMapGLAServes, jkMapGLABusyFallbacks, jkMapGLAOversizeFallbacks, jkMapGLAPeakPayload, jkMapGLACarveAttempts);
 	}
 	else
 	{
 		Com_Printf("M5B19 MAPGLA size=%d state=%s held=%d serves=%d busyfallbacks=%d oversizefallbacks=%d peakpayload=%d carveattempts=%d\n",
-			JK_MAPGLA_SLOT_BYTES, jkMapGLASlotBlock ? "held" : "free",
+			jkMapGLASlotBytes, jkMapGLASlotBlock ? "held" : "free",
 			jkMapGLASlotBlock ? jkMapGLASlotBlock->iSize : 0,
 			jkMapGLAServes, jkMapGLABusyFallbacks, jkMapGLAOversizeFallbacks, jkMapGLAPeakPayload, jkMapGLACarveAttempts);
 	}

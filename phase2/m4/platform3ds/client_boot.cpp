@@ -258,6 +258,7 @@ void M4_RunClient(void) {
 		} else {
 			HLog("M4 client exit via Sys_Error: %s", g_m4ExitMessage);
 		}
+		jkProfReport("exit"); /* M5B38: timers survive a failed load */
 		M4_ClientExitReceipts("sys_error");	/* M5B14: W31END + SNDSHUTDOWN, tail of log on R5 */
 		return;
 	}
