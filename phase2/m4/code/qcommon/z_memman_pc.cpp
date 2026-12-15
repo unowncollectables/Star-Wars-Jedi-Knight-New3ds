@@ -3030,6 +3030,75 @@ char *_D_Z_Filename_WithoutPath(const char *psFilename)
 #include "../rd-common/tr_public.h"	// sorta hack sorta not
 extern refexport_t re;
 
+/* JK M5B36 SPILL — the M5B35 hardware death (m5b35.log).
+ * The map parse that killed M5B34 now completes (BSPSLOT
+ * served 8,153,500 B, hunk peak 11,300,276 B). The load
+ * then died ~4 min 20 s in, in sound registration: a
+ * 54,144 B TAG_SND_RAWDATA claim found no libc home
+ * (pool arena=100,610,048 uordblks=98,565,928, fordblks
+ * 2,044,120 shredded over 8,089 blocks), and the music
+ * claim (1,973,547 B TAG_SND_DYNAMICMUSIC) failed the
+ * same way. SNDSLOT never carved (39 attempts; linear
+ * free 6,030,976 < its 24 MiB), so all 10.36 MB of raw
+ * sound rode libc. At that moment the process-heap
+ * arenas were idle: hunk 9,651,960 B free (largest
+ * 9,647,544), png 5,242,880 free, workspace 5,132,248.
+ *
+ * So when libc has no home for a claim, the claim may
+ * SPILL into one of those arenas before the freeup
+ * ladder starts evicting level data. Each arena keeps a
+ * reserve its own tag still needs: the spill is served
+ * only if the arena's largest free block covers the
+ * claim PLUS the reserve (first fit then either uses a
+ * smaller block, leaving the largest intact, or splits
+ * the largest, leaving >= reserve). Hunk keeps 2 MiB
+ * for late world/entity claims; png keeps 2.5 MiB (a
+ * 2,097,152 B TAG_TEMP_PNG claim is the known peak);
+ * workspace keeps 1 MiB (peak 753,668). Z_Free routes
+ * by pointer (JKArena_FromPtr), so a spilled block goes
+ * back to the arena that served it, whatever its tag.
+ * Counted, and printed at >= 64 KiB. */
+static int jkSpillServes = 0, jkSpillBytes = 0, jkSpillMisses = 0;
+static zoneHeader_t *JKSpill_Alloc(int iSize, int iRealSize, qboolean bZeroit, memtag_t eTag)
+{
+	struct { JKArena_t *a; int iReserve; } aTry[3] = {
+		{ &jkArenaHunk,      2 * 1024 * 1024 },
+		{ &jkArenaPng,       (5 * 1024 * 1024) / 2 },
+		{ &jkArenaWorkspace, 1 * 1024 * 1024 },
+	};
+	const int iNeed = (iRealSize + 7) & ~7;
+	for (int i = 0; i < 3; i++)
+	{
+		JKArena_t *a = aTry[i].a;
+		if (!a->pBase)
+		{
+			continue;	/* never carve here: a spill only borrows idle backing */
+		}
+		int iLargest = 0;
+		JKArena_Measure(a, NULL, &iLargest, NULL);
+		if (iLargest < iNeed + aTry[i].iReserve)
+		{
+			continue;
+		}
+		zoneHeader_t *p = JKArena_Alloc(a, iSize, iRealSize, bZeroit);
+		if (p)
+		{
+			jkSpillServes++;
+			jkSpillBytes += iSize;
+			if (iSize >= 65536 || jkSpillServes == 1 || (jkSpillServes % 64) == 0)
+			{
+				Com_Printf("M5B36 SPILL serve size=%d tag=%d arena=%s largestbefore=%d serves=%d bytes=%d\n",
+					iSize, (int)eTag, a->psName, iLargest, jkSpillServes, jkSpillBytes);
+			}
+			return p;
+		}
+	}
+	jkSpillMisses++;
+	Com_Printf("M5B36 SPILL miss size=%d tag=%d serves=%d bytes=%d misses=%d\n",
+		iSize, (int)eTag, jkSpillServes, jkSpillBytes, jkSpillMisses);
+	return NULL;
+}
+
 #ifdef DEBUG_ZONE_ALLOCS
 void *_D_Z_Malloc ( int iSize, memtag_t eTag, qboolean bZeroit, const char *psFile, int iLine)
 #else
@@ -3485,6 +3554,14 @@ void *Z_Malloc(int iSize, memtag_t eTag, qboolean bZeroit, int /*unusedAlign*/)
 		}
 		if (!pMemory)
 		{
+			/* JK M5B36 SPILL: borrow idle arena backing before
+			 * evicting anything (see JKSpill_Alloc). */
+			pMemory = JKSpill_Alloc(iSize, iRealSize, bZeroit, eTag);
+			if (pMemory)
+			{
+				break;
+			}
+
 			// new bit, if we fail to malloc memory, try dumping some of the cached stuff that's non-vital and try again...
 			//
 
@@ -3568,6 +3645,7 @@ void *Z_Malloc(int iSize, memtag_t eTag, qboolean bZeroit, int /*unusedAlign*/)
 				Com_Printf("M5ZMALLINFO arena=%d uordblks=%d fordblks=%d ordblks=%d keepcost=%d\n",
 					jkMi.arena, jkMi.uordblks, jkMi.fordblks, jkMi.ordblks, jkMi.keepcost);
 				JKArena_PrintStats();
+				Com_Printf("M5B36 SPILL totals serves=%d bytes=%d misses=%d\n", jkSpillServes, jkSpillBytes, jkSpillMisses);
 			}
 			Com_Printf(S_COLOR_RED"Z_Malloc(): Failed to alloc %d bytes (TAG_%s) !!!!!\n", iSize, psTagStrings[eTag]);
 			Z_Details_f();

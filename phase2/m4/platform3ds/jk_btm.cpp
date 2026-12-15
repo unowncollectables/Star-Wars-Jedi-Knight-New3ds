@@ -813,8 +813,20 @@ extern "C" void JKBtm_DrawIntoFrame(void) {
 			 * the count is the panel's own. */
 			s_panelDrops++;
 			if (s_panelDrops == 1 || (s_panelDrops % 32) == 0)
-				HLog("JKBTM panel texsub dropped #%d (transfer=%d) - full re-upload next transfer",
+				HLog("JKBTM panel texsub dropped #%d (transfer=%d) - full re-upload this transfer (M5B36)",
 					 s_panelDrops, s_transfers + 1);
+			/* JK M5B36: recover in the SAME transfer. Through
+			 * M5B35 the full upload waited for the next
+			 * transfer, so the quad below drew once over a
+			 * texture whose sub had just been dropped. M5B35
+			 * on hardware: panelDrops=11 during the load, and
+			 * Nathan saw "a few" white flashes on the bottom
+			 * screen in that window. Re-uploading here means
+			 * the frame that drew the drop draws real pixels. */
+			jkaGLTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, TEX_W, TEX_H, 0,
+							GL_RGBA, GL_UNSIGNED_BYTE, s_surface);
+			s_texUploaded = 1;
+			s_panelFullUps++;
 		}
 	}
 	jkaGLMatrixMode(GL_PROJECTION);
