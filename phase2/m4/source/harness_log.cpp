@@ -28,8 +28,40 @@ static FILE *g_logFile = NULL;
  * belongs to HStatus (one line) and the loadscreen's LOAD line. */
 static std::mutex g_logMutex;
 
+/* JK M5B37 LOGQUIET: a 64 KiB stdio buffer behind the log, so a
+ * flush is one big SD write rather than many small ones. */
+static char g_logBuf[64 * 1024];
+static u64 g_lastFlushTick = 0;
+u64 g_jkLogFlushTicks = 0; /* M5B37 LOADPROF: ticks spent in log flushes */
+unsigned g_jkLogFlushes = 0;
+
 void HLogOpen(const char *path) {
   g_logFile = fopen(path, "w");
+  if (g_logFile) setvbuf(g_logFile, g_logBuf, _IOFBF, sizeof(g_logBuf));
+  g_lastFlushTick = svcGetSystemTick();
+}
+
+/* M5B37: lines that must reach the card at once, because they may
+ * be the last thing a dying build writes. */
+static int HLogIsUrgent(const char *b) {
+  return strstr(b, "Failed") || strstr(b, "rror") || strstr(b, "ERROR") ||
+         strstr(b, "EXIT") || strstr(b, "FATAL") || strstr(b, "SYS-") ||
+         strstr(b, "^1") || strstr(b, "abort") || strstr(b, "LOADPROF") ||
+         strstr(b, "MAP REACHED") || strstr(b, "crash");
+}
+
+static void HLogFlushLocked(void) {
+  u64 t0 = svcGetSystemTick();
+  fflush(g_logFile);
+  u64 t1 = svcGetSystemTick();
+  g_jkLogFlushTicks += t1 - t0;
+  g_jkLogFlushes++;
+  g_lastFlushTick = t1;
+}
+
+void HLogFlush(void) {
+  std::lock_guard<std::mutex> lock(g_logMutex);
+  if (g_logFile) HLogFlushLocked();
 }
 
 void HLog(const char *fmt, ...) {
@@ -41,6 +73,18 @@ void HLog(const char *fmt, ...) {
   std::lock_guard<std::mutex> lock(g_logMutex);
   if (g_logFile) {
     fprintf(g_logFile, "%s\n", buf);
+    /* JK M5B37 LOGQUIET: M5B35's load still flushed ~690 non-GL
+     * lines one by one (each Com_Printf is two lines: stamp +
+     * text), at ~50-100 ms per SD flush. Now every line waits in
+     * the 64 KiB buffer and the card is written at most every
+     * 2 s, except urgent lines (errors, exits, the load profile),
+     * which flush at once and take the buffer with them. A hard
+     * crash can lose up to the last 2 s of ordinary lines. */
+    if (HLogIsUrgent(buf) ||
+        svcGetSystemTick() - g_lastFlushTick >= (u64)SYSCLOCK_ARM11 * 2) {
+      HLogFlushLocked();
+    }
+    return;
     /* JK M5B29 LOGBATCH: every line used to fflush to the SD card
      * (~50-100 ms each on hardware). The M5B27 load emitted ~7000
      * lines, mostly per-texture "GL jkaGL:" chatter, i.e. several
@@ -58,6 +102,29 @@ void HLog(const char *fmt, ...) {
 }
 
 void HLogLayer(const char *line) { HLog("GL %s", line); }
+
+/* JK M5B37 LOADPROF: where a level load's time goes. Each slot is
+ * ticks (268 MHz system ticks) and a call count, added by the code
+ * that owns the work. Slots overlap where calls nest (a file read
+ * sits inside an image decode), so read each slot on its own, not
+ * as a share of a sum. Printed at MAP REACHED and in a death dump. */
+extern "C" {
+unsigned long long jkProfTicks[16];
+unsigned jkProfCount[16];
+unsigned long long jkProfLoadStart = 0;
+unsigned long long jkProfNow(void) { return svcGetSystemTick(); }
+}
+static unsigned JKProfMs(unsigned long long t) { return (unsigned)(t / (SYSCLOCK_ARM11 / 1000)); }
+extern "C" void jkProfReport(const char *why) {
+  static const char *names[] = { "fsread", "loosemiss", "imgdecode", "imgupload", "etc1", "btmpump", "sndreg", "modelreg", "", "", "", "", "", "", "", "" };
+  unsigned long long now = svcGetSystemTick();
+  HLog("M5B37 LOADPROF %s load=%u ms logflush=%u ms in %u flushes", why,
+       jkProfLoadStart ? JKProfMs(now - jkProfLoadStart) : 0, JKProfMs(g_jkLogFlushTicks), g_jkLogFlushes);
+  for (int i = 0; i < 16; i++) {
+    if (!names[i][0]) continue;
+    HLog("M5B37 LOADPROF %s %s=%u ms calls=%u", why, names[i], JKProfMs(jkProfTicks[i]), jkProfCount[i]);
+  }
+}
 
 /* The bottom screen's one live status line. Change-only: a repeat
  * of the current text costs nothing and touches no hardware.

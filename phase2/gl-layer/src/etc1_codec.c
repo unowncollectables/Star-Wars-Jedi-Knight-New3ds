@@ -569,9 +569,35 @@ static int etcSplitEnsure(void)
 }
 #endif
 
+/* JK M5B37 LOADPROF: weak links to the host's load timers (absent in
+ * host tests). The encode is timed through the wrapper below. */
+#if defined(__3DS__)
+extern unsigned long long jkProfTicks[16] __attribute__((weak));
+extern unsigned jkProfCount[16] __attribute__((weak));
+static int jkaEtc1EncodeLevelTiledInner(const unsigned char *abgr, int w, int h,
+                                        int withAlpha, unsigned char *out,
+                                        unsigned *sseOut);
 int jkaEtc1EncodeLevelTiled(const unsigned char *abgr, int w, int h,
                             int withAlpha, unsigned char *out,
                             unsigned *sseOut)
+{
+    u64 t0 = svcGetSystemTick();
+    int r = jkaEtc1EncodeLevelTiledInner(abgr, w, h, withAlpha, out, sseOut);
+    if (jkProfTicks && jkProfCount)
+    {
+        jkProfTicks[4] += svcGetSystemTick() - t0; /* JKP_ETC1 */
+        jkProfCount[4]++;
+    }
+    return r;
+}
+static int jkaEtc1EncodeLevelTiledInner(const unsigned char *abgr, int w, int h,
+                                        int withAlpha, unsigned char *out,
+                                        unsigned *sseOut)
+#else
+int jkaEtc1EncodeLevelTiled(const unsigned char *abgr, int w, int h,
+                            int withAlpha, unsigned char *out,
+                            unsigned *sseOut)
+#endif
 {
     int bw = w / 4, bh = h / 4;
     unsigned totalSse;

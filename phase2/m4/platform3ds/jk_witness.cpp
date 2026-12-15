@@ -348,7 +348,17 @@ static void JKWitnessEmit(const char *pszLine)
 	if (jkWitFile)
 	{
 		fprintf(jkWitFile, "%s\n", pszLine);
-		fflush(jkWitFile);
+		/* JK M5B37 LOGQUIET: the witness ran on core 2 flushing
+		 * every line (~1,700 lines across M5B35's load), each an
+		 * SD write queued in the same FS service the load reads
+		 * its pk3s through. Flush at most every 3 s now. */
+		static u64 s_witLastFlush = 0;
+		const u64 tNow = svcGetSystemTick();
+		if (tNow - s_witLastFlush >= (u64)SYSCLOCK_ARM11 * 3)
+		{
+			fflush(jkWitFile);
+			s_witLastFlush = tNow;
+		}
 	}
 #if JK_WITNESS_NET
 	if (jkWitNetUp && jkWitSock >= 0)
@@ -1023,6 +1033,12 @@ extern "C" void JKWitnessInit(void)
 	jkWitCell.uiT = jkWitCell.uiEngT;
 
 	jkWitFile = fopen(jkWitFilePath, "wt");
+	/* JK M5B37 LOGQUIET: a 32 KiB buffer, flushed every 3 s (JKWitnessEmit). */
+	if (jkWitFile)
+	{
+		static char s_witBuf[32 * 1024];
+		setvbuf(jkWitFile, s_witBuf, _IOFBF, sizeof(s_witBuf));
+	}
 
 #if defined(JK_GATE_WITNESS_ERRNO) && JK_WITNESS_NET
 	/* M5B14 gate-only synthetic-capture test

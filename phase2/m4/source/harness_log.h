@@ -24,6 +24,8 @@ void HLogOpen(const char *path);
 void HLog(const char *fmt, ...);
 /* The GL layer's log hook signature (const char *line). */
 void HLogLayer(const char *line);
+/* M5B37: push everything buffered to the card now. */
+void HLogFlush(void);
 /* The bottom screen's ONE live status line (current stage /
  * activity, e.g. "Loading...", "Main menu", "In game"). Redraws
  * only when the text changes; never writes the SD log. M5B14: the

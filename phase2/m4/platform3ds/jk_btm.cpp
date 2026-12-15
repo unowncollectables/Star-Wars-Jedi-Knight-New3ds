@@ -43,6 +43,7 @@
  *    Until wired, ENTITIES/ZONE render "-" per the honesty rule.
  */
 
+#include "../source/jk_loadprof.h" /* M5B37 LOADPROF */
 #include "jk_btm.h"
 
 #include <3ds.h>
@@ -898,9 +899,14 @@ extern "C" void JKBtm_LoadPump(const char *psName) {
 		CopyBuf(s_loadFile, sizeof(s_loadFile), b);
 	}
 	unsigned long long now = osGetTime();
-	if (s_lastPumpMs && now - s_lastPumpMs < 250ULL) return;
+	if (s_lastPumpMs && now - s_lastPumpMs < 500ULL) return; /* M5B37: 250 -> 500 ms */
 	s_lastPumpMs = now;
 	MarkDirty();
 	s_forceTransfer = 1;
-	if (jkaGL_PumpBottomOnly()) s_pumps++;
+	{
+		unsigned long long t0 = jkProfNow(); /* M5B37 LOADPROF */
+		if (jkaGL_PumpBottomOnly()) s_pumps++;
+		jkProfTicks[JKP_BTMPUMP] += jkProfNow() - t0;
+		jkProfCount[JKP_BTMPUMP]++;
+	}
 }

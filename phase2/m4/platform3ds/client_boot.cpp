@@ -54,6 +54,7 @@
  * minutes). The witness now fires from inside the load, at
  * CM's disk-image claim on the BSP slot — the first
  * allocation a starting load provably makes. */
+#include "../source/jk_loadprof.h" /* M5B37 LOADPROF */
 #include <3ds.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -183,6 +184,7 @@ void M5_LoadStartedHook(void) {
 		HLog("M5B19 PARACHUTE released at load start (CM disk-image claim witness, frames=%u)", s_frameNow);
 	}
 	HLog("M5 LOAD STARTED (menu-initiated) frames=%u (CM-claim witness, M5B12)", s_frameNow);
+	jkProfLoadStart = jkProfNow(); /* M5B37 LOADPROF */
 	JKBtm_SetState(JKBTM_LOADING); /* M5B14 Lane D step 5 landmark */
 }
 
@@ -402,6 +404,7 @@ void M4_RunClient(void) {
 				HStatus("In game");
 				JKBtm_SetState(JKBTM_INGAME); /* M5B14 Lane D step 5 landmark */
 				HLog("M5 MAP REACHED state=%d frames=%u", st, frames);
+				jkProfReport("mapreached"); /* M5B37 LOADPROF */
 				StackMark("at M5 MAP REACHED");
 				HLog("M5 MAPZONE post-load zone dump follows (zone_details)");
 				Cbuf_AddText("zone_details\n");

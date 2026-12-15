@@ -3058,6 +3058,7 @@ extern refexport_t re;
  * by pointer (JKArena_FromPtr), so a spilled block goes
  * back to the arena that served it, whatever its tag.
  * Counted, and printed at >= 64 KiB. */
+#include "../../source/jk_loadprof.h" /* M5B37 LOADPROF */
 static int jkSpillServes = 0, jkSpillBytes = 0, jkSpillMisses = 0;
 static zoneHeader_t *JKSpill_Alloc(int iSize, int iRealSize, qboolean bZeroit, memtag_t eTag)
 {
@@ -3646,6 +3647,7 @@ void *Z_Malloc(int iSize, memtag_t eTag, qboolean bZeroit, int /*unusedAlign*/)
 					jkMi.arena, jkMi.uordblks, jkMi.fordblks, jkMi.ordblks, jkMi.keepcost);
 				JKArena_PrintStats();
 				Com_Printf("M5B36 SPILL totals serves=%d bytes=%d misses=%d\n", jkSpillServes, jkSpillBytes, jkSpillMisses);
+				jkProfReport("death"); /* M5B37 LOADPROF */
 			}
 			Com_Printf(S_COLOR_RED"Z_Malloc(): Failed to alloc %d bytes (TAG_%s) !!!!!\n", iSize, psTagStrings[eTag]);
 			Z_Details_f();
