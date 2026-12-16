@@ -164,14 +164,15 @@ struct PNGFileReader
 	{
 		ri.FS_FreeFile (buf);
 
-		if ( info_ptr != NULL )
+		/* M5B40: upstream called png_destroy_info_struct here, which frees
+		 * only the info struct: every decode leaked its png_struct and zlib
+		 * inflate state (~7 KB). M5B37 leaked them into libc; M5B38 (libpng
+		 * memory in the PNG arena) leaked 2.25 MB in 307 blocks there, so the
+		 * arena's largest hole fell to 2.5 MB and the 4 MB decode of
+		 * textures/yavin/tree1.png killed the run. Free both structs. */
+		if ( png_ptr != NULL )
 		{
-			// Destroys both structs
-			png_destroy_info_struct (png_ptr, &info_ptr);
-		}
-		else if ( png_ptr != NULL )
-		{
-			png_destroy_read_struct (&png_ptr, NULL, NULL);
+			png_destroy_read_struct (&png_ptr, info_ptr != NULL ? &info_ptr : NULL, NULL);
 		}
 	}
 

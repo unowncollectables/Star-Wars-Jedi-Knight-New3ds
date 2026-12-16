@@ -342,6 +342,9 @@ int main(int argc, char **argv) {
 	(void)argc; (void)argv;
 
 	gfxInitDefault();
+	/* M5B40: the CIA gets 804 MHz + L2 from its RSF; a .3dsx started from
+	 * the Homebrew Launcher does not unless it asks. No-op on old 3DS. */
+	osSetSpeedupEnable(true);
 	/* M5B14 Lane D (bottom-ui-impl-spec §2): the libctru console
 	 * init on the bottom screen is DELETED — it is replaced by the spec UI's
 	 * citro3d bottom target, not coexisted with (two owners, one

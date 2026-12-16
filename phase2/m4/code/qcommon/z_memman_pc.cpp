@@ -3678,6 +3678,23 @@ void *Z_Malloc(int iSize, memtag_t eTag, qboolean bZeroit, int /*unusedAlign*/)
 			//
 			// findlabel:  "recovermem"
 
+			/* M5B40 PNGSOFT: a PNG decode that finds no memory now skips
+			 * that one texture (the reader and libpng both handle NULL)
+			 * instead of quitting the game. M5B38 died here on the 4 MB
+			 * textures/yavin/tree1.png decode. */
+			if (eTag == TAG_TEMP_PNG)
+			{
+				static int jkPngSoftLines = 0;
+				if (jkPngSoftLines++ < 32)
+				{
+					struct mallinfo jkMi = mallinfo();
+					Com_Printf("M5B40 PNGSOFT miss size=%d fordblks=%d - texture skipped, game goes on\n", iSize, jkMi.fordblks);
+					if (jkPngSoftLines == 1)
+						JKArena_PrintStats();
+				}
+				return NULL;
+			}
+
 			/* JK M5 rung 2: heap + arena snapshot at the failure,
 			 * before the zone dump — the witness that convicted
 			 * the JPEG branch (mallinfo) and the PNG branch

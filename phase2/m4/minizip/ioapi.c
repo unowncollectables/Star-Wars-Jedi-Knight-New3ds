@@ -97,6 +97,10 @@ void fill_zlib_filefunc64_32_def_from_filefunc32(zlib_filefunc64_32_def* p_filef
 
 #define JKZ_BUF		(32 * 1024)
 #define JKZ_DIRECT	(8 * 1024)
+/* M5B40: the window starts small after a jump (opening a file inside the
+ * pk3 reads a 30-byte local header) and doubles while reads stay
+ * sequential (the central directory walk), up to JKZ_BUF. */
+#define JKZ_RA_MIN	(4 * 1024)
 
 typedef struct
 {
@@ -106,6 +110,7 @@ typedef struct
     uLong          bufLen;
     ZPOS64_T       pos;       /* logical position */
     ZPOS64_T       fpos;      /* where the FILE really is, or (ZPOS64_T)-1 */
+    uLong          ra;        /* current read-ahead size */
 } jkzstream_t;
 
 static voidpf jkz_open (const char *filename, int mode)
@@ -148,6 +153,7 @@ static voidpf jkz_open (const char *filename, int mode)
     if (readonly)
         setvbuf(z->f, NULL, _IONBF, 0);
     z->fpos = 0;
+    z->ra = JKZ_RA_MIN;
     return z;
 }
 
@@ -211,8 +217,16 @@ static uLong ZCALLBACK fread_file_func (voidpf opaque, voidpf stream, void* buf,
             total += n;
             break;
         }
+        if (z->bufLen && z->pos == z->bufStart + z->bufLen)
+        {
+            z->ra <<= 1;
+            if (z->ra > JKZ_BUF)
+                z->ra = JKZ_BUF;
+        }
+        else
+            z->ra = JKZ_RA_MIN;
         z->bufStart = z->pos;
-        z->bufLen = (uLong)fread(z->buf, 1, JKZ_BUF, z->f);
+        z->bufLen = (uLong)fread(z->buf, 1, z->ra, z->f);
         z->fpos = z->pos + z->bufLen;
         if (z->bufLen == 0)
             break;
