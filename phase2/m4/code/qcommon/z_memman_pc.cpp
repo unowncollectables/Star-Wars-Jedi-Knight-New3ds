@@ -596,7 +596,7 @@ static const char *JK_FS_CurrentReadName( void )
 /* JK M5B24 GLMHUNK: pin-class (model disk image) reads may occupy at
  * most this much of the hunk region; see the pin-class route in
  * Z_Malloc. */
-#define JK_GLMHUNK_CAP (10 * 1024 * 1024)
+#define JK_GLMHUNK_CAP ((23 * 1024 * 1024) / 2)	/* M5B39: 10 -> 11.5 MiB, room for MODELKEEP survivors */
 static int jkGlmHunkServes = 0;
 static int jkFSStructuralDepth = 0;
 static int jkFSStructuralBypass = 0;
@@ -2103,6 +2103,19 @@ static zoneHeader_t *JKBigFileSlot_Alloc(int iSize, int iRealSize, qboolean bZer
 static int JKBigFileSlot_FromPtr(const void *p)
 {
 	return jkBigFileSlotBlock != NULL && p == (const void *)jkBigFileSlotBlock;
+}
+
+/* M5B38 MODELKEEP: names a model binary's home for MODELDUMP. A binary
+ * in the BIGSLOT or the hunk arena pins no libc, so it can stay cached
+ * across a map change instead of being freed and re-read. */
+extern "C" int JK_ZoneIsPinFree(const void *pvPayload)
+{
+	if (!pvPayload)
+	{
+		return 0;
+	}
+	const zoneHeader_t *pHdr = ((const zoneHeader_t *)pvPayload) - 1;
+	return JKBigFileSlot_FromPtr(pHdr) || JKArena_FromPtr(pHdr) == &jkArenaHunk;
 }
 
 static void JKBigFileSlot_Release(zoneHeader_t *pMemory)
