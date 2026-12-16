@@ -24,6 +24,7 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 
 // cl_main.c  -- client main loop
 
+#include "../../source/jk_loadprof.h" /* M5B38 LOADSTEP */
 #include "../server/exe_headers.h"
 
 #include "client.h"
@@ -970,32 +971,47 @@ void CL_StartHunkUsers( void ) {
 		return;
 	}
 
+	/* M5B38 LOADPROF: each hunk user is timed into its own slot and
+	 * stamped, so a run shows where the unlogged stretches go (M5B37
+	 * spent 35 s between renderer init and the first menu line). */
+	unsigned long long jkT0;
 	if ( !cls.rendererStarted ) {
 		cls.rendererStarted = qtrue;
+		jkT0 = jkProfNow();
 		CL_InitRenderer();
+		jkProfStep( JKP_REFINIT, jkT0, "renderer" );
 	}
 
 	if ( !cls.soundStarted ) {
 		cls.soundStarted = qtrue;
+		jkT0 = jkProfNow();
 		S_Init();
+		jkProfStep( JKP_SNDINIT, jkT0, "S_Init" );
 	}
 
 	if ( !cls.soundRegistered ) {
 		cls.soundRegistered = qtrue;
+		jkT0 = jkProfNow();
 		S_BeginRegistration();
+		jkProfStep( JKP_SNDINIT, jkT0, "S_BeginRegistration" );
 	}
 
 	//we require the ui to be loaded here or else it crashes trying to access the ui on command line map loads
 	if ( !cls.uiStarted ) {
 		cls.uiStarted = qtrue;
+		jkT0 = jkProfNow();
 		CL_InitUI();
+		jkProfStep( JKP_UIINIT, jkT0, "CL_InitUI" );
 	}
 
 //	if ( !cls.cgameStarted && cls.state > CA_CONNECTED && cls.state != CA_CINEMATIC ) {
 	if ( !cls.cgameStarted && cls.state > CA_CONNECTED && (cls.state != CA_CINEMATIC && !CL_IsRunningInGameCinematic()) )
 	{
 		cls.cgameStarted = qtrue;
+		jkT0 = jkProfNow();
 		CL_InitCGame();
+		jkProfStep( JKP_CGAMEINIT, jkT0, "CL_InitCGame" );
+		jkProfReport( "cgameinit" );
 		/* M5B14 class-81: CL_InitCGame is the synchronous
 		 * cgame/world init — its return is the load's true
 		 * exit, so the W31LOAD bracket closes here. */

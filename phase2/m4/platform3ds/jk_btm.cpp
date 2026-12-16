@@ -43,6 +43,7 @@
  *    Until wired, ENTITIES/ZONE render "-" per the honesty rule.
  */
 
+#include "../source/jk_loadprof.h" /* M5B37 LOADPROF */
 #include "jk_btm.h"
 
 #include <3ds.h>
@@ -813,8 +814,20 @@ extern "C" void JKBtm_DrawIntoFrame(void) {
 			 * the count is the panel's own. */
 			s_panelDrops++;
 			if (s_panelDrops == 1 || (s_panelDrops % 32) == 0)
-				HLog("JKBTM panel texsub dropped #%d (transfer=%d) - full re-upload next transfer",
+				HLog("JKBTM panel texsub dropped #%d (transfer=%d) - full re-upload this transfer (M5B36)",
 					 s_panelDrops, s_transfers + 1);
+			/* JK M5B36: recover in the SAME transfer. Through
+			 * M5B35 the full upload waited for the next
+			 * transfer, so the quad below drew once over a
+			 * texture whose sub had just been dropped. M5B35
+			 * on hardware: panelDrops=11 during the load, and
+			 * Nathan saw "a few" white flashes on the bottom
+			 * screen in that window. Re-uploading here means
+			 * the frame that drew the drop draws real pixels. */
+			jkaGLTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, TEX_W, TEX_H, 0,
+							GL_RGBA, GL_UNSIGNED_BYTE, s_surface);
+			s_texUploaded = 1;
+			s_panelFullUps++;
 		}
 	}
 	jkaGLMatrixMode(GL_PROJECTION);
@@ -886,9 +899,14 @@ extern "C" void JKBtm_LoadPump(const char *psName) {
 		CopyBuf(s_loadFile, sizeof(s_loadFile), b);
 	}
 	unsigned long long now = osGetTime();
-	if (s_lastPumpMs && now - s_lastPumpMs < 250ULL) return;
+	if (s_lastPumpMs && now - s_lastPumpMs < 500ULL) return; /* M5B37: 250 -> 500 ms */
 	s_lastPumpMs = now;
 	MarkDirty();
 	s_forceTransfer = 1;
-	if (jkaGL_PumpBottomOnly()) s_pumps++;
+	{
+		unsigned long long t0 = jkProfNow(); /* M5B37 LOADPROF */
+		if (jkaGL_PumpBottomOnly()) s_pumps++;
+		jkProfTicks[JKP_BTMPUMP] += jkProfNow() - t0;
+		jkProfCount[JKP_BTMPUMP]++;
+	}
 }

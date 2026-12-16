@@ -69,6 +69,56 @@ extern void JK_FS_StructuralEnd( void );
 
 #if defined(_WIN32)
 #include <windows.h>
+
+#endif
+
+#ifdef __3DS__
+#include <dirent.h>
+#include <strings.h>
+#include "../../source/jk_loadprof.h" /* M5B37 LOADPROF */
+/* JK M5B37 LOOSEGATE. Every name the pk3s don't hold falls through
+ * to fopen() on sdmc:/jka/base, and the image loader probes several
+ * extensions per texture (.tga, .png, .jpg), so a load makes hundreds
+ * of failing SD lookups. The base directory holds only the pk3s and a
+ * few loose files, so its top-level names are listed once; a lookup
+ * whose first path part is not among them is skipped without touching
+ * the card. Any write through FS (a new config, a save folder) clears
+ * the list, so the next lookup re-reads the directory. */
+static char jkLooseDir[MAX_OSPATH];
+static char jkLooseNames[96][64];
+static int jkLooseN = -1;	/* -1: not read; -2: unusable, allow all */
+void JK_LooseInvalidate( void ) { jkLooseN = -1; }
+static qboolean JK_LooseMayExist( const char *path, const char *gamedir, const char *filename ) {
+	char dirPath[MAX_OSPATH];
+	Com_sprintf( dirPath, sizeof( dirPath ), "%s/%s", path, gamedir );
+	if ( jkLooseN == -1 || Q_stricmp( dirPath, jkLooseDir ) ) {
+		Q_strncpyz( jkLooseDir, dirPath, sizeof( jkLooseDir ) );
+		jkLooseN = 0;
+		DIR *d = opendir( dirPath );
+		if ( !d ) {
+			jkLooseN = -2;
+		} else {
+			struct dirent *e;
+			while ( ( e = readdir( d ) ) != NULL ) {
+				if ( e->d_name[0] == '.' ) continue;
+				if ( jkLooseN >= 96 || strlen( e->d_name ) >= 64 ) { jkLooseN = -2; break; }
+				Q_strncpyz( jkLooseNames[jkLooseN++], e->d_name, 64 );
+			}
+			closedir( d );
+		}
+		Com_Printf( "M5B37 LOOSEGATE %s: %d top-level entries%s\n", dirPath,
+			jkLooseN < 0 ? 0 : jkLooseN, jkLooseN == -2 ? " (gate off)" : "" );
+	}
+	if ( jkLooseN == -2 ) return qtrue;
+	char top[64];
+	int i = 0;
+	while ( filename[i] && filename[i] != '/' && filename[i] != '\\' && i < 63 ) { top[i] = filename[i]; i++; }
+	top[i] = 0;
+	for ( int k = 0; k < jkLooseN; k++ ) {
+		if ( !Q_stricmp( top, jkLooseNames[k] ) ) return qtrue;
+	}
+	return qfalse;
+}
 #endif
 
 /*
@@ -507,6 +557,9 @@ Creates any directories needed to store the given filename
 ============
 */
 qboolean FS_CreatePath (char *OSPath) {
+#ifdef __3DS__
+	JK_LooseInvalidate(); /* M5B37 LOOSEGATE */
+#endif
 	char	*ofs;
 	char	path[MAX_OSPATH];
 
@@ -568,6 +621,9 @@ Copy a fully specified file from one place to another
 // added extra param so behind-the-scenes copying in savegames doesn't clutter up the screen -slc
 void FS_CopyFile( char *fromOSPath, char *toOSPath, qboolean qbSilent = qfalse );
 void FS_CopyFile( char *fromOSPath, char *toOSPath, qboolean qbSilent ) {
+#ifdef __3DS__
+	JK_LooseInvalidate(); /* M5B37 LOOSEGATE */
+#endif
 	FILE	*f;
 	int		len;
 	byte	*buf;
@@ -667,6 +723,9 @@ void FS_DeleteUserGenFile( const char *filename ) {
 // return: qtrue = OK
 //
 qboolean FS_MoveUserGenFile( const char *filename_src, const char *filename_dst ) {
+#ifdef __3DS__
+	JK_LooseInvalidate(); /* M5B37 LOOSEGATE */
+#endif
 	char			*from_ospath, *to_ospath;
 
 	FS_AssertInitialised();
@@ -1010,6 +1069,9 @@ FS_Rename
 ===========
 */
 void FS_Rename( const char *from, const char *to ) {
+#ifdef __3DS__
+	JK_LooseInvalidate(); /* M5B37 LOOSEGATE */
+#endif
 	char			*from_ospath, *to_ospath;
 
 	FS_AssertInitialised();
@@ -1078,6 +1140,9 @@ FS_FOpenFileWrite
 ===========
 */
 fileHandle_t FS_FOpenFileWrite( const char *filename, qboolean safe ) {
+#ifdef __3DS__
+	JK_LooseInvalidate(); /* M5B37 LOOSEGATE */
+#endif
 	char			*ospath;
 	fileHandle_t	f;
 
@@ -1121,6 +1186,9 @@ FS_FOpenFileAppend
 ===========
 */
 fileHandle_t FS_FOpenFileAppend( const char *filename ) {
+#ifdef __3DS__
+	JK_LooseInvalidate(); /* M5B37 LOOSEGATE */
+#endif
 	char			*ospath;
 	fileHandle_t	f;
 
@@ -1457,9 +1525,22 @@ long FS_FOpenFileRead( const char *filename, fileHandle_t *file, qboolean unique
 
 				dir = search->dir;
 
+#ifdef __3DS__
+				/* JK M5B37 LOOSEGATE: skip the SD lookup when the
+				 * file's top folder (or, for a bare name, the file)
+				 * is not in this directory at all. */
+				if ( !JK_LooseMayExist( dir->path, dir->gamedir, filename ) ) {
+					continue;
+				}
+				unsigned long long jkT0 = jkProfNow();
+#endif
 				netpath = FS_BuildOSPath( dir->path, dir->gamedir, filename );
 				fsh[*file].handleFiles.file.o = fopen (netpath, "rb");
 				if ( !fsh[*file].handleFiles.file.o ) {
+#ifdef __3DS__
+					jkProfTicks[JKP_LOOSEMISS] += jkProfNow() - jkT0;
+					jkProfCount[JKP_LOOSEMISS]++;
+#endif
 					continue;
 				}
 
@@ -1825,7 +1906,21 @@ Filename are relative to the quake search path
 a null buffer will just return the file length without loading
 ============
 */
+#ifdef __3DS__
+/* JK M5B37 LOADPROF: FS_ReadFile is timed as a whole (open, read,
+ * inflate) through this wrapper. */
+static long FS_ReadFile_Timed( const char *qpath, void **buffer );
 long FS_ReadFile( const char *qpath, void **buffer ) {
+	unsigned long long t0 = jkProfNow();
+	long len = FS_ReadFile_Timed( qpath, buffer );
+	jkProfTicks[JKP_FSREAD] += jkProfNow() - t0;
+	jkProfCount[JKP_FSREAD]++;
+	return len;
+}
+static long FS_ReadFile_Timed( const char *qpath, void **buffer ) {
+#else
+long FS_ReadFile( const char *qpath, void **buffer ) {
+#endif
 	fileHandle_t	h;
 	byte*			buf;
 	long				len;

@@ -29,6 +29,7 @@ USER INTERFACE MAIN
 =======================================================================
 */
 
+#include "../../source/jk_loadprof.h"
 #include <algorithm>
 #include <vector>
 
@@ -2455,6 +2456,17 @@ static void UI_BuildPlayerModel_List( qboolean inGameLoad )
 	int		i;
 	const int building = Cvar_VariableIntegerValue("com_buildscript");
 
+	/* M5B40 SPECIESKEEP: the list only depends on the pk3 contents, which
+	 * don't change while the game runs. The UI restarts at every level
+	 * load; rebuilding it there opened every player icon in every
+	 * models/players directory again. Keep the first list. */
+	if ( uiInfo.playerSpecies != NULL && uiInfo.playerSpeciesCount > 0 )
+	{
+		Com_Printf("M5B40 SPECIESKEEP reuse count=%d\n", uiInfo.playerSpeciesCount);
+		uiInfo.playerSpeciesIndex = 0;
+		return;
+	}
+
 	dirlist = (char *)malloc(DIR_LIST_SIZE);
 	if ( !dirlist )
 	{
@@ -2622,7 +2634,8 @@ UI_Shutdown
 */
 void UI_Shutdown( void )
 {
-	UI_FreeAllSpecies();
+	/* M5B40 SPECIESKEEP: the species list is kept for the next UI start
+	 * (see UI_BuildPlayerModel_List); it is a few KB of libc memory. */
 }
 
 /*
@@ -2632,9 +2645,11 @@ UI_Init
 */
 void _UI_Init( qboolean inGameLoad )
 {
+	unsigned long long jkT0 = jkProfNow();
 	// Get the list of possible languages
 #ifndef JK2_MODE
 	uiInfo.languageCount = SE_GetNumLanguages();	// this does a dir scan, so use carefully
+	jkProfStep(JKP_UISTEP, jkT0, "UI_languages"); jkT0 = jkProfNow();
 #else
 	// sod it, parse every menu strip file until we find a gap in the sequence...
 	//
@@ -2723,7 +2738,9 @@ void _UI_Init( qboolean inGameLoad )
 
 	uiInfo.uiDC.g2hilev_SetAnim = UI_G2SetAnim;
 
+	jkProfStep(JKP_UISTEP, jkT0, "UI_setup"); jkT0 = jkProfNow();
 	UI_BuildPlayerModel_List(inGameLoad);
+	jkProfStep(JKP_UISTEP, jkT0, "UI_playermodels"); jkT0 = jkProfNow();
 
 	String_Init();
 
@@ -2745,11 +2762,13 @@ void _UI_Init( qboolean inGameLoad )
 		UI_LoadMenus(menuSet, qtrue);
 	}
 
+	jkProfStep(JKP_UISTEP, jkT0, "UI_menus"); jkT0 = jkProfNow();
 	Menus_CloseAll();
 
 	uiInfo.uiDC.whiteShader = ui.R_RegisterShaderNoMip( "white" );
 
 	AssetCache();
+	jkProfStep(JKP_UISTEP, jkT0, "UI_assets");
 
 	uis.debugMode = qfalse;
 

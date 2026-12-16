@@ -596,7 +596,7 @@ static const char *JK_FS_CurrentReadName( void )
 /* JK M5B24 GLMHUNK: pin-class (model disk image) reads may occupy at
  * most this much of the hunk region; see the pin-class route in
  * Z_Malloc. */
-#define JK_GLMHUNK_CAP (10 * 1024 * 1024)
+#define JK_GLMHUNK_CAP ((23 * 1024 * 1024) / 2)	/* M5B39: 10 -> 11.5 MiB, room for MODELKEEP survivors */
 static int jkGlmHunkServes = 0;
 static int jkFSStructuralDepth = 0;
 static int jkFSStructuralBypass = 0;
@@ -2105,6 +2105,19 @@ static int JKBigFileSlot_FromPtr(const void *p)
 	return jkBigFileSlotBlock != NULL && p == (const void *)jkBigFileSlotBlock;
 }
 
+/* M5B38 MODELKEEP: names a model binary's home for MODELDUMP. A binary
+ * in the BIGSLOT or the hunk arena pins no libc, so it can stay cached
+ * across a map change instead of being freed and re-read. */
+extern "C" int JK_ZoneIsPinFree(const void *pvPayload)
+{
+	if (!pvPayload)
+	{
+		return 0;
+	}
+	const zoneHeader_t *pHdr = ((const zoneHeader_t *)pvPayload) - 1;
+	return JKBigFileSlot_FromPtr(pHdr) || JKArena_FromPtr(pHdr) == &jkArenaHunk;
+}
+
 static void JKBigFileSlot_Release(zoneHeader_t *pMemory)
 {
 	Com_Printf("M5B19 BIGSLOT release size=%d\n", pMemory->iSize);
@@ -2429,6 +2442,13 @@ static void JKFSSlot_Release(zoneHeader_t *pMemory)
  * unchanged. */
 
 static unsigned char *jkMapGLASlotBase = NULL;
+/* M5B38: the slot is carved claim-sized (the BSPSLOT pattern) instead of
+ * a flat 11 MiB. M5B37 held 11,534,336 B of linear for a 2,178,413 B
+ * yavin1 GLA: ~9 MB of linear sat idle all level while music had no room
+ * to carve (M5B35's death was a TAG_SND_DYNAMICMUSIC claim). A larger
+ * later claim re-carves while the slot is free. */
+static int            jkMapGLASlotBytes = 0;
+#define JK_MAPGLA_CARVE_ROUND	(256 * 1024)
 static int            jkMapGLASlotTried = 0;
 static zoneHeader_t  *jkMapGLASlotBlock = NULL;	/* non-NULL while a per-map GLA holds the slot */
 static int            jkMapGLAServes = 0;
@@ -2438,7 +2458,7 @@ static int            jkMapGLAPeakPayload = 0;
 
 static int jkMapGLACarveAttempts = 0;
 
-static int JKMapGLASlot_Init(void)
+static int JKMapGLASlot_Init(int iNeed)
 {
 	/* JK M5B31 ITEM 1b: the MAPGLA carve is DEFERRED to first
 	 * serve and RETRIED per claim (the SNDSLOT pattern).
@@ -2458,14 +2478,30 @@ static int JKMapGLASlot_Init(void)
 	 * after it (JKLinearReserveForMusic). The backing is
 	 * never freed once landed (as before), so linearFree is
 	 * never owed. */
-	if (jkMapGLASlotBase)
+	if (jkMapGLASlotBase && iNeed <= jkMapGLASlotBytes)
 	{
 		return 1;
+	}
+	if (jkMapGLASlotBase)
+	{
+		if (jkMapGLASlotBlock)
+		{
+			return 1;	/* busy: the caller's busy fallback logs it */
+		}
+		Com_Printf("M5B38 MAPGLA re-carve: claim %d > backing %d, releasing the old carve\n", iNeed, jkMapGLASlotBytes);
+		linearFree(jkMapGLASlotBase);
+		jkMapGLASlotBase = NULL;
+		jkMapGLASlotBytes = 0;
+	}
+	const int iCarve = (iNeed + JK_MAPGLA_CARVE_ROUND - 1) & ~(JK_MAPGLA_CARVE_ROUND - 1);
+	if (iCarve > JK_MAPGLA_SLOT_BYTES)
+	{
+		return 0;	/* oversize: libc route, as before */
 	}
 	jkMapGLASlotTried = 1;
 	jkMapGLACarveAttempts++;
 	const unsigned int uiLinFreeBefore = linearSpaceFree();
-	if (uiLinFreeBefore < (unsigned int)(JK_MAPGLA_SLOT_BYTES + JKLinearReserveForMusic()))
+	if (uiLinFreeBefore < (unsigned int)(iCarve + JKLinearReserveForMusic()))
 	{
 		if (jkMapGLACarveAttempts == 1 || (jkMapGLACarveAttempts % 16) == 0)
 		{
@@ -2474,11 +2510,12 @@ static int JKMapGLASlot_Init(void)
 		}
 		return 0;
 	}
-	jkMapGLASlotBase = (unsigned char *)linearAlloc(JK_MAPGLA_SLOT_BYTES);
+	jkMapGLASlotBase = (unsigned char *)linearAlloc(iCarve);
 	if (jkMapGLASlotBase)
 	{
-		Com_Printf("M5B19 MAPGLA init OK backing=%d (linear heap, free before=%u after=%u) - M5B31 deferred carve landed at first serve, attempt %d\n",
-			JK_MAPGLA_SLOT_BYTES, uiLinFreeBefore, linearSpaceFree(), jkMapGLACarveAttempts);
+		jkMapGLASlotBytes = iCarve;
+		Com_Printf("M5B38 MAPGLA init OK backing=%d claim-sized (linear heap, free before=%u after=%u) - deferred carve landed at first serve, attempt %d\n",
+			iCarve, uiLinFreeBefore, linearSpaceFree(), jkMapGLACarveAttempts);
 		return 1;
 	}
 	if (jkMapGLACarveAttempts == 1 || (jkMapGLACarveAttempts % 16) == 0)
@@ -2497,8 +2534,14 @@ static int JKMapGLASlot_Init(void)
  * the pre-M5B12 routes. */
 static zoneHeader_t *JKMapGLASlot_Alloc(int iSize, int iRealSize, qboolean bZeroit)
 {
-	if (!JKMapGLASlot_Init())
+	const int iNeedCarve = (iRealSize + 7) & ~7;
+	if (!JKMapGLASlot_Init(iNeedCarve))
 	{
+		if (iNeedCarve > JK_MAPGLA_SLOT_BYTES)
+		{
+			jkMapGLAOversizeFallbacks++;
+			Com_Printf("M5B19 MAPGLA oversize fallback size=%d name=%s (slot %d) - libc route\n", iSize, JK_FS_CurrentReadName(), JK_MAPGLA_SLOT_BYTES);
+		}
 		return NULL;
 	}
 	if (jkMapGLASlotBlock)
@@ -2508,7 +2551,7 @@ static zoneHeader_t *JKMapGLASlot_Alloc(int iSize, int iRealSize, qboolean bZero
 		return NULL;
 	}
 	const int iNeed = (iRealSize + 7) & ~7;
-	if (iNeed > JK_MAPGLA_SLOT_BYTES)
+	if (iNeed > jkMapGLASlotBytes)
 	{
 		jkMapGLAOversizeFallbacks++;
 		Com_Printf("M5B19 MAPGLA oversize fallback size=%d name=%s (slot %d) - libc route\n", iSize, JK_FS_CurrentReadName(), JK_MAPGLA_SLOT_BYTES);
@@ -2847,12 +2890,12 @@ static void JKArena_PrintStats(void)
 	else if (!jkMapGLASlotBase)
 	{
 		Com_Printf("M5B19 MAPGLA size=%d init-failed serves=%d busyfallbacks=%d oversizefallbacks=%d peakpayload=%d carveattempts=%d\n",
-			JK_MAPGLA_SLOT_BYTES, jkMapGLAServes, jkMapGLABusyFallbacks, jkMapGLAOversizeFallbacks, jkMapGLAPeakPayload, jkMapGLACarveAttempts);
+			jkMapGLASlotBytes, jkMapGLAServes, jkMapGLABusyFallbacks, jkMapGLAOversizeFallbacks, jkMapGLAPeakPayload, jkMapGLACarveAttempts);
 	}
 	else
 	{
 		Com_Printf("M5B19 MAPGLA size=%d state=%s held=%d serves=%d busyfallbacks=%d oversizefallbacks=%d peakpayload=%d carveattempts=%d\n",
-			JK_MAPGLA_SLOT_BYTES, jkMapGLASlotBlock ? "held" : "free",
+			jkMapGLASlotBytes, jkMapGLASlotBlock ? "held" : "free",
 			jkMapGLASlotBlock ? jkMapGLASlotBlock->iSize : 0,
 			jkMapGLAServes, jkMapGLABusyFallbacks, jkMapGLAOversizeFallbacks, jkMapGLAPeakPayload, jkMapGLACarveAttempts);
 	}
@@ -3029,6 +3072,76 @@ char *_D_Z_Filename_WithoutPath(const char *psFilename)
 
 #include "../rd-common/tr_public.h"	// sorta hack sorta not
 extern refexport_t re;
+
+/* JK M5B36 SPILL — the M5B35 hardware death (m5b35.log).
+ * The map parse that killed M5B34 now completes (BSPSLOT
+ * served 8,153,500 B, hunk peak 11,300,276 B). The load
+ * then died ~4 min 20 s in, in sound registration: a
+ * 54,144 B TAG_SND_RAWDATA claim found no libc home
+ * (pool arena=100,610,048 uordblks=98,565,928, fordblks
+ * 2,044,120 shredded over 8,089 blocks), and the music
+ * claim (1,973,547 B TAG_SND_DYNAMICMUSIC) failed the
+ * same way. SNDSLOT never carved (39 attempts; linear
+ * free 6,030,976 < its 24 MiB), so all 10.36 MB of raw
+ * sound rode libc. At that moment the process-heap
+ * arenas were idle: hunk 9,651,960 B free (largest
+ * 9,647,544), png 5,242,880 free, workspace 5,132,248.
+ *
+ * So when libc has no home for a claim, the claim may
+ * SPILL into one of those arenas before the freeup
+ * ladder starts evicting level data. Each arena keeps a
+ * reserve its own tag still needs: the spill is served
+ * only if the arena's largest free block covers the
+ * claim PLUS the reserve (first fit then either uses a
+ * smaller block, leaving the largest intact, or splits
+ * the largest, leaving >= reserve). Hunk keeps 2 MiB
+ * for late world/entity claims; png keeps 2.5 MiB (a
+ * 2,097,152 B TAG_TEMP_PNG claim is the known peak);
+ * workspace keeps 1 MiB (peak 753,668). Z_Free routes
+ * by pointer (JKArena_FromPtr), so a spilled block goes
+ * back to the arena that served it, whatever its tag.
+ * Counted, and printed at >= 64 KiB. */
+#include "../../source/jk_loadprof.h" /* M5B37 LOADPROF */
+static int jkSpillServes = 0, jkSpillBytes = 0, jkSpillMisses = 0;
+static zoneHeader_t *JKSpill_Alloc(int iSize, int iRealSize, qboolean bZeroit, memtag_t eTag)
+{
+	struct { JKArena_t *a; int iReserve; } aTry[3] = {
+		{ &jkArenaHunk,      2 * 1024 * 1024 },
+		{ &jkArenaPng,       (5 * 1024 * 1024) / 2 },
+		{ &jkArenaWorkspace, 1 * 1024 * 1024 },
+	};
+	const int iNeed = (iRealSize + 7) & ~7;
+	for (int i = 0; i < 3; i++)
+	{
+		JKArena_t *a = aTry[i].a;
+		if (!a->pBase)
+		{
+			continue;	/* never carve here: a spill only borrows idle backing */
+		}
+		int iLargest = 0;
+		JKArena_Measure(a, NULL, &iLargest, NULL);
+		if (iLargest < iNeed + aTry[i].iReserve)
+		{
+			continue;
+		}
+		zoneHeader_t *p = JKArena_Alloc(a, iSize, iRealSize, bZeroit);
+		if (p)
+		{
+			jkSpillServes++;
+			jkSpillBytes += iSize;
+			if (iSize >= 65536 || jkSpillServes == 1 || (jkSpillServes % 64) == 0)
+			{
+				Com_Printf("M5B36 SPILL serve size=%d tag=%d arena=%s largestbefore=%d serves=%d bytes=%d\n",
+					iSize, (int)eTag, a->psName, iLargest, jkSpillServes, jkSpillBytes);
+			}
+			return p;
+		}
+	}
+	jkSpillMisses++;
+	Com_Printf("M5B36 SPILL miss size=%d tag=%d serves=%d bytes=%d misses=%d\n",
+		iSize, (int)eTag, jkSpillServes, jkSpillBytes, jkSpillMisses);
+	return NULL;
+}
 
 #ifdef DEBUG_ZONE_ALLOCS
 void *_D_Z_Malloc ( int iSize, memtag_t eTag, qboolean bZeroit, const char *psFile, int iLine)
@@ -3485,6 +3598,14 @@ void *Z_Malloc(int iSize, memtag_t eTag, qboolean bZeroit, int /*unusedAlign*/)
 		}
 		if (!pMemory)
 		{
+			/* JK M5B36 SPILL: borrow idle arena backing before
+			 * evicting anything (see JKSpill_Alloc). */
+			pMemory = JKSpill_Alloc(iSize, iRealSize, bZeroit, eTag);
+			if (pMemory)
+			{
+				break;
+			}
+
 			// new bit, if we fail to malloc memory, try dumping some of the cached stuff that's non-vital and try again...
 			//
 
@@ -3557,6 +3678,23 @@ void *Z_Malloc(int iSize, memtag_t eTag, qboolean bZeroit, int /*unusedAlign*/)
 			//
 			// findlabel:  "recovermem"
 
+			/* M5B40 PNGSOFT: a PNG decode that finds no memory now skips
+			 * that one texture (the reader and libpng both handle NULL)
+			 * instead of quitting the game. M5B38 died here on the 4 MB
+			 * textures/yavin/tree1.png decode. */
+			if (eTag == TAG_TEMP_PNG)
+			{
+				static int jkPngSoftLines = 0;
+				if (jkPngSoftLines++ < 32)
+				{
+					struct mallinfo jkMi = mallinfo();
+					Com_Printf("M5B40 PNGSOFT miss size=%d fordblks=%d - texture skipped, game goes on\n", iSize, jkMi.fordblks);
+					if (jkPngSoftLines == 1)
+						JKArena_PrintStats();
+				}
+				return NULL;
+			}
+
 			/* JK M5 rung 2: heap + arena snapshot at the failure,
 			 * before the zone dump — the witness that convicted
 			 * the JPEG branch (mallinfo) and the PNG branch
@@ -3568,6 +3706,8 @@ void *Z_Malloc(int iSize, memtag_t eTag, qboolean bZeroit, int /*unusedAlign*/)
 				Com_Printf("M5ZMALLINFO arena=%d uordblks=%d fordblks=%d ordblks=%d keepcost=%d\n",
 					jkMi.arena, jkMi.uordblks, jkMi.fordblks, jkMi.ordblks, jkMi.keepcost);
 				JKArena_PrintStats();
+				Com_Printf("M5B36 SPILL totals serves=%d bytes=%d misses=%d\n", jkSpillServes, jkSpillBytes, jkSpillMisses);
+				jkProfReport("death"); /* M5B37 LOADPROF */
 			}
 			Com_Printf(S_COLOR_RED"Z_Malloc(): Failed to alloc %d bytes (TAG_%s) !!!!!\n", iSize, psTagStrings[eTag]);
 			Z_Details_f();

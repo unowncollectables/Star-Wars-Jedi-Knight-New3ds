@@ -27,6 +27,19 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 #include "tr_common.h"
 #include <png.h>
 
+static png_voidp JK_PngMalloc( png_structp, png_alloc_size_t size )
+{
+	return R_Malloc( (int)size, TAG_TEMP_PNG, qfalse );
+}
+
+static void JK_PngFree( png_structp, png_voidp ptr )
+{
+	if ( ptr )
+	{
+		R_Free( ptr );
+	}
+}
+
 void user_write_data( png_structp png_ptr, png_bytep data, png_size_t length ) {
 	fileHandle_t fp = *(fileHandle_t*)png_get_io_ptr( png_ptr );
 	ri.FS_Write( data, length, fp );
@@ -151,14 +164,15 @@ struct PNGFileReader
 	{
 		ri.FS_FreeFile (buf);
 
-		if ( info_ptr != NULL )
+		/* M5B40: upstream called png_destroy_info_struct here, which frees
+		 * only the info struct: every decode leaked its png_struct and zlib
+		 * inflate state (~7 KB). M5B37 leaked them into libc; M5B38 (libpng
+		 * memory in the PNG arena) leaked 2.25 MB in 307 blocks there, so the
+		 * arena's largest hole fell to 2.5 MB and the 4 MB decode of
+		 * textures/yavin/tree1.png killed the run. Free both structs. */
+		if ( png_ptr != NULL )
 		{
-			// Destroys both structs
-			png_destroy_info_struct (png_ptr, &info_ptr);
-		}
-		else if ( png_ptr != NULL )
-		{
-			png_destroy_read_struct (&png_ptr, NULL, NULL);
+			png_destroy_read_struct (&png_ptr, info_ptr != NULL ? &info_ptr : NULL, NULL);
 		}
 	}
 
@@ -181,7 +195,13 @@ struct PNGFileReader
 			return 0;
 		}
 
-		png_ptr = png_create_read_struct (PNG_LIBPNG_VER_STRING, NULL, png_print_error, png_print_warning);
+		/* M5B38: libpng's own buffers (png_struct, zlib inflate state, row
+		 * work) used libc malloc directly. M5B37 ran libc dry mid-load and
+		 * every PNG after that failed with "Out of memory" (missing
+		 * textures), while the PNG arena sat idle. Route them through the
+		 * zone as TAG_TEMP_PNG: the PNG arena first, libc as fallback. */
+		png_ptr = png_create_read_struct_2 (PNG_LIBPNG_VER_STRING, NULL, png_print_error, png_print_warning,
+			NULL, JK_PngMalloc, JK_PngFree);
 		if ( png_ptr == NULL )
 		{
 			ri.Printf (PRINT_ERROR, "Could not allocate enough memory to load the image.");

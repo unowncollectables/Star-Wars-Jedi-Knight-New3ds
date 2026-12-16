@@ -2420,9 +2420,16 @@ void jkaGLTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset
     /* M5B5 TEXSUBCHK: witness the first 3 subs and every 60th
      * (see the witness block above jkaGLTexSubImage2D). The
      * staged record was just rewritten by this sub's upload. */
+    /* JK M5B37: braces. Through M5B36 the unbraced if guarded
+     * only the cinematic-name line, so texSubChkArm ran on EVERY
+     * sub: each bottom-panel transfer of the load (~430 on
+     * M5B35) cost three 256-512 KiB byte-wise hashes and a log
+     * line. The witness now runs at its documented cadence. */
     if (jkaGlTexSubApplied <= 3 || (jkaGlTexSubApplied % 60) == 0)
+    {
         if (!jkaCinTexName) jkaCinTexName = t->name; /* M5B14 D3: first applied sub names the cinematic texture */
         texSubChkArm(t, jkaGlTexSubApplied);
+    }
     /* JK M5B30 T3: the panel's own cadence (see the panel
      * witness note at jkaGLDebugSetPanelTex). A sub the
      * global cadence already armed on this same call is not

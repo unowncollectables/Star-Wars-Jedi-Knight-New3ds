@@ -30,6 +30,9 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 #include "../rd-common/tr_common.h"
 #include <png.h>
 #include <map>
+#ifdef __3DS__
+#include "../source/jk_loadprof.h" /* M5B37 LOADPROF */
+#endif
 
 static byte			 s_intensitytable[256];
 static unsigned char s_gammatable[256];
@@ -1110,13 +1113,25 @@ image_t	*R_FindImageFile( const char *name, qboolean mipmap, qboolean allowPicmi
 	//
 	// load the pic from disk
 	//
+#ifdef __3DS__
+	unsigned long long jkT0 = jkProfNow(); /* M5B37 LOADPROF */
+#endif
 	R_LoadImage( name, &pic, &width, &height );
+#ifdef __3DS__
+	unsigned long long jkT1 = jkProfNow();
+	jkProfTicks[JKP_IMGDECODE] += jkT1 - jkT0;
+	jkProfCount[JKP_IMGDECODE]++;
+#endif
 	if ( !pic ) {
         return NULL;
 	}
 
 	image = R_CreateImage( ( char * ) name, pic, width, height, GL_RGBA, mipmap, allowPicmip, allowTC, glWrapClampMode );
 	R_Free( pic );
+#ifdef __3DS__
+	jkProfTicks[JKP_IMGUPLOAD] += jkProfNow() - jkT1;
+	jkProfCount[JKP_IMGUPLOAD]++;
+#endif
 	return image;
 }
 

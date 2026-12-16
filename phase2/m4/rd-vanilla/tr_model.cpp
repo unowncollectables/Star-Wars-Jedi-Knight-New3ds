@@ -362,6 +362,40 @@ static void RE_RegisterModels_DeleteAll(void)
 }
 
 
+/* M5B39 MODELKEEP: MODELDUMP keeps binaries that pin no libc (the
+ * 11.8 MB _humanoid.gla in the BIGSLOT, GLMs in the hunk arena). The
+ * menu-to-yavin1 load re-read the humanoid GLA (13-17 s on hardware) and
+ * five player GLMs (~6 s each) right after dumping them. Whatever the new
+ * map does not register is freed at its LevelLoadEnd (see below). */
+extern "C" int JK_ZoneIsPinFree(const void *pvPayload);
+static qboolean gbJkModelsKeptAcrossDump = qfalse;
+
+static void RE_RegisterModels_DeleteAllPinned(int *piKept, int *piKeptBytes)
+{
+	*piKept = 0;
+	*piKeptBytes = 0;
+	if(!CachedModels) {
+		return;
+	}
+	for (CachedModels_t::iterator itModel = CachedModels->begin(); itModel != CachedModels->end(); )
+	{
+		CachedEndianedModelBinary_t &CachedModel = (*itModel).second;
+		if (CachedModel.pModelDiskImage && JK_ZoneIsPinFree(CachedModel.pModelDiskImage))
+		{
+			(*piKept)++;
+			*piKeptBytes += CachedModel.iAllocSize;
+			++itModel;
+			continue;
+		}
+		if (CachedModel.pModelDiskImage) {
+			R_Free(CachedModel.pModelDiskImage);
+		}
+		CachedModels->erase(itModel++);
+	}
+	extern void RE_AnimationCFGs_DeleteAll(void);
+	RE_AnimationCFGs_DeleteAll();
+}
+
 static int giRegisterMedia_CurrentLevel=0;
 static qboolean gbAllowScreenDissolve = qtrue;
 //
@@ -405,11 +439,13 @@ void RE_RegisterMedia_LevelLoadBegin(const char *psMapName, ForceReload_e eForce
 		{
 			const int iJkBefore = GetModelDataAllocSize();
 			const int iJkCount  = CachedModels ? (int)CachedModels->size() : 0;
-			RE_RegisterModels_DeleteAll();
+			int iJkKept = 0, iJkKeptBytes = 0;
+			RE_RegisterModels_DeleteAllPinned(&iJkKept, &iJkKeptBytes);
+			gbJkModelsKeptAcrossDump = (qboolean)(iJkKept > 0);
 			const int iJkAfter  = GetModelDataAllocSize();
-			ri.Printf(PRINT_ALL, "JK MODELDUMP map=%s prev=%s models=%d bytes before=%d after=%d freed=%d\n",
+			ri.Printf(PRINT_ALL, "JK MODELDUMP map=%s prev=%s models=%d bytes before=%d after=%d freed=%d kept=%d keptbytes=%d (M5B39 MODELKEEP)\n",
 				psJkMap, sJkPrevMapForDump[0] ? sJkPrevMapForDump : "(menu)",
-				iJkCount, iJkBefore, iJkAfter, iJkBefore - iJkAfter);
+				iJkCount, iJkBefore, iJkAfter, iJkBefore - iJkAfter, iJkKept, iJkKeptBytes);
 		}
 		Q_strncpyz(sJkPrevMapForDump, psJkMap, sizeof(sJkPrevMapForDump));
 	}
@@ -467,6 +503,16 @@ int RE_RegisterMedia_GetLevel(void)
 
 void RE_RegisterMedia_LevelLoadEnd(void)
 {
+	/* M5B39 MODELKEEP: models kept across the dump that this map never
+	 * registered (e.g. a character-select GLM) go now, as stock JKA's
+	 * low-memory path would; everything used this level stays. */
+	if (gbJkModelsKeptAcrossDump)
+	{
+		const int iJkBefore = GetModelDataAllocSize();
+		RE_RegisterModels_LevelLoadEnd(qtrue);
+		ri.Printf(PRINT_ALL, "M5B39 MODELKEEP levelend freed=%d\n", iJkBefore - GetModelDataAllocSize());
+		gbJkModelsKeptAcrossDump = qfalse;
+	}
 	RE_RegisterModels_LevelLoadEnd(qfalse);
 	RE_RegisterImages_LevelLoadEnd();
 	ri.SND_RegisterAudio_LevelLoadEnd(qfalse);
