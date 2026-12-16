@@ -1494,7 +1494,28 @@ long FS_FOpenFileRead( const char *filename, fileHandle_t *file, qboolean unique
 						unzSetOffset(fsh[*file].handleFiles.file.z, pakFile->pos);
 
 						// open the file in the zip
+#ifdef __3DS__
+						/* JK M5B41 ZIPOPENFAIL: when there is no memory
+						 * for the unpacking state, upstream ignored the
+						 * failure and the reads that followed returned
+						 * nothing, so callers used whatever junk was in
+						 * their buffer (M5B40: corrupt JPEGs, bad MP3s,
+						 * then "unknown fileid" on a tree model). Now the
+						 * file reads as not found and callers take their
+						 * own missing-file path. */
+						if (unzOpenCurrentFile(fsh[*file].handleFiles.file.z) != UNZ_OK) {
+							static int jkZipOpenFailLines = 0;
+							if (jkZipOpenFailLines++ < 32) {
+								Com_Printf( S_COLOR_YELLOW "M5B41 ZIPOPENFAIL %s - out of memory, file skipped\n", filename );
+							}
+							fsh[*file].zipFile = qtrue;
+							FS_FCloseFile( *file );
+							*file = 0;
+							return -1;
+						}
+#else
 						unzOpenCurrentFile(fsh[*file].handleFiles.file.z);
+#endif
 
 #if 0
 						zfi = (unz_s *)fsh[*file].handleFiles.file.z;
@@ -1972,7 +1993,26 @@ long FS_ReadFile( const char *qpath, void **buffer ) {
 	}
 #endif
 
+#ifdef __3DS__
+	/* JK M5B41 SHORTREAD: a pk3 read that comes back short (zlib ran
+	 * out of memory partway) now fails the whole load instead of
+	 * returning a buffer whose tail is junk. */
+	{
+		int jkGot = FS_Read (buf, len, h);
+		if ( jkGot != len ) {
+			static int jkShortReadLines = 0;
+			if ( jkShortReadLines++ < 32 ) {
+				Com_Printf( S_COLOR_YELLOW "M5B41 SHORTREAD %s got=%d want=%ld - file skipped\n", qpath, jkGot, len );
+			}
+			FS_FCloseFile( h );
+			Z_Free( buf );
+			*buffer = NULL;
+			return -1;
+		}
+	}
+#else
 	FS_Read (buf, len, h);
+#endif
 
 	// guarantee that it will have a trailing 0 for string operations
 	buf[len] = 0;

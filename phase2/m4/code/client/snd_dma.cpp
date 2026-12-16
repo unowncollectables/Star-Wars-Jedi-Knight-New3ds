@@ -451,7 +451,16 @@ void S_Init( void ) {
 
 	Com_Printf("\n------- sound initialization -------\n");
 
+#ifdef __3DS__
+	/* JK M5B41: stream the level's explore track from disk instead of
+	 * holding every dynamic music track (about 2 MB each) in main
+	 * memory for the whole level. Music still plays; it no longer
+	 * switches to the action track in fights. Set to 1 to bring
+	 * dynamic music back. */
+	s_allowDynamicMusic = Cvar_Get( "s_allowDynamicMusic", "0",       CVAR_ARCHIVE_ND );
+#else
 	s_allowDynamicMusic = Cvar_Get( "s_allowDynamicMusic", "1",       CVAR_ARCHIVE_ND );
+#endif
 	s_debugdynamic      = Cvar_Get( "s_debugdynamic",      "0",       0 );
 	s_initsound         = Cvar_Get( "s_initsound",         "1",       CVAR_ARCHIVE | CVAR_LATCH );
 	s_khz               = Cvar_Get( "s_khz",               "44",      CVAR_ARCHIVE | CVAR_LATCH );
@@ -4150,6 +4159,22 @@ static qboolean S_StartBackgroundTrack_Actual( MusicInfo_t *pMusicInfo, qboolean
 			if (!pMusicInfo->pLoadedData)
 			{
 				pMusicInfo->pLoadedData = (byte *) Z_Malloc(pMusicInfo->iLoadedDataLen, TAG_SND_DYNAMICMUSIC, qfalse);
+#ifdef __3DS__
+				/* JK M5B41 SOFTMISS: no room for this dynamic track. Give
+				 * it up; S_StartBackgroundTrack streams the explore track
+				 * from disk instead (M5B40 quit here). */
+				if (!pMusicInfo->pLoadedData)
+				{
+					Com_Printf("M5B41 MUSICSOFT %s (%d bytes) - no room, streaming instead\n", name, pMusicInfo->iLoadedDataLen);
+					if (pMusicInfo->s_backgroundFile > 0)
+					{
+						FS_FCloseFile( pMusicInfo->s_backgroundFile );
+					}
+					pMusicInfo->s_backgroundFile = 0;
+					pMusicInfo->iLoadedDataLen = 0;
+					return qfalse;
+				}
+#endif
 
 				S_ClearSoundBuffer();
 				FS_Read(pMusicInfo->pLoadedData, pMusicInfo->iLoadedDataLen, pMusicInfo->s_backgroundFile);
@@ -4638,6 +4663,24 @@ void S_StartBackgroundTrack( const char *intro, const char *loop, qboolean bCall
 			{
 				Com_Printf( S_COLOR_RED "Dynamic music did not have both 'action' and 'explore' versions, inhibiting...\n");
 				S_StopBackgroundTrack();
+#ifdef __3DS__
+				/* JK M5B41: keep the music when the dynamic set could not
+				 * load (usually no memory): stream the explore track. */
+				{
+					const char *psExplore = Music_GetFileNameForState( eBGRNDTRACK_EXPLORE );
+					if (psExplore && S_FileExists( psExplore ))
+					{
+						for (int i = eBGRNDTRACK_DATABEGIN; i != eBGRNDTRACK_DATAEND; i++)
+						{
+							FreeMusic( &tMusic_Info[i] );
+							tMusic_Info[i].bExists = qfalse;
+						}
+						Com_Printf("M5B41 MUSICSTREAM %s - streaming in place of dynamic music\n", psExplore);
+						bMusic_IsDynamic = qfalse;
+						S_StartBackgroundTrack_Actual( &tMusic_Info[eBGRNDTRACK_NONDYNAMIC], qfalse, psExplore, psExplore );
+					}
+				}
+#endif
 			}
 		}
 		else
