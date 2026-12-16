@@ -2649,7 +2649,10 @@ static void JKMapGLASlot_Release(zoneHeader_t *pMemory)
  * backing, one holder, the returned block an ordinary zone
  * block through Z_Malloc's shared tail, freed back here by
  * pointer identity in Zone_FreeBlock. */
-#define JK_IMAGESLOT_BYTES	(8 * 1024 * 1024)
+/* M5B41 HEAPSHIFT: 8 MiB -> 5 MiB + 4 KB. Only claims under
+ * JK_IMAGESLOT_MAX (5 MiB) route here, so the old 3 extra MiB were
+ * never usable; they move to the main heap (see main.cpp). */
+#define JK_IMAGESLOT_BYTES	(5 * 1024 * 1024 + 4096)
 #define JK_IMAGESLOT_MIN	(1 * 1024 * 1024)
 #define JK_IMAGESLOT_MAX	(5 * 1024 * 1024)
 
@@ -3690,6 +3693,29 @@ void *Z_Malloc(int iSize, memtag_t eTag, qboolean bZeroit, int /*unusedAlign*/)
 					struct mallinfo jkMi = mallinfo();
 					Com_Printf("M5B40 PNGSOFT miss size=%d fordblks=%d - texture skipped, game goes on\n", iSize, jkMi.fordblks);
 					if (jkPngSoftLines == 1)
+						JKArena_PrintStats();
+				}
+				return NULL;
+			}
+
+			/* M5B41 SOFTMISS: two more tags whose callers now cope with
+			 * NULL, so running out of memory costs one file or the
+			 * dynamic music instead of the whole game:
+			 *  - TAG_MINIZIP: pk3 unpacking state (unzip.c checks every
+			 *    ALLOC; zlib returns Z_MEM_ERROR), and files.cpp now
+			 *    fails the open or read cleanly instead of handing back
+			 *    junk.
+			 *  - TAG_SND_DYNAMICMUSIC: snd_dma.cpp falls back to
+			 *    streaming the explore track from disk.
+			 * M5B40 died on a 1.9 MB dynamic music miss. */
+			if (eTag == TAG_MINIZIP || eTag == TAG_SND_DYNAMICMUSIC)
+			{
+				static int jkSoftMissLines = 0;
+				if (jkSoftMissLines++ < 32)
+				{
+					struct mallinfo jkMi = mallinfo();
+					Com_Printf("M5B41 SOFTMISS tag=%s size=%d fordblks=%d - caller copes, game goes on\n", psTagStrings[eTag], iSize, jkMi.fordblks);
+					if (jkSoftMissLines == 1)
 						JKArena_PrintStats();
 				}
 				return NULL;

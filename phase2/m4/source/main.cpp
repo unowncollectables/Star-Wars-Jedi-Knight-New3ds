@@ -116,7 +116,15 @@ static const char *JKLogPath(void) {
 #ifndef JK_CTRU_LINEAR_HEAP_MB
 #define JK_CTRU_LINEAR_HEAP_MB 48
 #endif
-u32 __ctru_heap_size = 96 * 1024 * 1024;
+/* M5B41 HEAPSHIFT: the build script moves 3 MiB from the linear heap
+ * to the main (libc) heap. The IMAGESLOT shrinks by the same 3 MiB
+ * (it never held more than 4 MiB), so linear room for textures stays
+ * where it was while libc, which ran out in M5B38 and M5B40, gains
+ * 3 MiB. The total declared stays 144 MiB. */
+#ifndef JK_CTRU_MAIN_HEAP_MB
+#define JK_CTRU_MAIN_HEAP_MB 96
+#endif
+u32 __ctru_heap_size = JK_CTRU_MAIN_HEAP_MB * 1024 * 1024;
 u32 __ctru_linear_heap_size = JK_CTRU_LINEAR_HEAP_MB * 1024 * 1024;
 
 static volatile bool g_workerDone = false;
