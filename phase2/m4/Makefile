@@ -38,7 +38,7 @@ CFLAGS	:=	-g -Wall -O2 -mword-relocations -ffunction-sections -fno-short-enums $
 # flag boundary is exactly what the error bridge exists for (R1).
 CXXFLAGS	:= $(CFLAGS) -std=gnu++11 -fpermissive -Wno-write-strings -Wno-invalid-offsetof
 ASFLAGS	:=	-g $(ARCH)
-LDFLAGS	=	-specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
+LDFLAGS	=	-specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map) -Wl,--wrap=jpeg_get_small,--wrap=jpeg_free_small,--wrap=jpeg_get_large,--wrap=jpeg_free_large
 LIBS	:=	-ljkagl -lcitro3d -lctru -lpng -ljpeg -lz -lm
 LIBDIRS	:=	$(GLDIR) $(CTRULIB) $(PORTLIBS)
 

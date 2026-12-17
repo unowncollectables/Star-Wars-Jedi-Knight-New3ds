@@ -1021,7 +1021,18 @@ static int jkMusicCarveAttempts = 0;
  * loads file by file), each retrying the carve. */
 static int JKLinearReserveForMusic(void)
 {
+#ifdef __3DS__
+	/* JK M5B42 NOMUSICRESERVE: since M5B41 the level music streams
+	 * from the SD card (s_allowDynamicMusic 0), so the music arena
+	 * is never carved and holding 12 MiB of linear free for it only
+	 * kept MAPGLA/SNDSLOT out. M5B41's log: linear free never fell
+	 * below ~10 MB during the whole load. That spare is moved to the
+	 * main heap instead (build script: linear 45 -> 39 MiB, main
+	 * 99 -> 105 MiB), where M5B41 ran out. */
+	return 0;
+#else
 	return jkArenaMusic.pBase ? 0 : JK_MUSIC_ARENA_BYTES;
+#endif
 }
 
 /* JK M5B32 — the reserve's arithmetic, receipted by the
@@ -3149,6 +3160,14 @@ static zoneHeader_t *JKSpill_Alloc(int iSize, int iRealSize, qboolean bZeroit, m
 #ifdef DEBUG_ZONE_ALLOCS
 void *_D_Z_Malloc ( int iSize, memtag_t eTag, qboolean bZeroit, const char *psFile, int iLine)
 #else
+/* JK M5B42 SOFTSCOPE: a caller that can cope with NULL brackets its
+ * Z_Malloc with JK_ZoneSoftBegin/End; inside the bracket an allocation
+ * that still fails after every recovery step returns NULL instead of
+ * quitting (first user: the MP3 unpack buffer in snd_mem.cpp). */
+static int jkZoneSoftDepth = 0;
+void JK_ZoneSoftBegin(void) { jkZoneSoftDepth++; }
+void JK_ZoneSoftEnd(void) { if (jkZoneSoftDepth > 0) jkZoneSoftDepth--; }
+
 void *Z_Malloc(int iSize, memtag_t eTag, qboolean bZeroit, int /*unusedAlign*/)
 #endif
 {
@@ -3360,6 +3379,16 @@ void *Z_Malloc(int iSize, memtag_t eTag, qboolean bZeroit, int /*unusedAlign*/)
 			Com_Printf("M5ZARENA png arena miss size=%d - libc fallback\n", iSize);
 		}
 #endif
+	}
+	else if (eTag == TAG_TEMP_JPG)
+	{
+		/* JK M5B42 JPEGZONE: libjpeg's working memory (see the
+		 * __wrap_jpeg_get_* functions) uses the PNG arena first -
+		 * JPEG and PNG decodes never overlap, and the arena sat
+		 * ~5 MB idle in M5B41 while 32 JPEGs failed for lack of
+		 * libc memory. A miss takes the libc loop (SPILL, cache
+		 * eviction) like any other claim. */
+		pMemory = JKArena_Alloc(&jkArenaPng, iSize, iRealSize, bZeroit);
 	}
 	else if (eTag == TAG_FILESYS && pMemory == NULL && iSize >= JK_FS_ARENA_MIN && jkFSStructuralDepth == 0)
 	{
@@ -3708,7 +3737,7 @@ void *Z_Malloc(int iSize, memtag_t eTag, qboolean bZeroit, int /*unusedAlign*/)
 			 *  - TAG_SND_DYNAMICMUSIC: snd_dma.cpp falls back to
 			 *    streaming the explore track from disk.
 			 * M5B40 died on a 1.9 MB dynamic music miss. */
-			if (eTag == TAG_MINIZIP || eTag == TAG_SND_DYNAMICMUSIC)
+			if (eTag == TAG_MINIZIP || eTag == TAG_SND_DYNAMICMUSIC || jkZoneSoftDepth > 0)	/* M5B42: or a caller that opted in */
 			{
 				static int jkSoftMissLines = 0;
 				if (jkSoftMissLines++ < 32)
@@ -3819,6 +3848,35 @@ void *Z_Malloc(int iSize, memtag_t eTag, qboolean bZeroit, int /*unusedAlign*/)
 
 extern "C" Q_EXPORT void* openjk_minizip_malloc(int size);
 extern "C" Q_EXPORT int openjk_minizip_free(void* to_free);
+
+/* JK M5B42 JPEGZONE: the link wraps libjpeg's four memory-manager
+ * back-end calls (-Wl,--wrap=jpeg_get_small,... in the Makefile), so
+ * its working memory comes from the zone (TAG_TEMP_JPG: PNG arena
+ * first, then libc with SPILL and cache eviction) instead of raw
+ * malloc, which failed 32 JPEG decodes in M5B41. A claim that still
+ * fails returns NULL; libjpeg then reports "Insufficient memory" and
+ * tr_image_jpg.cpp skips that texture, as before. */
+extern "C" void *__wrap_jpeg_get_small(void *cinfo, size_t sizeofobject)
+{
+	(void)cinfo;
+	JK_ZoneSoftBegin();
+	void *p = Z_Malloc((int)sizeofobject, TAG_TEMP_JPG, qfalse);
+	JK_ZoneSoftEnd();
+	return p;
+}
+extern "C" void __wrap_jpeg_free_small(void *cinfo, void *object, size_t sizeofobject)
+{
+	(void)cinfo; (void)sizeofobject;
+	if (object) Z_Free(object);
+}
+extern "C" void *__wrap_jpeg_get_large(void *cinfo, size_t sizeofobject)
+{
+	return __wrap_jpeg_get_small(cinfo, sizeofobject);
+}
+extern "C" void __wrap_jpeg_free_large(void *cinfo, void *object, size_t sizeofobject)
+{
+	__wrap_jpeg_free_small(cinfo, object, sizeofobject);
+}
 
 void* openjk_minizip_malloc(int size)
 {

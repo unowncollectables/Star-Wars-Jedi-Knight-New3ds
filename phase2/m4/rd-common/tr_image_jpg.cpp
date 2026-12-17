@@ -118,6 +118,13 @@ static void R_JPGSetupErr( struct jpeg_decompress_struct *cinfo, jkJpegErr_t *je
 	jerr->printed = 0;
 }
 
+#ifdef __3DS__
+extern void JK_ZoneSoftBegin(void);
+extern void JK_ZoneSoftEnd(void);
+extern int jkJpegHalfHint;	/* M5B42 JPGHALF, tr_image.cpp */
+extern int jkJpegHalved;
+#endif
+
 void LoadJPG( const char *filename, unsigned char **pic, int *width, int *height ) {
 	/* This struct contains the JPEG decompression parameters and pointers to
 	* working space (which is allocated as needed by the JPEG library).
@@ -199,6 +206,14 @@ void LoadJPG( const char *filename, unsigned char **pic, int *width, int *height
 	/* Make sure it always converts images to RGB color space. This will
 	* automatically convert 8-bit greyscale images to RGB as well.	*/
 	cinfo.out_color_space = JCS_RGB;
+#ifdef __3DS__
+	/* JK M5B42 JPGHALF: decode a picmip texture straight at half size
+	 * (power-of-two sizes halve exactly); see tr_image.cpp. */
+	if ( jkJpegHalfHint && cinfo.image_width >= 16 && cinfo.image_height >= 16 ) {
+		cinfo.scale_num = 1;
+		cinfo.scale_denom = 2;
+	}
+#endif
 
 	/* Step 5: Start decompressor */
 
@@ -233,10 +248,29 @@ void LoadJPG( const char *filename, unsigned char **pic, int *width, int *height
 	memcount = pixelcount * 4;
 	row_stride = cinfo.output_width * cinfo.output_components;
 
+#ifdef __3DS__
+	/* JK M5B42 JPGOUTSOFT: no room for the decoded pixels skips this
+	 * texture instead of quitting the game. */
+	JK_ZoneSoftBegin();
 	out = (byte *)R_Malloc(memcount, TAG_TEMP_WORKSPACE, qfalse);
+	JK_ZoneSoftEnd();
+	if ( !out ) {
+		jpeg_destroy_decompress(&cinfo);
+		ri.FS_FreeFile (fbuffer.v);
+		*pic = NULL;
+		s_jkJpegFailures++;
+		ri.Printf( PRINT_ALL, "M5B42 JPGOUTSOFT %s (%u bytes) - no room, texture skipped (failures=%d)\n", filename, memcount, s_jkJpegFailures );
+		return;
+	}
+#else
+	out = (byte *)R_Malloc(memcount, TAG_TEMP_WORKSPACE, qfalse);
+#endif
 
 	*width = cinfo.output_width;
 	*height = cinfo.output_height;
+#ifdef __3DS__
+	jkJpegHalved = ( cinfo.output_width * 2 == cinfo.image_width && cinfo.output_height * 2 == cinfo.image_height ) ? 1 : 0;
+#endif
 
 	/* Step 6: while (scan lines remain to be read) */
 	/*           jpeg_read_scanlines(...); */

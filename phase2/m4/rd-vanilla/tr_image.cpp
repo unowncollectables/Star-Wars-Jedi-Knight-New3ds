@@ -557,6 +557,17 @@ Upload32
 
 ===============
 */
+#ifdef __3DS__
+/* JK M5B42 JPGHALF: when a picmip texture would be decoded at full size
+ * and then halved by R_MipMap, LoadJPG decodes it at half size directly
+ * (libjpeg's scaled IDCT): about a quarter of the pixel work and memory.
+ * jkJpegHalfHint asks for it; jkPicmipCredit says it happened, so Upload32
+ * runs one picmip step fewer and the uploaded size is unchanged. */
+int jkJpegHalfHint = 0;
+int jkJpegHalved = 0;
+static int jkPicmipCredit = 0;
+static int jkJpegHalfCount = 0;
+#endif
 static void Upload32( unsigned *data,
 						  GLenum format,
 						  qboolean mipmap,
@@ -579,7 +590,13 @@ static void Upload32( unsigned *data,
 	    // perform optional picmip operation
 	    //
 	    if ( picmip ) {
+#ifdef __3DS__
+		    const int jkPicmipSteps = r_picmip->integer - jkPicmipCredit;
+		    jkPicmipCredit = 0;
+		    for(i = 0; i < jkPicmipSteps; i++) {
+#else
 		    for(i = 0; i < r_picmip->integer; i++) {
+#endif
 			    R_MipMap( (byte *)data, width, height );
 			    width >>= 1;
 			    height >>= 1;
@@ -1116,8 +1133,13 @@ image_t	*R_FindImageFile( const char *name, qboolean mipmap, qboolean allowPicmi
 #ifdef __3DS__
 	unsigned long long jkT0 = jkProfNow(); /* M5B37 LOADPROF */
 #endif
+#ifdef __3DS__
+	jkJpegHalfHint = (allowPicmip && r_picmip->integer > 0) ? 1 : 0;
+	jkJpegHalved = 0;
+#endif
 	R_LoadImage( name, &pic, &width, &height );
 #ifdef __3DS__
+	jkJpegHalfHint = 0;
 	unsigned long long jkT1 = jkProfNow();
 	jkProfTicks[JKP_IMGDECODE] += jkT1 - jkT0;
 	jkProfCount[JKP_IMGDECODE]++;
@@ -1126,7 +1148,19 @@ image_t	*R_FindImageFile( const char *name, qboolean mipmap, qboolean allowPicmi
         return NULL;
 	}
 
+#ifdef __3DS__
+	if (jkJpegHalved)
+	{
+		jkPicmipCredit = 1;	/* consumed by this image's Upload32 */
+		jkJpegHalved = 0;
+		if (jkJpegHalfCount++ == 0)
+			Com_Printf("M5B42 JPGHALF first half-size decode %s (%dx%d)\n", name, width, height);
+	}
+#endif
 	image = R_CreateImage( ( char * ) name, pic, width, height, GL_RGBA, mipmap, allowPicmip, allowTC, glWrapClampMode );
+#ifdef __3DS__
+	jkPicmipCredit = 0;	/* not consumed if the name was already loaded */
+#endif
 	R_Free( pic );
 #ifdef __3DS__
 	jkProfTicks[JKP_IMGUPLOAD] += jkProfNow() - jkT1;
