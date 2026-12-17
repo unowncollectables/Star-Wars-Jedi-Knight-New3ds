@@ -199,6 +199,19 @@ void jkaGLDebugCopyStats(unsigned *released, size_t *bytes);
  * encoded. Read by the host at MAP REACHED, beside the COPY
  * RELEASE line (lane 4 R5: the encode share of the load was
  * unmeasured on hardware before this build). */
+/* JK M5B43 TEXCACHE: finished level-0 texture records (see gl_texture.c). */
+typedef struct
+{
+    unsigned gpuFmt;
+    int w, h, srcW, srcH, bpp;
+    int etc, etcAlpha, fmt565, fmtRgba4, fmt5551, packed16, mipmapped, ladderHalf;
+    unsigned bytes;
+} JkaTexCacheRec;
+void jkaGLTexCaptureArm(void);
+int  jkaGLTexCaptureTake(JkaTexCacheRec *rec, void **bytes);
+int  jkaGLTexImageCached(const JkaTexCacheRec *rec, const void *bytes);
+void jkaGLTexReleaseCpuCopy(void);
+
 void jkaGLDebugEtcStats(unsigned *calls, unsigned *ms, unsigned *blocks);
 
 /* M5B5 PREVIEWDRAW: since-boot totals of submits that arrived

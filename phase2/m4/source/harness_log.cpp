@@ -116,7 +116,7 @@ unsigned long long jkProfNow(void) { return svcGetSystemTick(); }
 }
 static unsigned JKProfMs(unsigned long long t) { return (unsigned)(t / (SYSCLOCK_ARM11 / 1000)); }
 extern "C" void jkProfReport(const char *why) {
-  static const char *names[] = { "fsread", "loosemiss", "imgdecode", "imgupload", "etc1", "btmpump", "sndreg", "modelreg", "refinit", "sndinit", "uiinit", "cgameinit", "shaderparse", "pngdecode", "jpgdecode", "" };
+  static const char *names[] = { "fsread", "loosemiss", "imgdecode", "imgupload", "etc1", "btmpump", "sndreg", "modelreg", "refinit", "sndinit", "uiinit", "cgameinit", "shaderparse", "texcachehit", "texcachewrite", "" };
   unsigned long long now = svcGetSystemTick();
   HLog("M5B37 LOADPROF %s load=%u ms logflush=%u ms in %u flushes", why,
        jkProfLoadStart ? JKProfMs(now - jkProfLoadStart) : 0, JKProfMs(g_jkLogFlushTicks), g_jkLogFlushes);

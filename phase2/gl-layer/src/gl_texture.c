@@ -147,6 +147,7 @@
  * states the texture's resulting bind state either way.
  */
 #include "jka_gl_internal.h"
+#include "jka_gl_platform.h" /* JK M5B43 TEXCACHE record */
 #include "jka_witness.h" /* M5B12: THE WITNESS upload stamp (wp 8) */
 
 #include <math.h>
@@ -234,6 +235,35 @@ typedef struct
  * same hash family the renderer's LIGHTMAPDUMP uses, so device lines
  * and host-side checksums (phase2/scratch/noise-hostcheck) compare
  * directly. */
+/* JK M5B43 TEXCACHE: the renderer keeps a cache of finished,
+ * GPU-ready level-0 textures on the SD card. On a miss it arms a
+ * capture before creating the texture; the level-0 bytes handed to
+ * C3D_TexLoadImage (already swizzled / ETC-encoded) are copied here,
+ * and the record is completed when the build succeeds. On a hit,
+ * jkaGLTexImageCached builds the texture straight from those bytes:
+ * no decode, no shrink, no ETC encode, no swizzle. */
+static int            jkaCapArmed = 0;
+static GLuint         jkaCapName = 0;
+static unsigned char *jkaCapBytes = NULL;
+static size_t         jkaCapLen = 0;
+static int            jkaCapReady = 0;
+static JkaTexCacheRec jkaCapRec;
+static void jkaCapReset(void)
+{
+    free(jkaCapBytes);
+    jkaCapBytes = NULL; jkaCapLen = 0; jkaCapReady = 0; jkaCapName = 0;
+}
+static void jkaCapNoteLevel0(GLuint name, const unsigned char *bytes, size_t n)
+{
+    if (!jkaCapArmed || (jkaCapName && jkaCapName != name)) return;
+    free(jkaCapBytes);
+    jkaCapBytes = (unsigned char*)malloc(n ? n : 1);
+    jkaCapLen = jkaCapBytes ? n : 0;
+    jkaCapName = name;
+    jkaCapReady = 0;
+    if (jkaCapBytes) memcpy(jkaCapBytes, bytes, n);
+}
+
 static unsigned texFnv1a(const unsigned char *p, size_t n)
 {
     unsigned h = 2166136261u;
@@ -931,6 +961,7 @@ static int uploadStagedLevel(JkaTex *t, int level, const unsigned char *src, int
         memcpy(stage, eff, bytes); /* sub-tile level: raw copy, see status doc */
     free(flipped);
     if (level < 9) { t->lvlFnv[level] = texFnv1a(stage, bytes); t->lvlBytes[level] = bytes; } /* Build 15 TEXLIVE record */
+    if (level == 0 && jkaCapArmed) jkaCapNoteLevel0(t->name, stage, bytes); /* JK M5B43 TEXCACHE */
     /* M4-7: the M4-6 sentinel staged-bytes capture that hooked here
      * is deleted with the sentinel section. */
     { const u64 jkaUpT0 = svcGetSystemTick();
@@ -1024,6 +1055,7 @@ static int uploadEncodedLevel(JkaTex *t, int level, const unsigned char *enc, si
     C3D_Tex *tex = (C3D_Tex*)t->c3dTex;
     if (!tex) return 0;
     if (level < 9) { t->lvlFnv[level] = texFnv1a(enc, bytes); t->lvlBytes[level] = bytes; }
+    if (level == 0 && jkaCapArmed) jkaCapNoteLevel0(t->name, enc, bytes); /* JK M5B43 TEXCACHE */
     { const u64 jkaUpT0 = svcGetSystemTick();
       C3D_TexLoadImage(tex, (const void*)enc, GPU_TEXFACE_2D, level);
       texFrameNoteUpload(bytes, svcGetSystemTick() - jkaUpT0); }
@@ -1804,6 +1836,22 @@ static int texBuildPending(JkaTex *t, int wantMips)
             jkaGL_Log("jkaGL FAILEDCOPY freed=%u bytes=%u (latest tex=%u %dx%d)",
                       jkaFailedCopiesFreed, (unsigned)jkaFailedCopyBytesFreed, t->name, t->w, t->h);
     }
+    if (ok && jkaCapArmed && jkaCapBytes && jkaCapName == t->name)
+    {
+        /* JK M5B43 TEXCACHE: the build that consumed the captured
+         * level 0 succeeded; record the built object's real shape. */
+        memset(&jkaCapRec, 0, sizeof(jkaCapRec));
+        jkaCapRec.gpuFmt = t->gpuFmt;
+        jkaCapRec.w = t->w; jkaCapRec.h = t->h;
+        jkaCapRec.srcW = t->srcW; jkaCapRec.srcH = t->srcH;
+        jkaCapRec.bpp = t->bpp;
+        jkaCapRec.etc = t->etc; jkaCapRec.etcAlpha = t->etcAlpha;
+        jkaCapRec.fmt565 = t->gpuFmt565; jkaCapRec.fmtRgba4 = t->gpuFmtRgba4; jkaCapRec.fmt5551 = t->gpuFmt5551;
+        jkaCapRec.packed16 = t->packed16; jkaCapRec.mipmapped = t->mipmapped;
+        jkaCapRec.ladderHalf = t->ladderHalf;
+        jkaCapRec.bytes = (unsigned)jkaCapLen;
+        jkaCapReady = (t->allocLevels == 1 && t->gpuSize0 == jkaCapLen) ? 1 : 0;
+    }
     if (ok && t->cpuCopy && (t->etc || t->allocLevels > 1))
     {
         jkaCpuCopiesReleased++;
@@ -2478,4 +2526,96 @@ void jkaGLDeleteTextures(GLsizei n, const GLuint *textures)
         free(t->cpuCopy);
         memset(t, 0, sizeof(*t)); /* frees the slot (used=0) */
     }
+}
+
+
+/* ---- JK M5B43 TEXCACHE public entry points (see jka_gl_platform.h) ---- */
+void jkaGLTexCaptureArm(void)
+{
+    jkaCapReset();
+    jkaCapArmed = 1;
+}
+
+int jkaGLTexCaptureTake(JkaTexCacheRec *rec, void **bytes)
+{
+    int ok = jkaCapArmed && jkaCapReady && jkaCapBytes;
+    jkaCapArmed = 0;
+    if (!ok) { jkaCapReset(); return 0; }
+    *rec = jkaCapRec;
+    *bytes = jkaCapBytes;          /* caller frees with free() */
+    jkaCapBytes = NULL;
+    jkaCapReset();
+    return 1;
+}
+
+/* Releases the retained level-0 CPU copy of the bound texture. Named
+ * (file) images are never TexSub'd, so their copy is dead weight on the
+ * main heap after the build (M5B43 NOSUBCOPY). */
+void jkaGLTexReleaseCpuCopy(void)
+{
+    JkaTex *t = texFind(jkaTexBound[jkaState.activeUnit], 0);
+    if (!t || t->pendingBuild || !t->cpuCopy || !t->hasImage) return;
+    jkaCpuCopiesReleased++;
+    jkaCpuCopyBytesReleased += t->cpuCopyBytes;
+    free(t->cpuCopy);
+    t->cpuCopy = NULL;
+    t->cpuCopyBytes = 0;
+}
+
+int jkaGLTexImageCached(const JkaTexCacheRec *rec, const void *bytes)
+{
+    JkaTex *t = texFind(jkaTexBound[jkaState.activeUnit], 0);
+    if (!t || !rec || !bytes || rec->w < 8 || rec->h < 8 || rec->w > 1024 || rec->h > 1024) return 0;
+#ifdef JKA_HAVE_C3D
+    {
+        C3D_Tex *tex;
+        if (t->c3dTex) { jkaRetirePush(t->c3dTex, NULL); t->c3dTex = NULL; }
+        free(t->cpuCopy); t->cpuCopy = NULL; t->cpuCopyBytes = 0;
+        t->pendingBuild = 0; t->hasImage = 0;
+        tex = (C3D_Tex*)malloc(sizeof(C3D_Tex));
+        if (!tex) return 0;
+        if (!C3D_TexInit(tex, (u16)rec->w, (u16)rec->h, (GPU_TEXCOLOR)rec->gpuFmt))
+        {
+            free(tex);
+            jkaGL_Log("jkaGL M5B43 TEXCACHE tex=%u C3D_TexInit %dx%d fmt=%u failed (linearfree=%u)",
+                      t->name, rec->w, rec->h, rec->gpuFmt, (unsigned)linearSpaceFree());
+            return 0;
+        }
+        tex->maxLevel = 0;
+        if (tex->size != rec->bytes)
+        {
+            unsigned got = (unsigned)tex->size;
+            C3D_TexDelete(tex); free(tex);
+            jkaGL_Log("jkaGL M5B43 TEXCACHE tex=%u size mismatch %u != %u", t->name, got, rec->bytes);
+            return 0;
+        }
+        t->c3dTex = tex;
+        t->w = rec->w; t->h = rec->h; t->srcW = rec->srcW; t->srcH = rec->srcH;
+        t->bpp = rec->bpp;
+        t->gpuFmt565 = rec->fmt565; t->gpuFmtRgba4 = rec->fmtRgba4; t->gpuFmt5551 = rec->fmt5551;
+        t->packed16 = rec->packed16; t->ladderHalf = rec->ladderHalf;
+        t->etc = rec->etc; t->etcAlpha = rec->etcAlpha;
+        t->gpuFmt = rec->gpuFmt;
+        t->gpuSize0 = rec->bytes;
+        t->etcChainBytes = rec->etc ? rec->bytes : 0;
+        t->mipmapped = rec->mipmapped;
+        t->allocLevels = 1;
+        t->dataPtr = tex->data;
+        memset(t->lvlFnv, 0, sizeof(t->lvlFnv));
+        memset(t->lvlBytes, 0, sizeof(t->lvlBytes));
+        t->lvlFnv[0] = texFnv1a((const unsigned char*)bytes, rec->bytes);
+        t->lvlBytes[0] = rec->bytes;
+        { const u64 jkaUpT0 = svcGetSystemTick();
+          C3D_TexLoadImage(tex, bytes, GPU_TEXFACE_2D, 0);
+          texFrameNoteUpload(rec->bytes, svcGetSystemTick() - jkaUpT0); }
+        C3D_TexFlush(tex);
+        texApplyParams(t);
+        t->hasImage = 1;
+        texAccountAdd(t, rec->bytes);
+        return 1;
+    }
+#else
+    (void)t;
+    return 0;
+#endif
 }

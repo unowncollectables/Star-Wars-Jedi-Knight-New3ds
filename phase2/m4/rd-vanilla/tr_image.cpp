@@ -929,8 +929,14 @@ void RE_RegisterImages_Info_f( void )
 
 // currently, this just goes through all the images and dumps any not referenced on this level...
 //
+#ifdef __3DS__
+static void JK_TcStats(const char *why);
+#endif
 qboolean RE_RegisterImages_LevelLoadEnd(void)
 {
+#ifdef __3DS__
+	JK_TcStats("levelloadend");
+#endif
 	//ri.Printf( PRINT_DEVELOPER, "RE_RegisterImages_LevelLoadEnd():\n");
 
 	qboolean imageDeleted = qfalse;
@@ -1098,6 +1104,222 @@ image_t *R_CreateImage( const char *name, const byte *pic, int width, int height
 	return image;
 }
 
+#ifdef __3DS__
+/* ===== JK M5B43 TEXCACHE =====================================
+ * Every file image used to be inflated from its pk3, decoded
+ * (JPEG/PNG/TGA), shrunk (picmip), light-scaled, then ETC1-encoded
+ * or packed and swizzled by the GL layer: ~110 s of M5B41's load.
+ * The finished GPU-ready level 0 is now saved once per image to
+ * sdmc:/jka/cache/t/XX/<hash>.jtc (built on the player's own 3DS
+ * from their own data) and later loads read it straight back.
+ * Delete sdmc:/jka/cache to rebuild it. r_texcache 0 turns it off. */
+/* The renderer's include path finds an older jka_gl_platform.h first
+ * (rd-vanilla/ link to the m2 copy), so the M5B43 entry points are
+ * declared here; this must match gl-layer/include/jka_gl_platform.h. */
+extern "C" {
+typedef struct
+{
+    unsigned gpuFmt;
+    int w, h, srcW, srcH, bpp;
+    int etc, etcAlpha, fmt565, fmtRgba4, fmt5551, packed16, mipmapped, ladderHalf;
+    unsigned bytes;
+} JkaTexCacheRec;
+void jkaGLTexCaptureArm(void);
+int  jkaGLTexCaptureTake(JkaTexCacheRec *rec, void **bytes);
+int  jkaGLTexImageCached(const JkaTexCacheRec *rec, const void *bytes);
+void jkaGLTexReleaseCpuCopy(void);
+}
+typedef char jkTcRecSizeCheck[(sizeof(JkaTexCacheRec) == 60) ? 1 : -1];
+#include <stdio.h>
+#include <sys/stat.h>
+
+#define JK_TC_MAGIC		0x43544B4Au	/* "JKTC" */
+#define JK_TC_VERSION	1
+#define JK_TC_ROOT		"sdmc:/jka/cache"
+
+typedef struct
+{
+	unsigned	magic, version;
+	unsigned	keyHash;
+	int			mipmap, allowPicmip, allowTC, picmip;
+	int			internalFormat, uploadW, uploadH;
+	int			nameLen;
+	JkaTexCacheRec rec;
+} jkTexCacheHdr_t;
+
+static cvar_t	*r_texcache = NULL;
+static unsigned	jkTcHits = 0, jkTcMisses = 0, jkTcWrites = 0, jkTcWriteFails = 0, jkTcBad = 0;
+static unsigned	jkTcHitBytes = 0;
+static int		jkTcDirsMade = 0;
+
+static unsigned JK_TcHash(const char *s, unsigned h)
+{
+	while (*s) { h ^= (unsigned char)tolower((unsigned char)*s++); h *= 16777619u; }
+	return h;
+}
+
+static void JK_TcPath(char *out, int outSize, unsigned h)
+{
+	Com_sprintf(out, outSize, JK_TC_ROOT "/t/%02x/%08x.jtc", h >> 24, h);
+}
+
+static void JK_TcStats(const char *why)
+{
+	Com_Printf("M5B43 TEXCACHE %s hits=%u (%u KB) misses=%u writes=%u writefails=%u bad=%u\n",
+		why, jkTcHits, jkTcHitBytes >> 10, jkTcMisses, jkTcWrites, jkTcWriteFails, jkTcBad);
+}
+
+static int JK_TcEnabled(void)
+{
+	if (!r_texcache)
+		r_texcache = ri.Cvar_Get("r_texcache", "1", CVAR_ARCHIVE);
+	return r_texcache && r_texcache->integer;
+}
+
+static void JK_TcKey(const char *name, qboolean mipmap, qboolean allowPicmip, qboolean allowTC, jkTexCacheHdr_t *hdr)
+{
+	memset(hdr, 0, sizeof(*hdr));
+	hdr->magic = JK_TC_MAGIC;
+	hdr->version = JK_TC_VERSION;
+	hdr->mipmap = mipmap ? 1 : 0;
+	hdr->allowPicmip = allowPicmip ? 1 : 0;
+	hdr->allowTC = allowTC ? 1 : 0;
+	hdr->picmip = r_picmip ? r_picmip->integer : 0;
+	unsigned h = JK_TcHash(name, 2166136261u);
+	h ^= (unsigned)(hdr->mipmap | (hdr->allowPicmip << 1) | (hdr->allowTC << 2) | (hdr->picmip << 3));
+	h *= 16777619u;
+	hdr->keyHash = h;
+	hdr->nameLen = (int)strlen(name);
+}
+
+/* Reads a cached texture for `name`. Returns malloc'd level-0 bytes (caller
+ * frees) and fills *outHdr, or NULL on a miss / bad file. */
+static void *JK_TcRead(const char *name, const jkTexCacheHdr_t *key, jkTexCacheHdr_t *outHdr)
+{
+	char path[128];
+	JK_TcPath(path, sizeof(path), key->keyHash);
+	FILE *f = fopen(path, "rb");
+	if (!f) return NULL;
+	void *bytes = NULL;
+	char nameBuf[MAX_QPATH + 1];
+	if (fread(outHdr, sizeof(*outHdr), 1, f) != 1) goto bad;
+	if (outHdr->magic != JK_TC_MAGIC || outHdr->version != JK_TC_VERSION
+		|| outHdr->keyHash != key->keyHash || outHdr->mipmap != key->mipmap
+		|| outHdr->allowPicmip != key->allowPicmip || outHdr->allowTC != key->allowTC
+		|| outHdr->picmip != key->picmip || outHdr->nameLen != key->nameLen
+		|| outHdr->nameLen <= 0 || outHdr->nameLen > MAX_QPATH
+		|| outHdr->rec.bytes == 0 || outHdr->rec.bytes > 1024 * 1024)
+		goto bad;
+	if (fread(nameBuf, outHdr->nameLen, 1, f) != 1) goto bad;
+	nameBuf[outHdr->nameLen] = 0;
+	if (Q_stricmp(nameBuf, name)) { fclose(f); return NULL; }	/* hash collision: plain miss */
+	bytes = malloc(outHdr->rec.bytes);
+	if (!bytes) { fclose(f); return NULL; }
+	if (fread(bytes, outHdr->rec.bytes, 1, f) != 1) goto bad;
+	fclose(f);
+	return bytes;
+bad:
+	free(bytes);
+	fclose(f);
+	jkTcBad++;
+	remove(path);	/* truncated or stale: rebuild it on this load */
+	return NULL;
+}
+
+static void JK_TcMkdirs(unsigned h)
+{
+	char d[96];
+	if (!jkTcDirsMade)
+	{
+		mkdir(JK_TC_ROOT, 0777);
+		mkdir(JK_TC_ROOT "/t", 0777);
+		jkTcDirsMade = 1;
+	}
+	Com_sprintf(d, sizeof(d), JK_TC_ROOT "/t/%02x", h >> 24);
+	mkdir(d, 0777);
+}
+
+static void JK_TcWrite(const char *name, jkTexCacheHdr_t *hdr, const void *bytes)
+{
+	char path[128], tmp[136];
+	if (hdr->rec.w < 8 || hdr->rec.h < 8) return;	/* the cached path takes >= 8x8 (tiled) only */
+	JK_TcPath(path, sizeof(path), hdr->keyHash);
+	Com_sprintf(tmp, sizeof(tmp), "%s.tmp", path);
+	FILE *f = fopen(tmp, "wb");
+	if (!f)
+	{
+		JK_TcMkdirs(hdr->keyHash);
+		f = fopen(tmp, "wb");
+	}
+	if (!f) { if (jkTcWriteFails++ == 0) Com_Printf("M5B43 TEXCACHE cannot write %s - cache off for misses\n", tmp); return; }
+	int ok = fwrite(hdr, sizeof(*hdr), 1, f) == 1
+		&& fwrite(name, hdr->nameLen, 1, f) == 1
+		&& fwrite(bytes, hdr->rec.bytes, 1, f) == 1;
+	ok = (fclose(f) == 0) && ok;
+	if (ok)
+	{
+		remove(path);
+		ok = rename(tmp, path) == 0;
+	}
+	if (!ok) { remove(tmp); jkTcWriteFails++; return; }
+	jkTcWrites++;
+}
+
+/* R_CreateImage for a cache hit: same image_t bookkeeping, but the GL
+ * texture is built from the cached GPU bytes instead of Upload32. */
+static image_t *JK_TcCreateImage(const char *name, const jkTexCacheHdr_t *hdr, const void *bytes, int glWrapClampMode)
+{
+	image_t *image = (image_t*) R_Malloc( sizeof( image_t ), TAG_IMAGE_T, qtrue );
+	image->texnum = 1024 + giTextureBindNum++;
+	image->iLastLevelUsedOn = RE_RegisterMedia_GetLevel();
+	image->mipmap = !!hdr->mipmap;
+	image->allowPicmip = !!hdr->allowPicmip;
+	Q_strncpyz(image->imgName, name, sizeof(image->imgName));
+	image->width = hdr->uploadW;
+	image->height = hdr->uploadH;
+	image->wrapClampMode = glWrapClampMode;
+	image->internalFormat = hdr->internalFormat;
+
+	if ( qglActiveTextureARB ) {
+		GL_SelectTexture( 0 );
+	}
+	GL_Bind(image);
+	if (!jkaGLTexImageCached(&hdr->rec, bytes))
+	{
+		qglBindTexture( GL_TEXTURE_2D, 0 );
+		glState.currenttextures[glState.currenttmu] = 0;
+		qglDeleteTextures( 1, &image->texnum );
+		R_Free(image);
+		return NULL;
+	}
+	/* Upload32's done: block */
+	if (hdr->mipmap)
+	{
+		qglTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, gl_filter_min);
+		qglTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, gl_filter_max);
+		if( r_ext_texture_filter_anisotropic->integer > 1 && glConfig.maxTextureFilterAnisotropy > 0 )
+		{
+			qglTexParameterf( GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, r_ext_texture_filter_anisotropic->value );
+		}
+	}
+	else
+	{
+		qglTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR );
+		qglTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR );
+	}
+	/* R_CreateImage's tail */
+	qglTexParameterf( GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, glWrapClampMode );
+	qglTexParameterf( GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, glWrapClampMode );
+	qglBindTexture( GL_TEXTURE_2D, 0 );
+	glState.currenttextures[glState.currenttmu] = 0;
+
+	const char *psNewName = GenerateImageMappingName(name);
+	Q_strncpyz(image->imgName, psNewName, sizeof(image->imgName));
+	AllocatedImages[ image->imgName ] = image;
+	return image;
+}
+#endif /* __3DS__ TEXCACHE */
+
 /*
 ===============
 R_FindImageFile
@@ -1127,6 +1349,32 @@ image_t	*R_FindImageFile( const char *name, qboolean mipmap, qboolean allowPicmi
 		return image;
 	}
 
+#ifdef __3DS__
+	jkTexCacheHdr_t jkTcKey;
+	const int jkTcOn = JK_TcEnabled() && name[0] != '*' && name[0] != '$' && strlen(name) < MAX_QPATH;
+	if (jkTcOn)
+	{
+		unsigned long long jkTcT0 = jkProfNow();
+		jkTexCacheHdr_t jkTcHdr;
+		JK_TcKey(name, mipmap, allowPicmip, allowTC, &jkTcKey);
+		void *jkTcBytes = JK_TcRead(name, &jkTcKey, &jkTcHdr);
+		if (jkTcBytes)
+		{
+			image = JK_TcCreateImage(name, &jkTcHdr, jkTcBytes, glWrapClampMode);
+			free(jkTcBytes);
+			jkProfTicks[JKP_PNGDECODE] += jkProfNow() - jkTcT0;	/* texcachehit */
+			jkProfCount[JKP_PNGDECODE]++;
+			if (image)
+			{
+				jkTcHits++;
+				jkTcHitBytes += jkTcHdr.rec.bytes;
+				if (jkTcHits == 1 || (jkTcHits % 256) == 0) JK_TcStats("progress");
+				return image;
+			}
+		}
+		jkTcMisses++;
+	}
+#endif
 	//
 	// load the pic from disk
 	//
@@ -1157,9 +1405,40 @@ image_t	*R_FindImageFile( const char *name, qboolean mipmap, qboolean allowPicmi
 			Com_Printf("M5B42 JPGHALF first half-size decode %s (%dx%d)\n", name, width, height);
 	}
 #endif
+#ifdef __3DS__
+	if (jkTcOn && jkTcWriteFails < 8) jkaGLTexCaptureArm();
+#endif
 	image = R_CreateImage( ( char * ) name, pic, width, height, GL_RGBA, mipmap, allowPicmip, allowTC, glWrapClampMode );
 #ifdef __3DS__
 	jkPicmipCredit = 0;	/* not consumed if the name was already loaded */
+	{
+		JkaTexCacheRec jkTcRec;
+		void *jkTcBytes = NULL;
+		if (jkaGLTexCaptureTake(&jkTcRec, &jkTcBytes))
+		{
+			if (image)
+			{
+				unsigned long long jkTcT0 = jkProfNow();
+				jkTcKey.rec = jkTcRec;
+				jkTcKey.internalFormat = image->internalFormat;
+				jkTcKey.uploadW = image->width;
+				jkTcKey.uploadH = image->height;
+				JK_TcWrite(name, &jkTcKey, jkTcBytes);
+				jkProfTicks[JKP_JPGDECODE] += jkProfNow() - jkTcT0;	/* texcachewrite */
+				jkProfCount[JKP_JPGDECODE]++;
+			}
+			free(jkTcBytes);
+		}
+		/* M5B43 NOSUBCOPY: file images are never TexSub'd; drop the
+		 * GL layer's retained CPU copy of an uncompressed build. */
+		if (image)
+		{
+			GL_Bind(image);
+			jkaGLTexReleaseCpuCopy();
+			qglBindTexture( GL_TEXTURE_2D, 0 );
+			glState.currenttextures[glState.currenttmu] = 0;
+		}
+	}
 #endif
 	R_Free( pic );
 #ifdef __3DS__
