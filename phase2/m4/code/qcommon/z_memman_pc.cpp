@@ -1026,9 +1026,10 @@ static int JKLinearReserveForMusic(void)
 	 * from the SD card (s_allowDynamicMusic 0), so the music arena
 	 * is never carved and holding 12 MiB of linear free for it only
 	 * kept MAPGLA/SNDSLOT out. M5B41's log: linear free never fell
-	 * below ~10 MB during the whole load. That spare is moved to the
-	 * main heap instead (build script: linear 45 -> 39 MiB, main
-	 * 99 -> 105 MiB), where M5B41 ran out. */
+	 * below ~10 MB during the whole load. (M5B42 also moved 6 MiB of
+	 * linear to the main heap in the build script; libctru caps the
+	 * main heap at 96 MiB, so that move only lost the linear MiB.
+	 * M5B44 puts linear back at 48 MiB, main at its real 96.) */
 	return 0;
 #else
 	return jkArenaMusic.pBase ? 0 : JK_MUSIC_ARENA_BYTES;

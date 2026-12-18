@@ -1130,12 +1130,23 @@ int  jkaGLTexImageCached(const JkaTexCacheRec *rec, const void *bytes);
 void jkaGLTexReleaseCpuCopy(void);
 }
 typedef char jkTcRecSizeCheck[(sizeof(JkaTexCacheRec) == 60) ? 1 : -1];
-#include <stdio.h>
-#include <sys/stat.h>
 
 #define JK_TC_MAGIC		0x43544B4Au	/* "JKTC" */
 #define JK_TC_VERSION	1
-#define JK_TC_ROOT		"sdmc:/jka/cache"
+#define JK_TC_ROOT		"/jka/cache"	/* SD archive path (M5B44 SDFILE: no "sdmc:" prefix) */
+/* M5B44 SDFILE (source/jk_sdfile.cpp): direct FS-service file I/O.
+ * M5B43 used stdio, which moved the cache through the SD card 1 KiB
+ * at a time (~45 KB/s: 12 s per 512x512 texture). */
+extern "C" {
+void JK_SdMkdir(const char *path);
+int  JK_SdWriteParts(const char *path, const void *const *parts, const unsigned *sizes,
+                     const unsigned *offsets, int count);
+int  JK_SdOpenRead(const char *path, unsigned *handleOut);
+int  JK_SdRead(unsigned handle, unsigned offset, void *dst, unsigned size);
+void JK_SdClose(unsigned handle);
+void JK_SdDelete(const char *path);
+void HLog(const char *fmt, ...);
+}
 
 typedef struct
 {
@@ -1149,8 +1160,15 @@ typedef struct
 
 static cvar_t	*r_texcache = NULL;
 static unsigned	jkTcHits = 0, jkTcMisses = 0, jkTcWrites = 0, jkTcWriteFails = 0, jkTcBad = 0;
-static unsigned	jkTcHitBytes = 0;
+static unsigned	jkTcHitBytes = 0, jkTcWriteBytes = 0;
 static int		jkTcDirsMade = 0;
+/* M5B44 WRITEBUDGET: SD time spent saving the cache this session. If
+ * saving ever costs more than JK_TC_WRITE_BUDGET_MS in one session,
+ * saving stops (reads keep working): a slow card must never turn the
+ * first load into the M5B43 four-minute stall again. */
+#define JK_TC_WRITE_BUDGET_MS	45000u
+static unsigned long long jkTcWriteTicks = 0;
+static int		jkTcWriteStopped = 0;
 
 static unsigned JK_TcHash(const char *s, unsigned h)
 {
@@ -1163,10 +1181,17 @@ static void JK_TcPath(char *out, int outSize, unsigned h)
 	Com_sprintf(out, outSize, JK_TC_ROOT "/t/%02x/%08x.jtc", h >> 24, h);
 }
 
+static unsigned JK_TcMs(unsigned long long ticks)
+{
+	return (unsigned)(ticks / 268111u);	/* SYSCLOCK_ARM11 / 1000 */
+}
+
 static void JK_TcStats(const char *why)
 {
-	Com_Printf("M5B43 TEXCACHE %s hits=%u (%u KB) misses=%u writes=%u writefails=%u bad=%u\n",
-		why, jkTcHits, jkTcHitBytes >> 10, jkTcMisses, jkTcWrites, jkTcWriteFails, jkTcBad);
+	/* "LOADPROF" in the line makes the harness log flush it at once */
+	HLog("M5B44 TEXCACHE LOADPROF %s hits=%u (%u KB) misses=%u writes=%u (%u KB in %u ms) writefails=%u bad=%u stopped=%d",
+		why, jkTcHits, jkTcHitBytes >> 10, jkTcMisses, jkTcWrites, jkTcWriteBytes >> 10,
+		JK_TcMs(jkTcWriteTicks), jkTcWriteFails, jkTcBad, jkTcWriteStopped);
 }
 
 static int JK_TcEnabled(void)
@@ -1193,16 +1218,19 @@ static void JK_TcKey(const char *name, qboolean mipmap, qboolean allowPicmip, qb
 }
 
 /* Reads a cached texture for `name`. Returns malloc'd level-0 bytes (caller
- * frees) and fills *outHdr, or NULL on a miss / bad file. */
-static void *JK_TcRead(const char *name, const jkTexCacheHdr_t *key, jkTexCacheHdr_t *outHdr)
+ * frees) and fills *outHdr, or NULL. *mayWrite says whether a fresh save
+ * may take this slot: yes for no file or a bad file (deleted here), no for
+ * a good file that belongs to another name (hash collision: keep it). */
+static void *JK_TcRead(const char *name, const jkTexCacheHdr_t *key, jkTexCacheHdr_t *outHdr, int *mayWrite)
 {
 	char path[128];
+	unsigned fh = 0;
+	*mayWrite = 1;
 	JK_TcPath(path, sizeof(path), key->keyHash);
-	FILE *f = fopen(path, "rb");
-	if (!f) return NULL;
+	if (!JK_SdOpenRead(path, &fh)) return NULL;
 	void *bytes = NULL;
 	char nameBuf[MAX_QPATH + 1];
-	if (fread(outHdr, sizeof(*outHdr), 1, f) != 1) goto bad;
+	if (!JK_SdRead(fh, 0, outHdr, sizeof(*outHdr))) goto bad;
 	if (outHdr->magic != JK_TC_MAGIC || outHdr->version != JK_TC_VERSION
 		|| outHdr->keyHash != key->keyHash || outHdr->mipmap != key->mipmap
 		|| outHdr->allowPicmip != key->allowPicmip || outHdr->allowTC != key->allowTC
@@ -1210,19 +1238,19 @@ static void *JK_TcRead(const char *name, const jkTexCacheHdr_t *key, jkTexCacheH
 		|| outHdr->nameLen <= 0 || outHdr->nameLen > MAX_QPATH
 		|| outHdr->rec.bytes == 0 || outHdr->rec.bytes > 1024 * 1024)
 		goto bad;
-	if (fread(nameBuf, outHdr->nameLen, 1, f) != 1) goto bad;
+	if (!JK_SdRead(fh, sizeof(*outHdr), nameBuf, outHdr->nameLen)) goto bad;
 	nameBuf[outHdr->nameLen] = 0;
-	if (Q_stricmp(nameBuf, name)) { fclose(f); return NULL; }	/* hash collision: plain miss */
+	if (Q_stricmp(nameBuf, name)) { JK_SdClose(fh); *mayWrite = 0; return NULL; }	/* collision: plain miss */
 	bytes = malloc(outHdr->rec.bytes);
-	if (!bytes) { fclose(f); return NULL; }
-	if (fread(bytes, outHdr->rec.bytes, 1, f) != 1) goto bad;
-	fclose(f);
+	if (!bytes) { JK_SdClose(fh); *mayWrite = 0; return NULL; }
+	if (!JK_SdRead(fh, sizeof(*outHdr) + outHdr->nameLen, bytes, outHdr->rec.bytes)) goto bad;
+	JK_SdClose(fh);
 	return bytes;
 bad:
 	free(bytes);
-	fclose(f);
+	JK_SdClose(fh);
 	jkTcBad++;
-	remove(path);	/* truncated or stale: rebuild it on this load */
+	JK_SdDelete(path);	/* truncated or stale: rebuild it on this load */
 	return NULL;
 }
 
@@ -1231,38 +1259,52 @@ static void JK_TcMkdirs(unsigned h)
 	char d[96];
 	if (!jkTcDirsMade)
 	{
-		mkdir(JK_TC_ROOT, 0777);
-		mkdir(JK_TC_ROOT "/t", 0777);
+		JK_SdMkdir("/jka");
+		JK_SdMkdir(JK_TC_ROOT);
+		JK_SdMkdir(JK_TC_ROOT "/t");
 		jkTcDirsMade = 1;
 	}
 	Com_sprintf(d, sizeof(d), JK_TC_ROOT "/t/%02x", h >> 24);
-	mkdir(d, 0777);
+	JK_SdMkdir(d);
 }
 
+/* One open, four in-order writes, one close: the header with a zero magic,
+ * the name, the bytes, then the magic word. A file cut short by a power-off
+ * has no magic and is deleted on its next read. */
 static void JK_TcWrite(const char *name, jkTexCacheHdr_t *hdr, const void *bytes)
 {
-	char path[128], tmp[136];
+	char path[128];
+	if (jkTcWriteStopped) return;
 	if (hdr->rec.w < 8 || hdr->rec.h < 8) return;	/* the cached path takes >= 8x8 (tiled) only */
+	const unsigned long long t0 = jkProfNow();
 	JK_TcPath(path, sizeof(path), hdr->keyHash);
-	Com_sprintf(tmp, sizeof(tmp), "%s.tmp", path);
-	FILE *f = fopen(tmp, "wb");
-	if (!f)
+	jkTexCacheHdr_t unsealed = *hdr;
+	unsealed.magic = 0;
+	const unsigned magic = hdr->magic;
+	const void *parts[4] = { &unsealed, name, bytes, &magic };
+	const unsigned sizes[4] = { (unsigned)sizeof(unsealed), (unsigned)hdr->nameLen, hdr->rec.bytes, 4u };
+	const unsigned offs[4] = { 0u, (unsigned)sizeof(unsealed), (unsigned)sizeof(unsealed) + (unsigned)hdr->nameLen, 0u };
+	int ok = JK_SdWriteParts(path, parts, sizes, offs, 4);
+	if (!ok)
 	{
 		JK_TcMkdirs(hdr->keyHash);
-		f = fopen(tmp, "wb");
+		ok = JK_SdWriteParts(path, parts, sizes, offs, 4);
 	}
-	if (!f) { if (jkTcWriteFails++ == 0) Com_Printf("M5B43 TEXCACHE cannot write %s - cache off for misses\n", tmp); return; }
-	int ok = fwrite(hdr, sizeof(*hdr), 1, f) == 1
-		&& fwrite(name, hdr->nameLen, 1, f) == 1
-		&& fwrite(bytes, hdr->rec.bytes, 1, f) == 1;
-	ok = (fclose(f) == 0) && ok;
-	if (ok)
+	jkTcWriteTicks += jkProfNow() - t0;
+	if (!ok)
 	{
-		remove(path);
-		ok = rename(tmp, path) == 0;
+		JK_SdDelete(path);
+		if (jkTcWriteFails++ == 0) HLog("M5B44 TEXCACHE LOADPROF cannot write %s - saving stops after 8 failures", path);
+		return;
 	}
-	if (!ok) { remove(tmp); jkTcWriteFails++; return; }
 	jkTcWrites++;
+	jkTcWriteBytes += hdr->rec.bytes;
+	if (jkTcWrites == 1 || (jkTcWrites % 128) == 0) JK_TcStats("saving");
+	if (JK_TcMs(jkTcWriteTicks) > JK_TC_WRITE_BUDGET_MS)
+	{
+		jkTcWriteStopped = 1;
+		JK_TcStats("writebudget-spent-saving-stopped");
+	}
 }
 
 /* R_CreateImage for a cache hit: same image_t bookkeeping, but the GL
@@ -1351,13 +1393,14 @@ image_t	*R_FindImageFile( const char *name, qboolean mipmap, qboolean allowPicmi
 
 #ifdef __3DS__
 	jkTexCacheHdr_t jkTcKey;
+	int jkTcMayWrite = 0;
 	const int jkTcOn = JK_TcEnabled() && name[0] != '*' && name[0] != '$' && strlen(name) < MAX_QPATH;
 	if (jkTcOn)
 	{
 		unsigned long long jkTcT0 = jkProfNow();
 		jkTexCacheHdr_t jkTcHdr;
 		JK_TcKey(name, mipmap, allowPicmip, allowTC, &jkTcKey);
-		void *jkTcBytes = JK_TcRead(name, &jkTcKey, &jkTcHdr);
+		void *jkTcBytes = JK_TcRead(name, &jkTcKey, &jkTcHdr, &jkTcMayWrite);
 		if (jkTcBytes)
 		{
 			image = JK_TcCreateImage(name, &jkTcHdr, jkTcBytes, glWrapClampMode);
@@ -1406,7 +1449,7 @@ image_t	*R_FindImageFile( const char *name, qboolean mipmap, qboolean allowPicmi
 	}
 #endif
 #ifdef __3DS__
-	if (jkTcOn && jkTcWriteFails < 8) jkaGLTexCaptureArm();
+	if (jkTcOn && jkTcMayWrite && !jkTcWriteStopped && jkTcWriteFails < 8) jkaGLTexCaptureArm();
 #endif
 	image = R_CreateImage( ( char * ) name, pic, width, height, GL_RGBA, mipmap, allowPicmip, allowTC, glWrapClampMode );
 #ifdef __3DS__
