@@ -20,3 +20,12 @@ Base: M5B43 (c48975c). Build script: phase2/build-m5-44.sh.
 ## Not done
 - Sound cache, UI player-model load (44.8 s), second core on first load.
 - Not run on hardware or in Azahar.
+
+## Pre-hardware checks (Dec 18, after Nathan asked to make sure loading works)
+- The full game can't run in the cloud: assets0.pk3 and assets1.pk3 (about 1.2 GB) are over the Drive connector's 10 MB download limit.
+- Azahar was built from source here (Qt frontend under Xvfb).
+- phase2/tests/m5b44-sdcache: a test app linking the real m4/source/jk_sdfile.cpp, driving the same write/read/seal protocol as tr_image.cpp, packaged with the game's 178 MB rsf. Result in azahar-result.log: 17 checks pass. The one "fail" is the test's own threshold (linear free 46.5 MiB after the test's framebuffers, against 47).
+  Covered: 178 MB mode, 96+48 heaps, a 90 MiB main allocation, first write into a missing folder, 4 KB to 1 MB files from both heaps, a cut-short file rejected and deleted, an old-version file rejected, 3000 reads and 1500 misses with no handle leak, 400 files in a row, stdio log alongside.
+- The real M5B44 CIA in Azahar with no game data: boots, zone and arenas initialise, commit 177.3 of 178 MiB with main=96 linear=48, and it exits cleanly on "Couldn't load default.cfg" (no data present), as expected.
+- JK_TC_VERSION bumped to 2 so files M5B43 wrote through stdio are rebuilt rather than trusted.
+- Only hardware can show: real SD write speed, the cache-hit path with real textures, and memory during the level load past the yavin1 cutscene.

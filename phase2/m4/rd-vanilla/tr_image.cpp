@@ -1132,7 +1132,7 @@ void jkaGLTexReleaseCpuCopy(void);
 typedef char jkTcRecSizeCheck[(sizeof(JkaTexCacheRec) == 60) ? 1 : -1];
 
 #define JK_TC_MAGIC		0x43544B4Au	/* "JKTC" */
-#define JK_TC_VERSION	1
+#define JK_TC_VERSION	2	/* M5B44: 2 (M5B43 files written through stdio are rebuilt) */
 #define JK_TC_ROOT		"/jka/cache"	/* SD archive path (M5B44 SDFILE: no "sdmc:" prefix) */
 /* M5B44 SDFILE (source/jk_sdfile.cpp): direct FS-service file I/O.
  * M5B43 used stdio, which moved the cache through the SD card 1 KiB
