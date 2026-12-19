@@ -54,6 +54,13 @@
  * minutes). The witness now fires from inside the load, at
  * CM's disk-image claim on the BSP slot — the first
  * allocation a starting load provably makes. */
+/* JK M5B45: the in-game A/B windows (async FrameBegin and r_lodbias /
+ * r_lodscale cycled every 10 s) are off in normal builds. Changing the
+ * archived r_lodbias every window made the engine rewrite openjk_sp.cfg
+ * to the SD card every 10 s during play (M5B44 log). */
+#ifndef JK_INGAME_AB
+#define JK_INGAME_AB 0
+#endif
 #include "../source/jk_loadprof.h" /* M5B37 LOADPROF */
 #include <3ds.h>
 #include <stdio.h>
@@ -687,6 +694,7 @@ void M4_RunClient(void) {
 					 * ghoul2-crowd-research r_lodbias arms per
 					 * window via cvar preseed (defaults unchanged
 					 * outside the in-game A/B windows). */
+#if JK_INGAME_AB
 					s_asyncCur = (s_bundleWin % 2 == 1) ? 1 : 0;
 					jkaGLDebugSetFrameBeginAsync(s_asyncCur);
 					{ static const int armBias[4] = { 0, 1, 0, 1 };
@@ -696,6 +704,7 @@ void M4_RunClient(void) {
 					  snprintf(cmd, sizeof(cmd), "set r_lodbias %d\nset r_lodscale %d\n", armBias[arm], armScale[arm]);
 					  Cbuf_AddText(cmd); Cbuf_Execute();
 					  HLog("M5B19 PRESEED win=%u async=%d lodarm=%d (r_lodbias=%d r_lodscale=%d for the next window)", s_bundleWin, s_asyncCur, arm, armBias[arm], armScale[arm]); }
+#endif /* JK_INGAME_AB */
 				}
 			}
 		}

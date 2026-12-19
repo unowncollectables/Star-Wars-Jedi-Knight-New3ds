@@ -30,7 +30,12 @@ ARCH	:=	-march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
 # is where the macro is consumed). Harness builds never define it,
 # so the layer's default (0) keeps them bit-unaffected.
 M4DEFS	:=	-D__3DS__ -DFINAL_BUILD -DRENDERER -D_JK2EXE -DJKA_GL_FLIP_UPLOAD_ROWS=1 -include $(TOPDIR)/source/m4_prefix.h
-CFLAGS	:=	-g -Wall -O2 -mword-relocations -ffunction-sections -fno-short-enums $(ARCH) $(INCLUDE) $(M4DEFS)
+# M5B45: -fsigned-char. OpenJK is written and tested on x86, where plain
+# char is signed; on ARM it is unsigned, so code like
+# "char mBoltNum = -1; ... if (mBoltNum == -1)" silently never matches.
+# M5B44 crashed (data abort) right after the yavin1 intro for exactly that
+# reason in CFxScheduler::AddScheduledEffects.
+CFLAGS	:=	-g -Wall -O2 -mword-relocations -ffunction-sections -fno-short-enums -fsigned-char $(ARCH) $(INCLUDE) $(M4DEFS)
 # Engine TUs build WITH exceptions (stock Com_Error throws int through
 # Com_Init/Com_Frame). Renderer TUs (rd-vanilla/rd-common) and the
 # error bridge's renderer side build -fno-exceptions -fno-rtti via

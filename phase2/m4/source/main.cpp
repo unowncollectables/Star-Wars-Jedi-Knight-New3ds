@@ -136,6 +136,7 @@ static volatile bool g_workerDone = false;
  * the heap-split arithmetic in m5-2-impl.md stands on — on
  * hardware it settles what the real grant admits; in Azahar it
  * shows what the emulator's memory model charges. */
+extern "C" void JK_SdSpeedProbe(void);	/* M5B45 SDPROBE (jk_sdfile.cpp) */
 static void JKLogCommit(const char *when) {
 	Handle resLimit = 0;
 	if (R_SUCCEEDED(svcGetResourceLimit(&resLimit, CUR_PROCESS_HANDLE))) {
@@ -261,6 +262,7 @@ static void WorkerMain(void *arg) {
 	}
 
 	JKLogCommit("at boot (pre-client)");
+	JK_SdSpeedProbe();	/* M5B45 SDPROBE */
 
 	/* M5B7 Item 1: probe the cores BEFORE the client starts —
 	 * the renderer's skin worker picks its core from these

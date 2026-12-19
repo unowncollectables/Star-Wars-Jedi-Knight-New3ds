@@ -90,3 +90,36 @@ void JK_SdDelete(const char *path)
 }
 
 } /* extern "C" */
+
+/* M5B45 SDPROBE: one 128 KB write and read at boot, timed, so the log
+ * shows this SD card's real speed through the FS service (M5B44's cache
+ * saves ran at ~55 KB/s on Nate's console). Costs ~2 s on a card that
+ * slow, a few ms on a normal one. */
+extern "C" void HLog(const char *fmt, ...);
+extern "C" void JK_SdSpeedProbe(void)
+{
+	const unsigned n = 128u * 1024u;
+	unsigned char *buf = (unsigned char *)malloc(n);
+	if (!buf || !JK_SdArch()) { free(buf); HLog("M5B45 SDPROBE skipped (no buffer or no SD archive)"); return; }
+	for (unsigned i = 0; i < n; i++) buf[i] = (unsigned char)(i * 31u + 7u);
+	JK_SdMkdir("/jka");
+	const char *path = "/jka/sdprobe.bin";
+	JK_SdDelete(path);
+	const void *parts[1] = { buf };
+	const unsigned sizes[1] = { n };
+	const unsigned offs[1] = { 0 };
+	u64 t0 = svcGetSystemTick();
+	int w = JK_SdWriteParts(path, parts, sizes, offs, 1);
+	u64 t1 = svcGetSystemTick();
+	memset(buf, 0, n);
+	unsigned h = 0; int r = 0;
+	if (w && JK_SdOpenRead(path, &h)) { r = JK_SdRead(h, 0, buf, n); JK_SdClose(h); }
+	u64 t2 = svcGetSystemTick();
+	int same = 1;
+	for (unsigned i = 0; i < n && same; i++) same = buf[i] == (unsigned char)(i * 31u + 7u);
+	JK_SdDelete(path);
+	const unsigned wms = (unsigned)((t1 - t0) / 268111u), rms = (unsigned)((t2 - t1) / 268111u);
+	HLog("M5B45 SDPROBE LOADPROF write 128 KB ok=%d in %u ms (%u KB/s), read ok=%d same=%d in %u ms (%u KB/s)",
+	     w, wms, wms ? 128000u / wms : 0u, r, same, rms, rms ? 128000u / rms : 0u);
+	free(buf);
+}

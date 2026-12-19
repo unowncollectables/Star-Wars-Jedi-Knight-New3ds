@@ -1197,7 +1197,9 @@ static void JK_TcStats(const char *why)
 static int JK_TcEnabled(void)
 {
 	if (!r_texcache)
-		r_texcache = ri.Cvar_Get("r_texcache", "1", CVAR_ARCHIVE);
+		r_texcache = ri.Cvar_Get("r_texcache_on", "0", 0);	/* M5B45: off. Nate's SD card took ~55 KB/s for cache saves even with direct
+		                                                         * FS writes (M5B44: 2.5 MB in 47 s), so a full cache would cost half an hour
+		                                                         * of saving. New name so the old archived r_texcache 1 doesn't turn it on. */
 	return r_texcache && r_texcache->integer;
 }
 
