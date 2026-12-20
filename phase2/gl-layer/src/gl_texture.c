@@ -1882,7 +1882,17 @@ void jkaGLBindTexture(GLenum target, GLuint texture)
 {
     JkaTex *t;
     if (target != GL_TEXTURE_2D)
-    { jkaSetError(GL_INVALID_ENUM); jkaGL_Log("jkaGL: BindTexture unsupported target 0x%x", target); return; }
+    {
+        /* JK M5B48: the renderer's glow setup binds GL_TEXTURE_RECTANGLE_ARB
+         * (0x84F5) although the layer never advertises it. That bind is a
+         * no-op here, and it no longer leaves GL_INVALID_ENUM pending: the
+         * next Upload32 GL_CheckErrors would make it fatal when nothing
+         * else had read the error first (seen loading a map straight from
+         * boot in Azahar). Other targets still raise the error. */
+        if (target != 0x84F5) jkaSetError(GL_INVALID_ENUM);
+        jkaGL_Log("jkaGL: BindTexture unsupported target 0x%x", target);
+        return;
+    }
     if (texture != 0)
     {
         t = texFind(texture, 1);

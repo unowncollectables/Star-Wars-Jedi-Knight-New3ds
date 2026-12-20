@@ -1726,6 +1726,18 @@ void R_CreateBuiltinImages( void ) {
 	tr.screenImage = R_CreateImage("*screen", (byte *)data, 8, 8, GL_RGBA, qfalse, qfalse, qfalse, GL_REPEAT );
 
 
+#ifdef __3DS__
+	/* JK M5B48: no dynamic glow on this GL (rectangle textures are not
+	 * offered; g_bDynamicGlowSupported stays false), so the three glow
+	 * images are not created. Creating them left GL_INVALID_ENUM pending
+	 * for the next texture upload's GL_CheckErrors. The numbers are still
+	 * reserved so texture numbering matches the earlier builds. */
+	tr.screenGlow = 1024 + giTextureBindNum++;
+	tr.sceneImage = 1024 + giTextureBindNum++;
+	tr.blurImage = 1024 + giTextureBindNum++;
+	if (0)
+	{
+#endif
 	// Create the scene glow image. - AReis
 	tr.screenGlow = 1024 + giTextureBindNum++;
 	qglDisable( GL_TEXTURE_2D );
@@ -1763,6 +1775,9 @@ void R_CreateBuiltinImages( void ) {
 	qglTexParameteri( GL_TEXTURE_RECTANGLE_ARB, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE );
 	qglTexParameteri( GL_TEXTURE_RECTANGLE_ARB, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE );
 	qglDisable( GL_TEXTURE_RECTANGLE_ARB );
+#ifdef __3DS__
+	}
+#endif
 	qglEnable( GL_TEXTURE_2D );
 
 

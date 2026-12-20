@@ -1365,6 +1365,8 @@ void R_LoadEntities( lump_t *l, world_t &worldData ) {
  * around the read; z_memman_pc.cpp claims the slot only
  * for a hinted request. Defined in code/qcommon/
  * z_memman_pc.cpp. */
+extern "C" void *JK_BspSplitLoad(const char *name, int *pLen, unsigned *pChecksum);	/* JK M5B47 */
+extern "C" void JK_BspSplitFree(void *hdr);
 extern void JK_BSP_HintBegin( void );
 extern void JK_BSP_HintEnd( void );
 
@@ -1379,6 +1381,9 @@ void RE_LoadWorldMap_Actual( const char *name, world_t &worldData, int index ) {
 	dheader_t	*header;
 	byte		*buffer = NULL;
 	qboolean	loadedSubBSP = qfalse;
+#ifdef __3DS__
+	qboolean	bJkOwnSplit = qfalse;	/* JK M5B47 BSPSPLIT: this function's own piecewise read */
+#endif
 
 	if ( tr.worldMapLoaded && !index ) {
 		Com_Error( ERR_DROP, "ERROR: attempted to redundantly load world map\n" );
@@ -1440,9 +1445,16 @@ void RE_LoadWorldMap_Actual( const char *name, world_t &worldData, int index ) {
 		 * image path above never reaches here, and the
 		 * FS_FreeFile at the end of this function releases
 		 * the slot. */
+#ifdef __3DS__
+		/* JK M5B47 BSPSPLIT: piecewise read, as CM does (no
+		 * file-sized block; see source/jk_bspsplit.cpp). */
+		buffer = (byte *)JK_BspSplitLoad( name, NULL, NULL );
+		bJkOwnSplit = qtrue;
+#else
 		JK_BSP_HintBegin();
 		ri.FS_ReadFile( name, (void **)&buffer );
 		JK_BSP_HintEnd();
+#endif
 		if ( !buffer ) {
 			Com_Error (ERR_DROP, "RE_LoadWorldMap: %s not found", name);
 		}
@@ -1519,6 +1531,9 @@ void RE_LoadWorldMap_Actual( const char *name, world_t &worldData, int index ) {
 	}
 	else
 	{
+#ifdef __3DS__
+		if ( bJkOwnSplit ) JK_BspSplitFree( buffer ); else
+#endif
 		ri.FS_FreeFile( buffer );
 	}
 }
