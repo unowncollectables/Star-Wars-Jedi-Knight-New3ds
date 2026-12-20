@@ -2008,6 +2008,15 @@ static void JKBSPSlot_Release(zoneHeader_t *pMemory)
 {
 	Com_Printf("M5B19 BSPSLOT release size=%d\n", pMemory->iSize);
 	jkBspSlotBlock = NULL;
+	if (jkBspSlotLinear)
+	{
+		/* JK M5B47: a backing borrowed from the linear heap
+		 * (M5B46 BSPGROW) goes straight back to the textures
+		 * once the map image is done with; only a main-heap
+		 * backing is retained (M5B33). */
+		Com_Printf("M5B47 BSPSLOT linear backing %d bytes returned at release\n", jkBspSlotBacking);
+		JKBSPSlot_FreeBacking();
+	}
 	/* JK M5B18 SS2 (superseded by M5B33, below): the backing
 	 * returned to the pool at release — it did not sit idle
 	 * through the load. The M5B18 gate's first run convicted

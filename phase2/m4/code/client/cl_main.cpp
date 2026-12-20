@@ -146,6 +146,26 @@ void CL_FlushMemory( void ) {
 
 	// clear sounds (moved higher up within this func to avoid the odd sound stutter)
 	S_DisableSounds();
+#ifdef __3DS__
+	/* JK M5B47 SNDFLUSH: drop the previous level's sounds before
+	 * the next level loads, not after it. Stock JKA frees them only
+	 * once the new level has finished loading, so on 3DS both
+	 * levels' sounds share the 96 MB main heap through the load.
+	 * M5B45 entered yavin1b with 16.9 MB of yavin1 sounds in 421
+	 * pieces across the heap; the new map's 10.5 MB file found no
+	 * hole and the load died. Sounds the new level uses load again
+	 * as it registers them (on demand if played). The level number
+	 * has already moved on (RegisterMedia_LevelLoadBegin runs first
+	 * in SV_SpawnServer), so everything loaded so far counts as
+	 * old. */
+	{
+		extern qboolean SND_RegisterAudio_LevelLoadEnd(qboolean bDeleteEverythingNotUsedThisLevel);
+		const int iBefore = Z_MemSize(TAG_SND_RAWDATA) + Z_MemSize(TAG_SND_MP3STREAMHDR);
+		SND_RegisterAudio_LevelLoadEnd(qtrue);
+		const int iAfter = Z_MemSize(TAG_SND_RAWDATA) + Z_MemSize(TAG_SND_MP3STREAMHDR);
+		Com_Printf("M5B47 SNDFLUSH at map load: sound memory %d -> %d bytes\n", iBefore, iAfter);
+	}
+#endif
 
 	// unload the old VM
 	CL_ShutdownCGame();
