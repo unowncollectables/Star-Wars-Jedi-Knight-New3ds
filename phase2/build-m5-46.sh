@@ -1,0 +1,123 @@
+# Builds the JK M5B46 SHIP build (tag M5B46) on the base tree.
+# M5B46 = M5B43 whole (see build-m5-43.sh, build-m5-42.sh) + fixes from
+# Nate's M5B43 hardware log (Dec 17):
+#   SDFILE: the texture cache reads and writes through the FS service
+#   directly (source/jk_sdfile.cpp): one open, a few whole writes, one
+#   close. M5B43's stdio path moved the SD card 1 KiB at a time
+#   (~45 KB/s, 12 s per 512x512 texture), so the menu load ran 4+ min
+#   on a screen parked at 72% and the run was ended there.
+#   WRITEBUDGET: saving stops for the session after 45 s of SD time.
+#   Cache files are sealed by a last 4-byte magic write (no .tmp/rename).
+#   HEAPFIX: libctru caps the main heap at 96 MiB (HEAP_AREA_SIZE), so
+#   M5B41's main 99 and M5B42's main 105 were silently 96 and the linear
+#   MiB they gave up were simply lost (M5B43 log: main=96 linear=39).
+#   Linear goes back to 48 MiB (+9 MiB of texture room vs M5B43, +3 vs
+#   M5B41); main is declared at its real 96.
+#   VER 50176 = 49.0.0. SD unchanged; sdmc:/jka/cache may be deleted.
+set -e
+cd "$(dirname "$0")"
+export DEVKITPRO=${DEVKITPRO:-/opt/devkitpro}
+export DEVKITARM=$DEVKITPRO/devkitARM
+export PATH=$DEVKITARM/bin:$DEVKITPRO/tools/bin:$PATH
+MAKEROM=${MAKEROM:-$HOME/workspace/sam-3ds-port/tools/project_ctr/makerom/bin/makerom}
+OJ=$HOME/workspace/research_notes/jedi-knight-deep/round2/downloads/OpenJK
+OUT=$HOME/workspace/jedi-knight-3ds-port/builds
+mkdir -p "$OUT" dist
+
+VARIANT=${VARIANT:-ship}
+LAYEREXTRA=''
+case "$VARIANT" in
+  previewclip) LAYEREXTRA='-DJK_GATE_PREVIEWCLIP' ;;
+esac
+
+echo "=== gl-layer (JKA_GL_FLIP_UPLOAD_ROWS=1 $LAYEREXTRA) ==="
+make -C gl-layer clean >/dev/null
+make -C gl-layer -j2 JKA_GL_EXTRA_CFLAGS="-DJKA_GL_FLIP_UPLOAD_ROWS=1 $LAYEREXTRA"
+
+echo "=== m4 tree links (upstream dirs/files the engine includes) ==="
+M4=m4
+mkdir -p $M4/code/client $M4/code/qcommon $M4/code/server $M4/code/ui $M4/code/game $M4/code/ghoul2 $M4/code/mp3code $M4/code/cgame $M4/code/icarus $M4/code/Ratl $M4/code/Ravl $M4/code/Rufl $M4/sharedsys $M4/sharedq $M4/safeq $M4/minizip $M4/generated/qcommon
+link() { [ -e "$2" ] || [ -L "$2" ] || ln -s "$1" "$2"; }
+for f in $OJ/code/client/*; do b=$(basename $f); [ "$b" = cl_main.cpp ] || [ "$b" = cl_cgame.cpp ] || link $f $M4/code/client/$b; done
+for f in $OJ/code/qcommon/*; do b=$(basename $f); [ "$b" = common.cpp ] || [ "$b" = hstring.cpp ] || [ "$b" = files.cpp ] || [ "$b" = ojk_saved_game.cpp ] || link $f $M4/code/qcommon/$b; done
+link $OJ/code/qcommon/safe $M4/code/qcommon/safe
+for f in $OJ/code/server/*; do b=$(basename $f); [ "$b" = sv_main.cpp ] || [ "$b" = sv_world.cpp ] || link $f $M4/code/server/$b; done
+for f in $OJ/code/ui/*; do link $f $M4/code/ui/$(basename $f); done
+for f in $OJ/code/game/*.h $OJ/code/game/*.cpp; do b=$(basename $f); [ "$b" = g_vehicleLoad.cpp ] || link $f $M4/code/game/$b; done
+for f in $OJ/code/ghoul2/*; do link $f $M4/code/ghoul2/$(basename $f); done
+for f in $OJ/code/mp3code/*; do link $f $M4/code/mp3code/$(basename $f); done
+for f in $OJ/code/cgame/*; do b=$(basename $f); [ "$b" = FxSystem.cpp ] || link $f $M4/code/cgame/$b; done
+[ -L $M4/code/game/g_headers.h ] && rm $M4/code/game/g_headers.h
+[ -e $M4/code/game/g_headers.h ] || cp $OJ/codeJK2/game/g_headers.h $M4/code/game/g_headers.h
+for f in $OJ/code/icarus/*; do link $f $M4/code/icarus/$(basename $f); done
+for f in $OJ/code/Ratl/*; do link $f $M4/code/Ratl/$(basename $f); done
+for f in $OJ/code/Ravl/*; do link $f $M4/code/Ravl/$(basename $f); done
+for f in $OJ/code/Rufl/*; do link $f $M4/code/Rufl/$(basename $f); done
+link $OJ/code/shared $M4/code/shared
+if [ -L $M4/rd-common ]; then rm $M4/rd-common; fi
+mkdir -p $M4/rd-common
+for f in $OJ/code/rd-common/*; do b=$(basename $f); [ "$b" = tr_image_png.cpp ] || link $f $M4/rd-common/$b; done
+[ -f $M4/rd-common/tr_image_png.cpp ] || { echo "MISSING vendored rd-common/tr_image_png.cpp (JK M5 rung 2)"; exit 1; }
+for v in rd-common/tr_image_jpg.cpp rd-common/tr_image_tga.cpp code/client/snd_mem.cpp; do [ -f $M4/$v ] && [ ! -L $M4/$v ] || { echo "$v must be the vendored M5B42+ copy"; exit 1; }; done
+grep -q 'jkaGLTexImageCached' gl-layer/src/gl_texture.c || { echo "gl-layer lacks the M5B43 TEXCACHE entry points"; exit 1; }
+grep -q 'JK_SdWriteParts' $M4/source/jk_sdfile.cpp || { echo "m4 lacks the M5B46 SDFILE helpers"; exit 1; }
+grep -q 'JK_SdWriteParts' $M4/rd-vanilla/tr_image.cpp || { echo "tr_image.cpp lacks the M5B46 SDFILE cache I/O"; exit 1; }
+grep -q 'wrap=jpeg_get_small' $M4/Makefile || { echo "Makefile lacks the M5B42 JPEGZONE --wrap flags"; exit 1; }
+grep -q 'fsigned-char' $M4/Makefile || { echo "Makefile lacks the M5B46 -fsigned-char fix"; exit 1; }
+grep -q 'JK M5B45: never index cg_entities' $M4/code/cgame/FxScheduler.cpp || { echo "FxScheduler.cpp lacks the M5B46 guard"; exit 1; }
+grep -q 'M5B46 BSPGROW' $M4/code/qcommon/z_memman_pc.cpp || { echo "z_memman_pc.cpp lacks the M5B46 fixes"; exit 1; }
+if [ -L $M4/rd-vanilla ]; then rm $M4/rd-vanilla; fi
+mkdir -p $M4/rd-vanilla
+for f in $PWD/m2/rd-vanilla/*; do b=$(basename $f); case "$b" in tr_image.cpp|tr_model.cpp) : ;; *) link $f $M4/rd-vanilla/$b;; esac; done
+[ -f $M4/rd-vanilla/tr_image.cpp ] || { echo "MISSING vendored rd-vanilla/tr_image.cpp (JK M5 rung 2)"; exit 1; }
+[ -f $M4/rd-vanilla/tr_model.cpp ] || { echo "MISSING vendored rd-vanilla/tr_model.cpp (JK M5 rung 2)"; exit 1; }
+link $OJ/shared/sys/sys_event.cpp $M4/sharedsys/sys_event.cpp
+link $OJ/shared/sys/con_log.cpp $M4/sharedsys/con_log.cpp
+link $OJ/shared/sys/snapvector.cpp $M4/sharedsys/snapvector.cpp
+link $OJ/shared/qcommon/q_math.c $M4/sharedq/q_math.c
+link $OJ/shared/qcommon/q_string.c $M4/sharedq/q_string.c
+link $OJ/shared/qcommon/q_color.c $M4/sharedq/q_color.c
+link $OJ/shared/qcommon/safe/string.cpp $M4/safeq/string.cpp
+link $OJ/shared/qcommon/safe/files.cpp $M4/safeq/ojk_safe_files.cpp
+for f in $OJ/shared/qcommon/safe/*.h; do link $f $M4/safeq/$(basename $f); done
+link $OJ/lib/minizip/ioapi.c $M4/minizip/ioapi.c
+link $OJ/lib/minizip/unzip.c $M4/minizip/unzip.c
+[ -L $M4/minizip/unzip.c ] && { echo "unzip.c must be the vendored M5B41 copy"; exit 1; }
+[ -f $M4/generated/qcommon/q_version.h ] || printf '/* generated stand-in for the cmake-configured q_version.h (M4 build) */\n#ifndef Q_VERSION_H\n#define Q_VERSION_H\n#define GIT_TAG "vUNKNOWN-m4"\n#endif\n' > $M4/generated/qcommon/q_version.h
+[ -f $M4/icon.png ] || [ ! -f m2/icon.png ] || cp m2/icon.png $M4/icon.png
+
+# TAG and VER are the single source of truth — the
+# -DBUILD_TAG define (which drives the log filename, the log
+# header and the bottom-screen status) and the makerom -ver
+# stamp both derive from these two lines, so they can never
+# drift apart. VER is the MAJOR-field stamp: 20.0.0 = 20 << 10.
+TAG=M5B46
+VER=52224
+M5BOOTDEF=''
+JKZDEF=''
+JKWITDEF=''
+JKBTMDEF=''
+JKUIDEF=''
+case "$VARIANT" in
+  ship)     JKWITDEF='-DJK_WITNESS=0' ;;
+  splitoff) TAG=M5B46S; M5BOOTDEF='-DJK_GATE_SPLIT_OFF' ;;
+  census)   TAG=M5B46C; M5BOOTDEF='-DJK_GATE_CENSUS' ;;
+  previewclip) TAG=M5B46PV ;;
+  arenachurn) TAG=M5B46G; JKZDEF='-DJK_GATE_ARENACHURN' ;;
+  btmframe) TAG=M5B46F; JKBTMDEF='-DJK_GATE_BTM_EVERYFRAME' ;;
+  uiprobe) TAG=M5B46U; JKUIDEF='-DJK_GATE_UIPROBE' ;;
+  *) echo "unknown VARIANT=$VARIANT (ship|splitoff|census|previewclip|arenachurn|btmframe|uiprobe)"; exit 2 ;;
+esac
+tag=$TAG
+JKMAINDEF="-DBUILD_TAG=\\\"$TAG\\\" -DJK_CTRU_LINEAR_HEAP_MB=48 -DJK_CTRU_MAIN_HEAP_MB=96"
+dir=m4 target=jka3ds_m5b1
+echo "=== $tag ($dir, rung 19 $VARIANT) ==="
+make -C "$dir" clean >/dev/null 2>&1 || true
+make -C "$dir" -j2 JKMAINDEF="$JKMAINDEF" JKZDEF="$JKZDEF" M5BOOTDEF="$M5BOOTDEF" JKWITDEF="$JKWITDEF" JKBTMDEF="$JKBTMDEF" JKUIDEF="$JKUIDEF"
+cp "$dir/$target.3dsx" "$OUT/jka3ds-$tag.3dsx"
+cp "$dir/$target.elf" dist/$tag.elf
+cp "$HOME/workspace/programme-support/icons/smdh/jk.icn" dist/$tag.icn
+echo "icon: dist/$tag.icn = programme-support/icons/smdh/jk.icn (md5 $(md5sum dist/$tag.icn | cut -d' ' -f1))"
+"$MAKEROM" -f cia -o "$OUT/jka3ds-$tag.cia" -elf dist/$tag.elf -rsf "$dir/jka-178.rsf" -icon dist/$tag.icn -target t -ver $VER
+echo "built: $OUT/jka3ds-$tag.cia + .3dsx"
+ls -la "$OUT"

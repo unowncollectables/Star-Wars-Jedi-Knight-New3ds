@@ -1719,13 +1719,34 @@ static void JKArena_Free(JKArena_t *a, zoneHeader_t *pMemory)
  * extent ceiling under this scope, the remaining
  * answers are structural (extent re-price / the
  * hardware read), not another scope iteration. */
+/* JK M5B46 LINSPILL (see the Z_Malloc recovermem branch). */
+#define JK_LINSPILL_MIN		(256 * 1024)
+#define JK_LINSPILL_RESERVE	(3u * 1024u * 1024u)
+static int jkLinSpillServes = 0, jkLinSpillBytes = 0;
+extern "C" u32 __ctru_linear_heap;
+extern "C" u32 __ctru_linear_heap_size;
+static inline int JK_LinSpillOwns(const void *p)
+{
+	const u32 a = (u32)p;
+	return a >= __ctru_linear_heap && a < __ctru_linear_heap + __ctru_linear_heap_size;
+}
 #define JK_BSP_SLOT_BYTES	(18 * 1024 * 1024)
+#define JK_BSP_LINEAR_RESERVE	(20u * 1024u * 1024u)	/* JK M5B46: linear left for the level's textures */
 #define JK_BSP_HINT_MIN		(256 * 1024)
 #define JK_BSP_TAKE_QUANTUM	(256 * 1024)
 
 static unsigned char *jkBspSlotBase = NULL;
 static int            jkBspSlotBacking = 0;	/* current take in bytes (0 = no backing) */
 static int            jkBspSlotFailedTake = 0;	/* take size whose malloc last failed (0 = none) */
+static int            jkBspSlotLinear = 0;	/* JK M5B46: backing came from the linear heap (linearFree it) */
+static void JKBSPSlot_FreeBacking(void)
+{
+	if (!jkBspSlotBase) return;
+	if (jkBspSlotLinear) linearFree(jkBspSlotBase); else free(jkBspSlotBase);
+	jkBspSlotBase = NULL;
+	jkBspSlotBacking = 0;
+	jkBspSlotLinear = 0;
+}
 static int            jkBspBoundaryCensusDone = 0;
 static zoneHeader_t  *jkBspSlotBlock = NULL;	/* non-NULL while a read holds the slot */
 static int            jkBspSlotHint = 0;		/* raised by tr_bsp around its FS_ReadFile */
@@ -1837,6 +1858,47 @@ static int JKBSPSlot_EnsureBacking(int iNeed, int iSize, const char *psClaimant)
 		return 0;
 	}
 	unsigned char *pNew = (unsigned char *)malloc(iTake);
+	int iNewLinear = 0;
+	if (!pNew)
+	{
+		/* JK M5B46 BSPGROW: M5B45 died entering yavin1b because
+		 * yavin1b's 10,959,860 B map could not grow the 8 MiB
+		 * backing (no 10.5 MiB hole in the main heap while the old
+		 * backing was still held), so the map landed in the hunk
+		 * region and starved the world load. Now: let go of the
+		 * old backing first and retry the main heap; then try the
+		 * linear heap (free there between levels: 38 MB at that
+		 * moment), keeping a texture reserve; else restore the old
+		 * backing as before. */
+		const int iOld = jkBspSlotBacking;
+		const int iOldLinear = jkBspSlotLinear;
+		if (jkBspSlotBase)
+		{
+			JKBSPSlot_FreeBacking();
+			pNew = (unsigned char *)malloc(iTake);
+		}
+		if (!pNew && linearSpaceFree() >= (u32)iTake + JK_BSP_LINEAR_RESERVE)
+		{
+			pNew = (unsigned char *)linearAlloc(iTake);
+			iNewLinear = pNew ? 1 : 0;
+		}
+		if (pNew)
+		{
+			Com_Printf("M5B46 BSPGROW take %d bytes from the %s heap (old backing %d released first, linear free now %u)\n",
+				iTake, iNewLinear ? "linear" : "main", iOld, (unsigned)linearSpaceFree());
+			jkBspSlotBase = pNew;
+			jkBspSlotBacking = iTake;
+			jkBspSlotLinear = iNewLinear;
+			jkBspSlotFailedTake = 0;
+			return 1;
+		}
+		if (iOld && !jkBspSlotBase)
+		{
+			jkBspSlotBase = (unsigned char *)(iOldLinear ? linearAlloc(iOld) : malloc(iOld));
+			if (jkBspSlotBase) { jkBspSlotBacking = iOld; jkBspSlotLinear = iOldLinear; }
+			Com_Printf("M5B46 BSPGROW failed in both heaps - old backing %s\n", jkBspSlotBase ? "restored" : "lost");
+		}
+	}
 	if (!pNew)
 	{
 		jkBspSlotFailedTake = iTake;
@@ -1853,7 +1915,7 @@ static int JKBSPSlot_EnsureBacking(int iNeed, int iSize, const char *psClaimant)
 	if (jkBspSlotBase)
 	{
 		Com_Printf("M5B19 BSPSLOT backing grown %d -> %d bytes at claim size=%d (%s)\n", jkBspSlotBacking, iTake, iSize, psClaimant);
-		free(jkBspSlotBase);
+		JKBSPSlot_FreeBacking();
 	}
 	else
 	{
@@ -3619,9 +3681,26 @@ void *Z_Malloc(int iSize, memtag_t eTag, qboolean bZeroit, int /*unusedAlign*/)
 	}
 	while (pMemory == NULL)
 	{
+#ifndef __3DS__
 		if (gbMemFreeupOccured)
 		{
 			Sys_Sleep(1000);	// sleep for a second, so Windows has a chance to shuffle mem to de-swiss-cheese it
+		}
+#endif	/* JK M5B46: no Windows heap to settle here; each retry used to cost a full second of load time */
+		/* JK M5B46 HUNKRETRY: the hunk region was only tried once,
+		 * before this loop. The cache dumps below free hunk blocks,
+		 * so retry the region after each one. M5B45's yavin1b death
+		 * left the region with a 6.77 MB hole for a 5.31 MB request
+		 * that only ever went back to the main heap. */
+		if (gbMemFreeupOccured && eTag == TAG_HUNKALLOC)
+		{
+			pMemory = JKArena_Alloc(&jkArenaHunk, iSize, iRealSize, bZeroit);
+			if (pMemory)
+			{
+				jkHunkServes++;
+				Com_Printf("M5B46 HUNKRETRY serve size=%d after a cache dump (live=%d)\n", iSize, jkArenaHunk.iLivePayload);
+				break;
+			}
 		}
 
 		if (bZeroit) {
@@ -3710,6 +3789,28 @@ void *Z_Malloc(int iSize, memtag_t eTag, qboolean bZeroit, int /*unusedAlign*/)
 			// sigh, dunno what else to try, I guess we'll have to give up and report this as an out-of-mem error...
 			//
 			// findlabel:  "recovermem"
+
+			/* JK M5B46 LINSPILL: last resort before giving up - serve
+			 * the block from the linear heap, which the CPU can use
+			 * like any other RAM. Texture memory pays for it, so a
+			 * reserve stays untouched; a texture that then misses is
+			 * skipped (white), which beats quitting the game. M5B45
+			 * died here entering yavin1b (5,314,600 B TAG_HUNKALLOC)
+			 * with 16.6 MB of linear free. Zone_FreeBlock returns
+			 * these by address (JK_LinSpillOwns). */
+			if (iRealSize >= JK_LINSPILL_MIN && linearSpaceFree() >= (u32)iRealSize + JK_LINSPILL_RESERVE)
+			{
+				pMemory = (zoneHeader_t *)linearAlloc(iRealSize);
+				if (pMemory)
+				{
+					if (bZeroit) memset(pMemory, 0, iRealSize);
+					jkLinSpillServes++;
+					jkLinSpillBytes += iRealSize;
+					Com_Printf("M5B46 LINSPILL serve size=%d tag=%s linearfree=%u serves=%d bytes=%d\n",
+						iSize, psTagStrings[eTag], (unsigned)linearSpaceFree(), jkLinSpillServes, jkLinSpillBytes);
+					break;
+				}
+			}
 
 			/* M5B40 PNGSOFT: a PNG decode that finds no memory now skips
 			 * that one texture (the reader and libpng both handle NULL)
@@ -3996,6 +4097,12 @@ static int Zone_FreeBlock(zoneHeader_t *pMemory)
 		else if (JKArena_t *pArena = JKArena_FromPtr(pMemory))
 		{
 			JKArena_Free(pArena, pMemory);
+		}
+		else if (JK_LinSpillOwns(pMemory))
+		{
+			/* JK M5B46 LINSPILL: a last-resort block from the
+			 * linear heap (no slot or arena claims it by now). */
+			linearFree(pMemory);
 		}
 		else
 		{
@@ -4565,9 +4672,7 @@ static void JKBSPSlot_TestReset(void)
 	{
 		return;
 	}
-	free(jkBspSlotBase);
-	jkBspSlotBase = NULL;
-	jkBspSlotBacking = 0;
+	JKBSPSlot_FreeBacking();
 	jkBspSlotFailedTake = 0;
 	jkBspServes = 0;
 	jkBspBusyFallbacks = 0;
