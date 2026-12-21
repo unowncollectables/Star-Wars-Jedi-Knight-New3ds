@@ -66,6 +66,7 @@ static int JK_OnClientThread(void)
 #define JK_NEW_LIN_MARK    0xFA11BAC6u	/* linear-served new block */
 #define JK_NEW_HDR         8u		/* keeps 8-byte alignment */
 
+static void JK_DrainDeferred(void);
 void JK_ZoneSoftBegin(void);	/* z_memman_pc.cpp (M5B42) */
 void JK_ZoneSoftEnd(void);
 static volatile int s_jkNewInFallback = 0;
@@ -83,6 +84,7 @@ static void *JK_NewFallback(size_t n)
 
 	if (JK_OnClientThread() && !s_jkNewInFallback)
 	{
+		JK_DrainDeferred();
 		s_jkNewInFallback = 1;
 		JK_ZoneSoftBegin();	/* a zone miss returns NULL here, so linear memory still gets a try */
 		raw = (unsigned char *)Z_Malloc((int)(n + JK_NEW_HDR), TAG_NEWDEL, qfalse);
@@ -90,9 +92,11 @@ static void *JK_NewFallback(size_t n)
 		s_jkNewInFallback = 0;
 		if (raw) { mark = JK_NEW_ZONE_MARK; s_jkNewZoneServes++; s_jkNewZoneBytes += (unsigned)n; }
 	}
-	if (!raw)
+	if (!raw && JK_OnClientThread())
 	{
-		/* keep 1 MiB of linear memory for the GPU's own needs */
+		/* Client thread only: libctru's linear allocator has no lock and
+		 * the GL layer uses it from this thread. Keep 1 MiB of linear
+		 * memory for the GPU's own needs. */
 		if (linearSpaceFree() >= n + JK_NEW_HDR + (1u << 20))
 			raw = (unsigned char *)linearAlloc(n + JK_NEW_HDR);
 		if (raw) { mark = JK_NEW_LIN_MARK; s_jkNewLinServes++; s_jkNewLinBytes += (unsigned)n; }
@@ -115,10 +119,57 @@ static void *JK_NewCore(size_t n)
 	return JK_NewFallback(n);
 }
 
+/* A fallback block deleted on another thread is handed to the client
+ * thread, because neither the zone nor the linear allocator is thread
+ * safe. The client thread frees them at its next allocation call or at
+ * the 10 s census. If the list is ever full the block is kept (a small
+ * leak, logged) rather than freed unsafely. */
+#define JK_DEFER_MAX 64
+static LightLock s_jkDeferLock;
+static volatile int s_jkDeferInit = 0;
+static void *s_jkDefer[JK_DEFER_MAX];
+static int s_jkDeferCount = 0;
+static unsigned s_jkDeferLeaks = 0;
+
+static void JK_DeferInit(void)
+{
+	if (!s_jkDeferInit) { LightLock_Init(&s_jkDeferLock); s_jkDeferInit = 1; }
+}
+
+static void JK_FreeFallbackBlock(void *p)
+{
+	u32 mark = ((u32 *)p)[-1];
+	((u32 *)p)[-1] = 0;
+	if (mark == JK_NEW_ZONE_MARK) Z_Free((unsigned char *)p - JK_NEW_HDR);
+	else linearFree((unsigned char *)p - JK_NEW_HDR);
+}
+
+static void JK_DrainDeferred(void)
+{
+	void *batch[JK_DEFER_MAX];
+	int n = 0;
+	if (!s_jkDeferInit || !s_jkDeferCount) return;
+	LightLock_Lock(&s_jkDeferLock);
+	n = s_jkDeferCount;
+	memcpy(batch, s_jkDefer, n * sizeof(void *));
+	s_jkDeferCount = 0;
+	LightLock_Unlock(&s_jkDeferLock);
+	for (int i = 0; i < n; i++) JK_FreeFallbackBlock(batch[i]);
+}
+
 static void JK_DeleteCore(void *p)
 {
 	if (!p) return;
 	u32 mark = ((u32 *)p)[-1];
+	if ((mark == JK_NEW_ZONE_MARK || mark == JK_NEW_LIN_MARK) && !JK_OnClientThread())
+	{
+		LightLock_Lock(&s_jkDeferLock);
+		if (s_jkDeferCount < JK_DEFER_MAX) s_jkDefer[s_jkDeferCount++] = p;
+		else s_jkDeferLeaks++;
+		LightLock_Unlock(&s_jkDeferLock);
+		return;
+	}
+	if (mark == JK_NEW_ZONE_MARK || mark == JK_NEW_LIN_MARK) JK_DrainDeferred();
 	if (mark == JK_NEW_ZONE_MARK)
 	{
 		((u32 *)p)[-1] = 0;
@@ -136,9 +187,10 @@ static void JK_DeleteCore(void *p)
 
 static void JK_NewOutOfMemory(size_t n)
 {
-	HLog("M5B49 FATAL C++ allocation of %u bytes failed in main memory, the zone and linear memory (zone serves=%u linear serves=%u)",
-		 (unsigned)n, s_jkNewZoneServes, s_jkNewLinServes);
-	HLogFlush();
+	char line[200];
+	snprintf(line, sizeof(line), "M5B49 FATAL C++ allocation of %u bytes failed in main memory, the zone and linear memory (zone serves=%u linear serves=%u)",
+			 (unsigned)n, s_jkNewZoneServes, s_jkNewLinServes);
+	HLogLastWords(line);
 }
 
 void *operator new(size_t n)
@@ -169,13 +221,14 @@ static volatile int s_jkLastWordsDone = 0;
 
 static void JK_LastWords(const char *what)
 {
+	char line[320];
 	if (s_jkLastWordsDone) return;
 	s_jkLastWordsDone = 1;
-	struct mallinfo mi = mallinfo();
-	HLog("M5B49 EXIT %s (libc free=%u in-use=%u, linear free=%u, new fallback zone=%u linear=%u fails=%u)",
-		 what, (unsigned)mi.fordblks, (unsigned)mi.uordblks, (unsigned)linearSpaceFree(),
-		 s_jkNewZoneServes, s_jkNewLinServes, s_jkNewFails);
-	HLogFlush();
+	/* no mallinfo here: it takes the malloc lock, which the dying thread
+	 * may hold */
+	snprintf(line, sizeof(line), "M5B49 EXIT %s (linear free=%u, new fallback zone=%u linear=%u fails=%u)",
+			 what, (unsigned)linearSpaceFree(), s_jkNewZoneServes, s_jkNewLinServes, s_jkNewFails);
+	HLogLastWords(line);
 }
 
 static void JK_OnAbortSignal(int sig)
@@ -209,6 +262,7 @@ static void JK_OnExit(void)
 
 extern "C" void JK_LastWords_Install(void)
 {
+	JK_DeferInit();
 	signal(SIGABRT, JK_OnAbortSignal);
 	std::set_terminate(JK_OnTerminate);
 	atexit(JK_OnExit);
@@ -218,8 +272,9 @@ extern "C" void JK_LastWords_Install(void)
 /* Called from a periodic in-game census to keep the counters visible. */
 extern "C" void JK_LastWords_Census(const char *when)
 {
+	JK_DrainDeferred();
 	struct mallinfo mi = mallinfo();
-	HLog("M5B49 MEM %s: libc free=%u in-use=%u, linear free=%u, new fallback zone=%u (%u B) linear=%u (%u B) fails=%u",
+	HLog("M5B49 MEM %s: libc free=%u in-use=%u, linear free=%u, new fallback zone=%u (%u B) linear=%u (%u B) fails=%u deferleaks=%u",
 		 when, (unsigned)mi.fordblks, (unsigned)mi.uordblks, (unsigned)linearSpaceFree(),
-		 s_jkNewZoneServes, s_jkNewZoneBytes, s_jkNewLinServes, s_jkNewLinBytes, s_jkNewFails);
+		 s_jkNewZoneServes, s_jkNewZoneBytes, s_jkNewLinServes, s_jkNewLinBytes, s_jkNewFails, s_jkDeferLeaks);
 }

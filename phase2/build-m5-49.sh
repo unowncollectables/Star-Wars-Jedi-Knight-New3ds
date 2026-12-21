@@ -1,5 +1,5 @@
 # Builds the JK M5B49 SHIP build (tag M5B49) on the base tree.
-# M5B49 = M5B48 + fixes from Nate's M5B48 hardware log (Dec 21): yavin1b
+# M5B49 (54.0.1 after the Dec 21 review; 54.0.0 was the first send) = M5B48 + fixes from Nate's M5B48 hardware log (Dec 21): yavin1b
 #   loaded and played ~12 s, then the console went to HOME with no crash
 #   screen; cutscene models flashed.
 #   - NOPRESENT: a mid-frame geometry ring wrap no longer shows the
@@ -112,7 +112,7 @@ link $OJ/lib/minizip/unzip.c $M4/minizip/unzip.c
 # stamp both derive from these two lines, so they can never
 # drift apart. VER is the MAJOR-field stamp: 20.0.0 = 20 << 10.
 TAG=M5B49
-VER=55296
+VER=55297
 M5BOOTDEF=''
 JKZDEF=''
 JKWITDEF=''

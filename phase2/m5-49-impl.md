@@ -35,3 +35,25 @@ log tail lost in the 2 s buffer. Nate also reports cutscene models flashing,
 - Test build with 48-vert/600-index rings on a test map: flushes fire
   mid-frame, frames continue, no hang.
 - Not verifiable here (no SP data): yavin1b play, cutscene look.
+
+## Review pass (Dec 21, 54.0.1) — Nathan asked for a bug check before testing
+- Sound cap: a looping sound queued this frame was not counted as in use
+  (could be freed before S_AddLoopSounds made it a channel); level-load-end
+  cleanup freed without any in-use check, and with a negative pool it now
+  runs every level. Fixed: SND_SfxInUse (channels + queued loops) guards both,
+  and S_AddLoopSounds skips a sound with no data.
+- Memory fallback: linear allocator and zone are not thread safe. Fallback is
+  now client-thread only; fallback blocks deleted on another thread go to a
+  locked hand-back list freed by the client thread.
+- Exit logging: JK_LastWords used HLog (blocking mutex) and mallinfo (malloc
+  lock) - could deadlock if the dying thread held either. Now HLogLastWords
+  (try_lock, gives up after ~100 ms), no mallinfo.
+- NOPRESENT: a wrap inside the bottom UI hook rebound the TOP target (pre-
+  existing) and now also lost the bottom transfer; flush now rebinds the bound
+  target and restores both "used" marks. DrawOn resets the viewport: geometry
+  placement moved before the state-change test so a mid-submit flush forces a
+  full re-emit; flush restores the emitted viewport for chunked draws.
+- NDEBUG: only asserts and PLATFORM_STRING change; saves unaffected.
+- Emulator: forced-wrap build ran 3 min with mid-frame flushes; test builds
+  forcing every 5th C++ allocation through the zone, then linear, ran
+  109 allocations each with no errors; final build boots and loads ctf1.

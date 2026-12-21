@@ -1686,12 +1686,34 @@ static void ringFlush(const char *why)
          * SYNCDRAW still waits for the command queue to finish
          * (C3Di_WaitAndClearQueue), which is the fence the ring needs,
          * and no longer waits for a VBlank (up to 16.7 ms a wrap). */
+        /* M5B49 review: remember which targets already hold this frame's
+         * drawing and which one is bound (the bottom UI hook draws on the
+         * bottom target inside Present). Both keep their content (no
+         * clear on restart); after the fence the bound target is bound
+         * again and both get their "used" mark back, so the real
+         * Present still sends each finished screen. Before this, a wrap
+         * inside the bottom hook moved the rest of the bottom draws onto
+         * the top target. */
+        bool topUsed = jkaTarget->used;
+        bool botUsed = jkaBottomTarget ? jkaBottomTarget->used : false;
+        C3D_RenderTarget *bound = (jkaBottomDrawing && jkaBottomTarget) ? jkaBottomTarget : jkaTarget;
         jkaTarget->used = false;
         if (jkaBottomTarget) jkaBottomTarget->used = false;
         C3D_FrameEnd(0);
         if (!C3D_FrameBegin(0))
             JKA_LOG_ONCE("jkaGL: ring flush: C3D_FrameBegin returned FALSE after FrameEnd (frame-state desync shape, class 13); continuing on citro3d's open frame");
-        C3D_FrameDrawOn(jkaTarget);
+        C3D_FrameDrawOn(bound);
+        jkaTarget->used = topUsed || bound == jkaTarget;
+        if (jkaBottomTarget) jkaBottomTarget->used = botUsed || bound == jkaBottomTarget;
+        /* FrameDrawOn reset the viewport to the whole target; put back
+         * the one the in-flight draw was emitted with (a draw chunked
+         * through the ring continues after this fence). */
+        if (jkaEmittedValid)
+        {
+            int ix, iy, iw, ih;
+            jkaFbRect(jkaEmitted.viewport, &ix, &iy, &iw, &ih);
+            C3D_SetViewport((u32)ix, (u32)iy, (u32)iw, (u32)ih);
+        }
         jkaEmittedValid = GL_FALSE;
         if (jkaRingFlushes <= 8 || (jkaRingFlushes & 255) == 0)
             jkaGL_Log("jkaGL RING FLUSH #%u (%s): GPU submit + queue fence, no screen transfer (M5B49 NOPRESENT)",
@@ -2039,6 +2061,21 @@ static void jkaSubmitInternal(const JkaVertex *verts, int count,
             return;
     }
 
+    /* M5B4 ring: place this submit's arrays in the staging rings
+     * ONCE, before any draw pass — the two-sided-stencil split
+     * below draws the same arrays twice, and both passes must read
+     * the one placement (the pre-M5B4 code re-copied them into the
+     * single buffers per pass, racing the GPU's fetch of the first
+     * pass). After this point `verts`/`indices` are ring-resident
+     * unless oversize, which the draw functions chunk under fence.
+     * M5B49: placed BEFORE the state-change test, because a ring
+     * wrap here restarts the GPU frame and rebinds the target (its
+     * viewport resets); jkaEmittedValid is then false and this
+     * submit re-emits its full state instead of drawing with the
+     * reset viewport. */
+    verts = placeVerts(verts, count);
+    if (indices) indices = placeIndices(indices, indexCount);
+
     stateChanged = !jkaEmittedValid || memcmp(&jkaState, &jkaEmitted, sizeof(JkaState)) != 0
         || jkaTexDebugBoundName(0) != jkaEmittedTex[0]
         || jkaTexDebugBoundName(1) != jkaEmittedTex[1];
@@ -2046,16 +2083,6 @@ static void jkaSubmitInternal(const JkaVertex *verts, int count,
     split = jkaState.stencilTest && jkaState.stencilSeparate &&
             (jkaState.stFail != jkaState.stFailB || jkaState.stZFail != jkaState.stZFailB ||
              jkaState.stZPass != jkaState.stZPassB);
-
-    /* M5B4 ring: place this submit's arrays in the staging rings
-     * ONCE, before any draw pass — the two-sided-stencil split
-     * below draws the same arrays twice, and both passes must read
-     * the one placement (the pre-M5B4 code re-copied them into the
-     * single buffers per pass, racing the GPU's fetch of the first
-     * pass). After this point `verts`/`indices` are ring-resident
-     * unless oversize, which the draw functions chunk under fence. */
-    verts = placeVerts(verts, count);
-    if (indices) indices = placeIndices(indices, indexCount);
 
     uploadMvp();
 

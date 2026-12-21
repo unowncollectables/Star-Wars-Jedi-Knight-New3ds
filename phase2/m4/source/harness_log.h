@@ -26,6 +26,8 @@ void HLog(const char *fmt, ...);
 void HLogLayer(const char *line);
 /* M5B37: push everything buffered to the card now. */
 void HLogFlush(void);
+/* M5B49: one last line from an exit path; never blocks for long. */
+void HLogLastWords(const char *line);
 /* The bottom screen's ONE live status line (current stage /
  * activity, e.g. "Loading...", "Main menu", "In game"). Redraws
  * only when the text changes; never writes the SD log. M5B14: the

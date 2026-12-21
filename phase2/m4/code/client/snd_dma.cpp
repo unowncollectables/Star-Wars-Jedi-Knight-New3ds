@@ -2018,6 +2018,14 @@ void S_AddLoopSounds (void)
 		if (left_total == 0 && right_total == 0)
 			continue;		// not audible
 
+#ifdef __3DS__
+		/* JK M5B49 SNDCAP: with a capped pool, a loop queued earlier this
+		 * frame could have been dropped by a later load; never hand the
+		 * mixer a sound with no data. */
+		if (!loop->sfx->bInMemory || !loop->sfx->pSoundData)
+			continue;
+#endif
+
 		// allocate a channel
 		ch = S_PickChannel(0, 0);
 		if (!ch)
@@ -5257,6 +5265,26 @@ void S_FreeAllSFXMem(void)
 //
 // new param is so we can be usre of not freeing ourselves (without having to rely on possible uninitialised timers etc)
 //
+#ifdef __3DS__
+/* JK M5B49 SNDCAP: true when a channel is mixing this sound, or a looping
+ * sound queued this frame will become a channel at S_Update. Such a sound
+ * must never be freed: the mixer would read freed memory. */
+static qboolean SND_SfxInUse(const sfx_t *sfx)
+{
+	for (int iChannel = 0; iChannel < MAX_CHANNELS; iChannel++)
+	{
+		if (s_channels[iChannel].thesfx == sfx)
+			return qtrue;
+	}
+	for (int iLoop = 0; iLoop < numLoopSounds; iLoop++)
+	{
+		if (loopSounds[iLoop].sfx == sfx)
+			return qtrue;
+	}
+	return qfalse;
+}
+#endif
+
 int SND_FreeOldestSound(sfx_t *pButNotThisOne /* = NULL */)
 {
 	int iBytesFreed = 0;
@@ -5285,6 +5313,10 @@ int SND_FreeOldestSound(sfx_t *pButNotThisOne /* = NULL */)
 					if (ch->thesfx == sfx)
 						break;	// damn, being used
 				}
+#ifdef __3DS__
+				if (iChannel == MAX_CHANNELS && SND_SfxInUse(sfx))
+					iChannel = 0;	// JK M5B49: a queued looping sound counts as in use
+#endif
 				if (iChannel == MAX_CHANNELS)
 				{
 					// this sfx_t struct wasn't used by any channels, so we can lose it...
@@ -5351,6 +5383,10 @@ qboolean SND_RegisterAudio_LevelLoadEnd(qboolean bDeleteEverythingNotUsedThisLev
 					bDeleteThis = (qboolean)(sfx->iLastLevelUsedOn < re.RegisterMedia_GetLevel());
 				}
 
+#ifdef __3DS__
+				if (bDeleteThis && SND_SfxInUse(sfx))
+					bDeleteThis = qfalse;	// JK M5B49: never free a sound that is playing
+#endif
 				if (bDeleteThis)
 				{
 					Com_DPrintf( "Dumping sfx_t \"%s\"\n",sfx->sSoundName);

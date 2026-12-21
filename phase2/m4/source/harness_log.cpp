@@ -101,6 +101,21 @@ void HLog(const char *fmt, ...) {
   }
 }
 
+/* JK M5B49 LASTWORDS: a final line written from an abort, terminate or
+ * exit path. It must never wait forever: if the dying thread itself holds
+ * the log lock (it died inside HLog), the line is dropped rather than
+ * freezing the console. */
+void HLogLastWords(const char *line) {
+  for (int i = 0; i < 50; i++) {
+    if (g_logMutex.try_lock()) {
+      if (g_logFile) { fprintf(g_logFile, "%s\n", line); HLogFlushLocked(); }
+      g_logMutex.unlock();
+      return;
+    }
+    svcSleepThread(2000000LL); /* 2 ms */
+  }
+}
+
 void HLogLayer(const char *line) { HLog("GL %s", line); }
 
 /* JK M5B37 LOADPROF: where a level load's time goes. Each slot is
