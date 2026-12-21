@@ -1128,6 +1128,7 @@ void jkaGLTexCaptureArm(void);
 int  jkaGLTexCaptureTake(JkaTexCacheRec *rec, void **bytes);
 int  jkaGLTexImageCached(const JkaTexCacheRec *rec, const void *bytes);
 void jkaGLTexReleaseCpuCopy(void);
+void jkaGLSetStaticArtHint(int on);	/* M5B51 ETCART */
 }
 typedef char jkTcRecSizeCheck[(sizeof(JkaTexCacheRec) == 60) ? 1 : -1];
 
@@ -1453,8 +1454,15 @@ image_t	*R_FindImageFile( const char *name, qboolean mipmap, qboolean allowPicmi
 #ifdef __3DS__
 	if (jkTcOn && jkTcMayWrite && !jkTcWriteStopped && jkTcWriteFails < 8) jkaGLTexCaptureArm();
 #endif
+#ifdef __3DS__
+	/* JK M5B51 ETCART: single-level art loaded from a file may be stored
+	 * ETC1 by the GL layer when it is big and fully opaque. Fonts stay
+	 * 16-bit (crisp glyph edges). */
+	if (!mipmap && Q_stricmpn(name, "fonts/", 6) != 0) jkaGLSetStaticArtHint(1);
+#endif
 	image = R_CreateImage( ( char * ) name, pic, width, height, GL_RGBA, mipmap, allowPicmip, allowTC, glWrapClampMode );
 #ifdef __3DS__
+	jkaGLSetStaticArtHint(0);
 	jkPicmipCredit = 0;	/* not consumed if the name was already loaded */
 	{
 		JkaTexCacheRec jkTcRec;

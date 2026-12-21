@@ -185,6 +185,7 @@ typedef struct
     int     packed16;      /* JK M5B22 PACK16: cpuCopy was packed 8888->16 at build; TexSub packs its rect too */
     size_t  residentBytes; /* JK M5B31 T1: linear bytes this texture's built object holds (the layer's own books) */
     int     ladderHalf;    /* JK M5B31 T3: this slot already took the half-res ladder rung (recursion guard) */
+    int     staticArt;     /* JK M5B51 ETCART: uploaded from a file under the renderer's hint; never sub-updated */
     /* M5 rung 3: deferred build + ETC1 storage. pendingBuild: a
      * level-0 image is retained in cpuCopy but no GPU object
      * exists yet — the build fires at the first disambiguating
@@ -621,6 +622,9 @@ int jkaTexDebugMean(GLuint name, float outRGBA[4], int *outW, int *outH)
 #ifdef JKA_HAVE_C3D
 static void texApplyParams(JkaTex *t); /* defined below; re-assert reuses it */
 static int texBuild(JkaTex *t, int wantMips); /* defined below; upload paths only (M4-7) */
+static int jkaStaticArtHint; /* M5B51 ETCART (defined below) */
+static unsigned jkaEtcArtCount;
+static size_t jkaEtcArtSaved;
 static int filterIsMipmap(GLenum f); /* defined below; the M4-7 clamp in jkaTexReassert consults it */
 #endif
 
@@ -1479,7 +1483,23 @@ static int texBuild(JkaTex *t, int wantMips)
      * (audit2 §6). In Arm B the condition fails and the
      * texture falls through to the uncompressed RGBA8
      * mipmap build below, everything else identical. */
-    if (wantMips && !t->gpuFmt565 && t->bpp == 4 && t->cpuCopy && !jkaEtcABArmB())
+    /* JK M5B51 ETCART: a big OPAQUE single-level texture loaded from a
+     * file (loading screens, menu and sky art: RGB565 at 16 bits a
+     * texel before) also takes the ETC1 path: 4 bits a texel, a
+     * quarter of the memory, drawn by the GPU directly. Same quality
+     * gate as the world textures (round-trip RMSE <= 10, otherwise
+     * the old 16-bit build). Alpha art (fonts, HUD icons) is never
+     * touched. */
+    int etcArt = 0;
+    if (!wantMips && t->staticArt && !t->gpuFmt565 && !t->packed16 && t->bpp == 4 && t->cpuCopy
+        && (size_t)t->w * (size_t)t->h >= (size_t)(256 * 256) && !jkaEtcABArmB())
+    {
+        size_t npixA = (size_t)t->w * (size_t)t->h, ia;
+        etcArt = 1;
+        for (ia = 0; ia < npixA; ia++)
+            if (t->cpuCopy[ia * 4 + 0] != 255) { etcArt = 0; break; }
+    }
+    if ((wantMips || etcArt) && !t->gpuFmt565 && t->bpp == 4 && t->cpuCopy && !jkaEtcABArmB())
     {
         size_t npix = (size_t)t->w * (size_t)t->h, i;
         int etcAlpha = 0;
@@ -1574,6 +1594,14 @@ static int texBuild(JkaTex *t, int wantMips)
                 jkaGL_Log("jkaGL: texture %u: %dx%d fmt=%s storage=linear-single data=%p levels=%d chainbytes=%u etcrmse=%.2f",
                           t->name, t->w, t->h, etcAlpha ? "ETC1A4" : "ETC1",
                           (void*)tex->data, levelsE, t->etcChainBytes, (double)t->etcRmse);
+                if (etcArt)
+                {
+                    jkaEtcArtCount++;
+                    jkaEtcArtSaved += (size_t)t->w * (size_t)t->h * 2 - bytes0; /* vs RGB565 */
+                    if (jkaEtcArtCount <= 8 || (jkaEtcArtCount & 15) == 0)
+                        jkaGL_Log("jkaGL M5B51 ETCART tex=%u %dx%d opaque file art -> ETC1 (count=%u saved=%u bytes vs RGB565)",
+                                  t->name, t->w, t->h, jkaEtcArtCount, (unsigned)jkaEtcArtSaved);
+                }
                 C3D_TexFlush(tex);
                 texApplyParams(t);
                 t->hasImage = 1;
@@ -1852,7 +1880,13 @@ static int texBuildPending(JkaTex *t, int wantMips)
         jkaCapRec.bytes = (unsigned)jkaCapLen;
         jkaCapReady = (t->allocLevels == 1 && t->gpuSize0 == jkaCapLen) ? 1 : 0;
     }
-    if (ok && t->cpuCopy && (t->etc || t->allocLevels > 1))
+    /* JK M5B51: a static file texture (t->staticArt) is never sub-updated,
+     * so its copy is released too, whatever format it was built in. Before
+     * this, every single-level menu/HUD/loading image kept its whole
+     * 16-bit copy in MAIN memory for its lifetime (~8 MB in the M5B48
+     * yavin1 load), the memory yavin1b ran out of. A sub-update that ever
+     * reaches one is dropped and counted by the existing NULL guard. */
+    if (ok && t->cpuCopy && (t->etc || t->allocLevels > 1 || t->staticArt))
     {
         jkaCpuCopiesReleased++;
         jkaCpuCopyBytesReleased += t->cpuCopyBytes;
@@ -2077,6 +2111,7 @@ void jkaGLTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei w
     }
     t->hasImage = 0;
     t->pendingBuild = 1;
+    t->staticArt = jkaStaticArtHint; /* M5B51: the build may run later, at the first bind */
 }
 
 static JkaTex *boundTex(const char *what)
@@ -2540,6 +2575,14 @@ void jkaGLDeleteTextures(GLsizei n, const GLuint *textures)
 
 
 /* ---- JK M5B43 TEXCACHE public entry points (see jka_gl_platform.h) ---- */
+/* JK M5B51 ETCART: set by the renderer around the upload of a texture
+ * that was loaded from a file and is never updated after (not a font,
+ * not a scratch or video image). Read by texBuild below. */
+static int jkaStaticArtHint = 0;
+static unsigned jkaEtcArtCount = 0;
+static size_t jkaEtcArtSaved = 0;
+void jkaGLSetStaticArtHint(int on) { jkaStaticArtHint = on ? 1 : 0; }
+
 void jkaGLTexCaptureArm(void)
 {
     jkaCapReset();

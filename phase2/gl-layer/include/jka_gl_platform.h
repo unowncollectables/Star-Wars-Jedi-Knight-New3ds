@@ -211,6 +211,8 @@ void jkaGLTexCaptureArm(void);
 int  jkaGLTexCaptureTake(JkaTexCacheRec *rec, void **bytes);
 int  jkaGLTexImageCached(const JkaTexCacheRec *rec, const void *bytes);
 void jkaGLTexReleaseCpuCopy(void);
+/* JK M5B51 ETCART: 1 around the upload of a never-updated texture loaded from a file. */
+void jkaGLSetStaticArtHint(int on);
 
 void jkaGLDebugEtcStats(unsigned *calls, unsigned *ms, unsigned *blocks);
 
