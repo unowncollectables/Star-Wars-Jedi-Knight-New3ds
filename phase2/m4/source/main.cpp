@@ -238,8 +238,12 @@ extern "C" void JKLogThreadCensus(const char *when) {
 	}
 }
 
+extern "C" void JK_LastWords_Install(void);		/* M5B49 (jk_lastwords.cpp) */
+extern "C" void JK_LastWords_MarkClientThread(void);	/* M5B49 */
 static void WorkerMain(void *arg) {
 	(void)arg;
+	JK_LastWords_MarkClientThread();
+	JK_LastWords_Install();
 	{
 		volatile char spMark;
 		HLog("STACK worker entry sp ~0x%08x, stack size = 1 MiB (threadCreate)",

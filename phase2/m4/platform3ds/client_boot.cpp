@@ -73,6 +73,7 @@
 
 #include "../source/harness_log.h"
 #include "m4_platform.h"
+extern "C" void JK_LastWords_Census(const char *when); /* M5B49 (jk_lastwords.cpp) */
 #include "jka_gl.h"          /* M4-4: jkaGLClear* for the menu-entry clean frame */
 #include "jka_gl_platform.h" /* JkaGlSubmitStats draw-activity probe + M4-4 arms */
 #include "jka_witness.h"     /* M5B12: THE WITNESS init/shutdown (Item 2) */
@@ -640,6 +641,7 @@ void M4_RunClient(void) {
 				 jkaGLDebugTexSubApplied(), jkaGLDebugTexSubDropped(),
 				 jkaGLDebugTexSubFrozen(), rvh, rih, rfl, crel, (unsigned)cbytes,
 				 pvsub, pvverts, btmDraws, btmTransfers);
+			JK_LastWords_Census(mapLogged ? "in game" : "before the map"); /* M5B49 */
 			/* M5B14 Lane G: the eight-instrument bundle, in-game
 			 * only (ingame-perf-plan §3 gate: a MAP REACHED log
 			 * missing any of these is a failed gate). */

@@ -261,8 +261,16 @@ void jkaGLDebugResetSubmitStats(void)
 
 #define JKA_SCREEN_W 400
 #define JKA_SCREEN_H 240
+#ifdef JKA_TEST_VBUF_VERTS /* emulator test builds only: force wraps */
+#define JKA_VBUF_VERTS JKA_TEST_VBUF_VERTS
+#else
 #define JKA_VBUF_VERTS 65536
-#define JKA_IBUF_INDICES 65536 /* u16 index buffer for the indexed path */
+#endif
+#ifdef JKA_TEST_IBUF_INDICES /* emulator test builds only: force wraps */
+#define JKA_IBUF_INDICES JKA_TEST_IBUF_INDICES
+#else
+#define JKA_IBUF_INDICES 196608 /* u16 index buffer for the indexed path; M5B49: 3x, so a frame rarely wraps it */
+#endif
 
 #define DISPLAY_TRANSFER_FLAGS \
     (GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) | \
@@ -1667,13 +1675,27 @@ static void ringFlush(const char *why)
          * jkaTexFrameTick is deliberately NOT run: this is not a
          * presented frame, and retire-list aging is per presented
          * frame (M4-5 discipline). */
+        /* JK M5B49 NOPRESENT: citro3d's C3D_FrameEnd copies every
+         * target marked "used" to its screen and swaps the screen's
+         * buffers. Before M5B49 a mid-frame wrap therefore SHOWED the
+         * half-drawn frame (world without the models drawn after it),
+         * then the full frame on Present: models and late effects
+         * flashed in and out, worst in cutscenes (m5b48: ~1.4 wraps a
+         * frame). Clearing "used" makes this FrameEnd a pure GPU
+         * submit with no transfer and no swap. FrameBegin without
+         * SYNCDRAW still waits for the command queue to finish
+         * (C3Di_WaitAndClearQueue), which is the fence the ring needs,
+         * and no longer waits for a VBlank (up to 16.7 ms a wrap). */
+        jkaTarget->used = false;
+        if (jkaBottomTarget) jkaBottomTarget->used = false;
         C3D_FrameEnd(0);
-        if (!C3D_FrameBegin(C3D_FRAME_SYNCDRAW))
+        if (!C3D_FrameBegin(0))
             JKA_LOG_ONCE("jkaGL: ring flush: C3D_FrameBegin returned FALSE after FrameEnd (frame-state desync shape, class 13); continuing on citro3d's open frame");
         C3D_FrameDrawOn(jkaTarget);
         jkaEmittedValid = GL_FALSE;
-        jkaGL_Log("jkaGL RING FLUSH #%u (%s): frame ended + restarted under SYNCDRAW fence — pre-flush ring space is GPU-consumed and reusable (M5B4)",
-                  jkaRingFlushes, why);
+        if (jkaRingFlushes <= 8 || (jkaRingFlushes & 255) == 0)
+            jkaGL_Log("jkaGL RING FLUSH #%u (%s): GPU submit + queue fence, no screen transfer (M5B49 NOPRESENT)",
+                      jkaRingFlushes, why);
     } else {
         /* No frame open (a fetch reserved ring space outside one):
          * a bare FrameSync fences the last submitted frame before

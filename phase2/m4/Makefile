@@ -29,7 +29,11 @@ ARCH	:=	-march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
 # (build-m4-2.sh passes the same define to the gl-layer make, which
 # is where the macro is consumed). Harness builds never define it,
 # so the layer's default (0) keeps them bit-unaffected.
-M4DEFS	:=	-D__3DS__ -DFINAL_BUILD -DRENDERER -D_JK2EXE -DJKA_GL_FLIP_UPLOAD_ROWS=1 -include $(TOPDIR)/source/m4_prefix.h
+M4DEFS	:=	-D__3DS__ -DNDEBUG -DFINAL_BUILD -DRENDERER -D_JK2EXE -DJKA_GL_FLIP_UPLOAD_ROWS=1 -include $(TOPDIR)/source/m4_prefix.h
+# M5B49: -DNDEBUG. The engine's 724 assert() checks were live in every
+# build so far; a failed one calls abort(), which returns the console to
+# HOME with no crash screen and no log line (the m5b48 yavin1b shape).
+# Retail and OpenJK release builds compile them out; so does this one.
 # M5B45: -fsigned-char. OpenJK is written and tested on x86, where plain
 # char is signed; on ARM it is unsigned, so code like
 # "char mBoltNum = -1; ... if (mBoltNum == -1)" silently never matches.

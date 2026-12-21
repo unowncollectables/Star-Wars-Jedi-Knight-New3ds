@@ -5123,6 +5123,18 @@ void SND_setup()
 	{
 		Cvar_Set("s_soundpoolmegs", "0");
 	}
+#ifdef __3DS__
+	/* JK M5B49 SNDCAP: a negative pool size is the engine's own
+	 * running cap (SND_malloc drops the least recently played sound,
+	 * never one a channel is playing, whenever loaded sound data
+	 * passes it; a dropped sound reloads from the pk3 the next time
+	 * it plays). m5b48: yavin1b held 19 MB of sound in main memory
+	 * and the heap ran dry 12 s into play. 10 MB keeps the level's
+	 * working set and frees ~9 MB for everything else. Forced, so an
+	 * old archived value in openjk_sp.cfg cannot undo it. */
+	Cvar_Set("s_soundpoolmegs", "-10");
+	Com_Printf("M5B49 SNDCAP sound data capped at 10 MB (least recently played sounds reload on demand)\n");
+#endif
 
 //	Com_Printf("Sound memory manager started\n");
 }
