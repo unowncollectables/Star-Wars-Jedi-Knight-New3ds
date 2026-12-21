@@ -3009,6 +3009,12 @@ void UI_LoadMenus(const char *menuFile, qboolean reset)
 	COM_EndParseSession();
 
 	Com_Printf("UI menu load time = %d milli seconds\n", Sys_Milliseconds() - start);
+#ifdef __3DS__
+	{	/* JK M5B50: measure the UI pools (4 MB + 2 MB of static memory) before any trim */
+		static int jkPoolReports = 0;
+		if (jkPoolReports++ < 8) String_Report();
+	}
+#endif
 
 	ui.FS_FreeFile( buffer );	//let go of the buffer
 }

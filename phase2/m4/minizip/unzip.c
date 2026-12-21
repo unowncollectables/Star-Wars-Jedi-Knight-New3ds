@@ -103,6 +103,13 @@
 #ifndef UNZ_BUFSIZE
 #define UNZ_BUFSIZE (16384)
 #endif
+#ifndef JK_UNZ_BIGBUF
+#define JK_UNZ_BIGBUF (128 * 1024)
+#endif
+/* JK M5B50: free a read buffer by where it came from. */
+#ifndef JK_UNZ_FREE_READBUF
+#define JK_UNZ_FREE_READBUF(info) { if ((info)->read_buffer) { if ((info)->read_buffer_libc) free((info)->read_buffer); else TRYFREE((info)->read_buffer); } }
+#endif
 
 #ifndef UNZ_MAXFILENAMEINZIP
 #define UNZ_MAXFILENAMEINZIP (256)
@@ -155,6 +162,8 @@ typedef struct unz_file_info64_internal_s
 typedef struct
 {
     char  *read_buffer;         /* internal buffer for compressed data */
+    uInt   read_buffer_size;    /* JK M5B50: size of read_buffer */
+    int    read_buffer_libc;    /* JK M5B50: 1 = big buffer from malloc (free with free) */
     z_stream stream;            /* zLib stream structure for inflate */
 
 #ifdef HAVE_BZIP2
@@ -1522,7 +1531,37 @@ extern int ZEXPORT unzOpenCurrentFile3 (unzFile file, int* method,
     if (pfile_in_zip_read_info==NULL)
         return UNZ_INTERNALERROR;
 
-    pfile_in_zip_read_info->read_buffer=(char*)ALLOC(UNZ_BUFSIZE);
+    /* JK M5B50 BIGREAD: each read of the pk3 is one SD card request, and
+     * on hardware a request costs far more than its bytes (M5B48: the
+     * 11.8 MB humanoid animation file took 11 s in 16 KB requests). A
+     * file now reads its compressed data in requests of up to 128 KB
+     * (its whole size when smaller). If main memory cannot spare the
+     * bigger buffer, the old 16 KB buffer is used. */
+    {
+        ZPOS64_T want = s->cur_file_info.compressed_size;
+        if (want < UNZ_BUFSIZE) want = UNZ_BUFSIZE;
+        if (want > JK_UNZ_BIGBUF) want = JK_UNZ_BIGBUF;
+        /* The big buffer comes straight from malloc: if main memory is
+         * short it simply fails, without the zone's recovery steps
+         * (which drop cached sounds) running for a buffer that is only
+         * a speed-up. The 16 KB buffer keeps the old zone route. */
+        pfile_in_zip_read_info->read_buffer = NULL;
+        pfile_in_zip_read_info->read_buffer_libc = 0;
+        if (want > UNZ_BUFSIZE)
+        {
+            pfile_in_zip_read_info->read_buffer = (char*)malloc((size_t)want);
+            if (pfile_in_zip_read_info->read_buffer != NULL)
+            {
+                pfile_in_zip_read_info->read_buffer_libc = 1;
+                pfile_in_zip_read_info->read_buffer_size = (uInt)want;
+            }
+        }
+        if (pfile_in_zip_read_info->read_buffer == NULL)
+        {
+            pfile_in_zip_read_info->read_buffer_size = UNZ_BUFSIZE;
+            pfile_in_zip_read_info->read_buffer=(char*)ALLOC(UNZ_BUFSIZE);
+        }
+    }
     pfile_in_zip_read_info->offset_local_extrafield = offset_local_extrafield;
     pfile_in_zip_read_info->size_local_extrafield = size_local_extrafield;
     pfile_in_zip_read_info->pos_local_extrafield=0;
@@ -1614,7 +1653,7 @@ extern int ZEXPORT unzOpenCurrentFile3 (unzFile file, int* method,
       else
       {
         /* JK M5B41: upstream leaked the 16 KB read_buffer here. */
-        TRYFREE(pfile_in_zip_read_info->read_buffer);
+        JK_UNZ_FREE_READBUF(pfile_in_zip_read_info);
         TRYFREE(pfile_in_zip_read_info);
         return err;
       }
@@ -1751,7 +1790,7 @@ extern int ZEXPORT unzReadCurrentFile  (unzFile file, voidp buf, unsigned len)
         if ((pfile_in_zip_read_info->stream.avail_in==0) &&
             (pfile_in_zip_read_info->rest_read_compressed>0))
         {
-            uInt uReadThis = UNZ_BUFSIZE;
+            uInt uReadThis = pfile_in_zip_read_info->read_buffer_size;
             if (pfile_in_zip_read_info->rest_read_compressed<uReadThis)
                 uReadThis = (uInt)pfile_in_zip_read_info->rest_read_compressed;
             if (uReadThis == 0)
@@ -2053,7 +2092,7 @@ extern int ZEXPORT unzCloseCurrentFile (unzFile file)
     }
 
 
-    TRYFREE(pfile_in_zip_read_info->read_buffer);
+    JK_UNZ_FREE_READBUF(pfile_in_zip_read_info);
     pfile_in_zip_read_info->read_buffer = NULL;
     if (pfile_in_zip_read_info->stream_initialised == Z_DEFLATED)
         inflateEnd(&pfile_in_zip_read_info->stream);
