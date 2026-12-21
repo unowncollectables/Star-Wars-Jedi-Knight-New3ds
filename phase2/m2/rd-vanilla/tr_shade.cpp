@@ -27,6 +27,35 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 #include "../server/exe_headers.h"
 
 #include "tr_local.h"
+
+#ifdef __3DS__
+/* JK M5B52 SCENECENSUS: what the 3D scene draws, per window of 200
+ * frames, so a run log can show which kind of layer a cutscene is
+ * missing (sky, sky portal, models, blended effects, missing shaders
+ * or textures) without a screenshot. Log-only. */
+static struct {
+	int lastFrame, frames;
+	unsigned batches, skyBatches, skyPortalSkipped, portalScenes, entBatches;
+	unsigned passes, multitex, blended, alphaTest, spriteSkipped, glowSkipped;
+	unsigned defaultShader, defaultImage, fogPasses, twoD;
+} jkScene = { -1 };
+static void JK_SceneCensusTick( void )
+{
+	if ( jkScene.lastFrame != tr.frameCount ) {
+		jkScene.lastFrame = tr.frameCount;
+		if ( ++jkScene.frames >= 200 ) {
+			if ( jkScene.batches ) /* 3D frames only: menus and loading stay quiet */
+			ri.Printf( PRINT_ALL, "M5B52 SCENECENSUS 200f: batches=%u sky=%u skyPortalSkipped=%u portalScene=%u ent=%u passes=%u multitex=%u blended=%u alphatest=%u spriteSkip=%u glowStages=%u defaultShader=%u defaultImage=%u fog=%u 2d=%u skyportal=%d\n",
+				jkScene.batches, jkScene.skyBatches, jkScene.skyPortalSkipped, jkScene.portalScenes, jkScene.entBatches,
+				jkScene.passes, jkScene.multitex, jkScene.blended, jkScene.alphaTest, jkScene.spriteSkipped, jkScene.glowSkipped,
+				jkScene.defaultShader, jkScene.defaultImage, jkScene.fogPasses, jkScene.twoD, skyboxportal );
+			const int keep = jkScene.lastFrame;
+			memset( &jkScene, 0, sizeof(jkScene) );
+			jkScene.lastFrame = keep;
+		}
+	}
+}
+#endif
 #include "jka_framet.h" /* Build 14 FRAMET: shade-calc brackets (Lane B) */
 
 /*
@@ -1881,6 +1910,18 @@ static void RB_IterateStagesGeneric( shaderCommands_t *input )
 		}
 
 		int	stateBits = pStage->stateBits;
+#ifdef __3DS__
+		if ( !backEnd.projection2D ) {
+			if ( pStage->ss && pStage->ss->surfaceSpriteType ) jkScene.spriteSkipped++;
+			else {
+				jkScene.passes++;
+				if ( pStage->bundle[1].image != 0 ) jkScene.multitex++;
+				if ( stateBits & (GLS_SRCBLEND_BITS | GLS_DSTBLEND_BITS) ) jkScene.blended++;
+				if ( stateBits & GLS_ATEST_BITS ) jkScene.alphaTest++;
+				if ( pStage->glow ) jkScene.glowSkipped++; /* glow stages: drawn without the glow blur (no dynamic glow on this GL) */
+			}
+		}
+#endif
 		alphaGen_t	forceAlphaGen = (alphaGen_t)0;
 		colorGen_t	forceRGBGen = (colorGen_t)0;
 
@@ -2207,6 +2248,7 @@ void RB_StageIteratorGeneric( void )
 }
 
 
+
 /*
 ** RB_EndSurface
 */
@@ -2244,6 +2286,21 @@ void RB_EndSurface( void ) {
 		return;
 	}
 
+#ifdef __3DS__
+	JK_SceneCensusTick();
+	if ( backEnd.projection2D ) {
+		jkScene.twoD++;
+	} else {
+		jkScene.batches++;
+		if ( tess.currentStageIteratorFunc == RB_StageIteratorSky ) jkScene.skyBatches++;
+		if ( backEnd.refdef.rdflags & RDF_SKYBOXPORTAL ) jkScene.portalScenes++;
+		if ( backEnd.currentEntity && backEnd.currentEntity != &tr.worldEntity ) jkScene.entBatches++;
+		if ( tess.shader && tess.shader->defaultShader ) jkScene.defaultShader++;
+		if ( tess.shader && tess.shader->numUnfoggedPasses > 0 && tess.xstages[0].active &&
+			 tess.xstages[0].bundle[0].image == tr.defaultImage ) jkScene.defaultImage++;
+		if ( tess.fogNum && tess.shader && tess.shader->fogPass ) jkScene.fogPasses++;
+	}
+#endif
 	if ( skyboxportal )
 	{
 		// world
@@ -2251,6 +2308,9 @@ void RB_EndSurface( void ) {
 		{
 			if(tess.currentStageIteratorFunc == RB_StageIteratorSky)
 			{	// don't process these tris at all
+#ifdef __3DS__
+				jkScene.skyPortalSkipped++;
+#endif
 				return;
 			}
 		}

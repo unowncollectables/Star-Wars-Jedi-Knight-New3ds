@@ -272,6 +272,16 @@ void jkaGLDebugResetSubmitStats(void)
 #define JKA_IBUF_INDICES 196608 /* u16 index buffer for the indexed path; M5B49: 3x, so a frame rarely wraps it */
 #endif
 
+/* JK M5B52 CMDBUF: GPU command list size and the room every submit
+ * needs left in it (one submit = up to two state emits, with a fog
+ * LUT that alone is ~130 words, plus uniforms and the draws). */
+#ifndef JKA_CMDBUF_BYTES /* a test build may shrink it to force early submits */
+#define JKA_CMDBUF_BYTES          0x80000u /* 512 KB (citro3d default 256 KB) */
+#endif
+#define JKA_CMDBUF_RESERVE_WORDS  8192u    /* 32 KB */
+static unsigned jkaCmdFlushes = 0;
+static unsigned jkaCmdPeakPct = 0;
+
 #define DISPLAY_TRANSFER_FLAGS \
     (GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) | \
      GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) | \
@@ -350,7 +360,15 @@ static u32 packRGBA8(float r, float g, float b, float a)
 int jkaBackend_Init(void)
 {
     C3D_AttrInfo *attr;
-    if (!C3D_Init(C3D_DEFAULT_CMDBUF_SIZE))
+    /* JK M5B52 CMDBUF: the GPU command list holds a whole frame's
+     * commands until Present (or a ring flush) submits it. The M5B51
+     * yavin1 cutscene (~250 draws a frame, state + uniforms each)
+     * filled citro3d's default 256 KB list and libctru's GPUCMD_Add
+     * stopped the console with svcBreak (crash_dump_00000052: PC
+     * svcBreak, LR GPUCMD_Add, from jkaSubmitDrawIndexedTimed).
+     * Twice the size now, and jkaSubmitInternal submits the list
+     * early (ringFlush) before it can fill. */
+    if (!C3D_Init(JKA_CMDBUF_BYTES))
     { jkaGL_Log("jkaGL: C3D_Init failed"); return 0; }
 
     jkaTarget = C3D_RenderTargetCreate(JKA_SCREEN_H, JKA_SCREEN_W, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
@@ -524,6 +542,17 @@ void jkaBackend_Present(int eye)
     C3D_FrameEnd(0);
     jkaInFrame = 0;
     jkaFrames++;
+    /* JK M5B52 CMDBUF: log each new 10% step of the command list's
+     * peak use (from 40%), so a run shows how close frames come. */
+    {
+        const unsigned pct = (unsigned)(C3D_GetCmdBufUsage() * 100.0f);
+        if (pct >= 40 && pct >= jkaCmdPeakPct + 10)
+        {
+            jkaCmdPeakPct = pct - (pct % 10);
+            jkaGL_Log("jkaGL M5B52 CMDBUF peak %u%% of %u KB in frame %u (early submits so far %u)",
+                      pct, JKA_CMDBUF_BYTES / 1024u, jkaFrames, jkaCmdFlushes);
+        }
+    }
 }
 
 int jkaBackend_InFrame(void) { return jkaInFrame; }
@@ -2075,6 +2104,25 @@ static void jkaSubmitInternal(const JkaVertex *verts, int count,
      * reset viewport. */
     verts = placeVerts(verts, count);
     if (indices) indices = placeIndices(indices, indexCount);
+
+    /* JK M5B52 CMDBUF: submit the command list early when this submit
+     * might not fit in what's left of it (see JKA_CMDBUF_BYTES). The
+     * flush is the same NOPRESENT GPU submit + fence a ring wrap uses:
+     * nothing reaches the screen, targets and viewport are restored,
+     * and this submit re-emits its full state. */
+    if (jkaInFrame)
+    {
+        u32 *cbAddr = NULL, cbSize = 0, cbOff = 0;
+        GPUCMD_GetBuffer(&cbAddr, &cbSize, &cbOff);
+        if (cbAddr && cbSize >= cbOff && cbSize - cbOff < JKA_CMDBUF_RESERVE_WORDS)
+        {
+            jkaCmdFlushes++;
+            if (jkaCmdFlushes <= 8 || (jkaCmdFlushes & 255) == 0)
+                jkaGL_Log("jkaGL M5B52 CMDBUF flush #%u: command list %u/%u words used, submitted early",
+                          jkaCmdFlushes, (unsigned)cbOff, (unsigned)cbSize);
+            ringFlush("command list nearly full");
+        }
+    }
 
     stateChanged = !jkaEmittedValid || memcmp(&jkaState, &jkaEmitted, sizeof(JkaState)) != 0
         || jkaTexDebugBoundName(0) != jkaEmittedTex[0]

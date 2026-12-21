@@ -127,8 +127,23 @@ static void BundleSnapReset(void)
  * allocator census, not a ship-gate bypass — the ship binary's
  * load leg stays hardware-first on its test card, and no census
  * number is ever read as a load verdict. */
+/* JK M5B52 LOWSPEC (Nate, Dec 21: an old PC game need not run at the
+ * PC's top settings): PC-era extras that cost GPU passes, triangles or
+ * memory on the New 3DS are lowered at every boot (command line, so an
+ * old archived openjk_sp.cfg value can't bring them back).
+ *   r_subdivisions 12  curved surfaces (arches, pipes) built from ~1/9
+ *                      the triangles of the default 4 (latched, map load)
+ *   r_detailtextures 0 no detail-texture stage: one fewer pass and one
+ *                      fewer texture on surfaces that have one
+ *   r_dynamiclight 0   no extra lighting pass from sabers, shots, explosions
+ *   r_surfaceSprites 0 no grass/foliage sprites (hundreds of small draws)
+ *   r_flares 0         no light flares (each one is a depth read-back)
+ *   cg_marks 0         no scorch/blood decals
+ * Music, textures' picmip 1 and model detail are unchanged. */
 #define M4_CMDLINE_BASE "+set fs_basepath sdmc:/jka +set fs_homepath sdmc:/jka " \
-				   "+set com_bootlogo 0 +set s_initsound 1 +set r_picmip 1"
+				   "+set com_bootlogo 0 +set s_initsound 1 +set r_picmip 1 " \
+				   "+set r_subdivisions 12 +set r_detailtextures 0 +set r_dynamiclight 0 " \
+				   "+set r_surfaceSprites 0 +set r_flares 0 +set cg_marks 0"
 #ifdef JK_GATE_CENSUS
 #define M4_CMDLINE M4_CMDLINE_BASE " +set jk_skin_verify 1 +map yavin1"
 #elif defined(JK_GATE_SPLIT_OFF)
@@ -309,6 +324,13 @@ void M4_RunClient(void) {
 
 	StackMark("before Com_Init");
 	Com_Init(cmdline);
+	/* JK M5B52 LOWSPEC: confirm the lowered settings took (an archived
+	 * config or a latch could otherwise leave the PC defaults). */
+	HLog("M5B52 LOWSPEC r_subdivisions=%d r_detailtextures=%d r_dynamiclight=%d r_surfaceSprites=%d r_flares=%d cg_marks=%d r_picmip=%d",
+	     Cvar_VariableIntegerValue("r_subdivisions"), Cvar_VariableIntegerValue("r_detailtextures"),
+	     Cvar_VariableIntegerValue("r_dynamiclight"), Cvar_VariableIntegerValue("r_surfaceSprites"),
+	     Cvar_VariableIntegerValue("r_flares"), Cvar_VariableIntegerValue("cg_marks"),
+	     Cvar_VariableIntegerValue("r_picmip"));
 	StackMark("after Com_Init");
 
 #ifdef M5_CMPROBE
