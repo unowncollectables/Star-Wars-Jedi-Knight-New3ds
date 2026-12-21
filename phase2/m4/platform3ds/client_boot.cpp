@@ -77,6 +77,7 @@ extern "C" void JK_LastWords_Census(const char *when); /* M5B49 (jk_lastwords.cp
 #include "jka_gl.h"          /* M4-4: jkaGLClear* for the menu-entry clean frame */
 #include "jka_gl_platform.h" /* JkaGlSubmitStats draw-activity probe + M4-4 arms */
 #include "jka_witness.h"     /* M5B12: THE WITNESS init/shutdown (Item 2) */
+#include "client/keycodes.h" /* M5B53 BINDS log */
 #include "jk_btm.h"          /* M5B14: bottom-screen spec UI state landmarks */
 int M5B14_ZoneLiveBytes(void); /* M5B14: zone live figure (z_memman_pc.cpp) */
 #include "jka_framet.h"      /* M5B14 Lane G: FRAMET accumulators + G2COST timers + SKINCHK re-arm (ingame-perf-plan §3) */
@@ -331,6 +332,25 @@ void M4_RunClient(void) {
 	     Cvar_VariableIntegerValue("r_dynamiclight"), Cvar_VariableIntegerValue("r_surfaceSprites"),
 	     Cvar_VariableIntegerValue("r_flares"), Cvar_VariableIntegerValue("cg_marks"),
 	     Cvar_VariableIntegerValue("r_picmip"));
+	/* JK M5B53 BINDS: what the 3DS buttons' keys do with this player's
+	 * own config (button -> key per sys_3ds_input.cpp). */
+	{
+		extern const char *Key_GetBinding( int keynum );
+		static const struct { int key; const char *btn; } kb[] = {
+			{ A_ENTER, "A" }, { A_SPACE, "X" }, { A_TAB, "Y" }, { 'c', "B(game)/L-hold" },
+			{ A_MOUSE1, "ZR" }, { A_MOUSE2, "ZL" }, { 'f', "R" }, { 'l', "L-tap" },
+			{ ']', "DPAD-UP" }, { '[', "DPAD-DOWN" }, { 'q', "DPAD-LEFT" }, { 'e', "DPAD-RIGHT" },
+			{ A_CURSOR_UP, "PAD-UP" }, { A_CURSOR_DOWN, "PAD-DOWN" }, { 'a', "PAD-LEFT" }, { 'd', "PAD-RIGHT" },
+			{ A_SHIFT, "WALK" },
+		};
+		char line[768]; size_t n = 0;
+		n += snprintf(line + n, sizeof(line) - n, "M5B53 BINDS");
+		for (size_t i = 0; i < sizeof(kb) / sizeof(kb[0]) && n < sizeof(line) - 48; i++) {
+			const char *b = Key_GetBinding(kb[i].key);
+			n += snprintf(line + n, sizeof(line) - n, " %s=%s", kb[i].btn, (b && *b) ? b : "(none)");
+		}
+		HLog("%s", line);
+	}
 	StackMark("after Com_Init");
 
 #ifdef M5_CMPROBE

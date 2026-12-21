@@ -647,12 +647,33 @@ void IN_Frame(void) {
 		/* D-pad entries are handled by the context-split
 		 * block below (menu cursor vs in-game cross). */
 		if (kMap[i].hid & (KEY_DUP | KEY_DDOWN | KEY_DLEFT | KEY_DRIGHT)) continue;
+		if (kMap[i].hid == KEY_B) continue; /* M5B53: context split below */
 		if (down & kMap[i].hid) {
 			HLog("IN: %s down -> key %d", kMap[i].name, kMap[i].key);
 			Sys_QueEvent(0, SE_KEY, kMap[i].key, qtrue, 0, NULL);
 		}
 		if (up & kMap[i].hid) {
 			Sys_QueEvent(0, SE_KEY, kMap[i].key, qfalse, 0, NULL);
+		}
+	}
+
+	/* JK M5B53 B-CROUCH: in game B held = 'c' (+movedown, crouch),
+	 * the usual handheld place for it; START already opens the pause
+	 * menu, which is all B's ESCAPE did in game. Menus keep B = back.
+	 * The key a press started with is the one its release ends, so a
+	 * menu opening mid-hold never leaves a key stuck. L hold still
+	 * crouches too. */
+	{
+		static int s_bKey = 0;
+		if (down & KEY_B) {
+			if (s_bKey) Sys_QueEvent(0, SE_KEY, s_bKey, qfalse, 0, NULL);
+			s_bKey = bInGame ? 'c' : A_ESCAPE;
+			HLog("IN: B down -> key %d (%s)", s_bKey, bInGame ? "+movedown crouch" : "escape/back");
+			Sys_QueEvent(0, SE_KEY, s_bKey, qtrue, 0, NULL);
+		}
+		if ((up & KEY_B) && s_bKey) {
+			Sys_QueEvent(0, SE_KEY, s_bKey, qfalse, 0, NULL);
+			s_bKey = 0;
 		}
 	}
 

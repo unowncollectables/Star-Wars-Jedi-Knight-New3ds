@@ -395,8 +395,21 @@ int main(int argc, char **argv) {
 		HLog("FATAL: threadCreate(1 MiB stack) failed — running on the main thread as a last resort (client stack depth may overflow)");
 		WorkerMain(NULL);
 	} else {
+		u64 parkedAt = 0; /* M5B53 PARKEXIT: when the close was first seen */
 		while (!g_workerDone) {
-			if (!aptMainLoop()) {
+			if (parkedAt) {
+				/* JK M5B53 PARKEXIT: after a close from HOME the GPU
+				 * stops serving this app, so a worker inside a frame
+				 * wait never comes back to see the request. M5B52
+				 * logged the request every 10 ms for 43 s (4,324
+				 * lines) until the system killed the app. Log once,
+				 * give the worker 2 s, then end the process. */
+				if (osGetTime() - parkedAt > 2000) {
+					HLog("M5B53 PARKEXIT: worker still inside the client loop 2 s after the close (a GPU wait the system no longer serves) - ending the process");
+					HLog("JKA3DS tag=%s EXIT parked (process ended by the main thread)", BUILD_TAG);
+					svcExitProcess();
+				}
+			} else if (!aptMainLoop()) {
 				/* Parked (HOME/APT) exit: record WHY before asking the
 				 * worker to leave the client loop — the worker's
 				 * teardown branches on this flag (class 44). M4-5:
@@ -406,6 +419,7 @@ int main(int argc, char **argv) {
 				HLog("M4 EXIT: parked exit signalled (aptMainLoop false — HOME/APT) — requesting worker exit (class 44 path)");
 				g_m4ExitParked = true;
 				g_m4ExitRequested = true;
+				parkedAt = osGetTime();
 			}
 			svcSleepThread(10000000ULL); /* 10 ms */
 		}

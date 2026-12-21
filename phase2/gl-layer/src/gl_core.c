@@ -280,6 +280,14 @@ void jkaGLDebugResetSubmitStats(void)
 #endif
 #define JKA_CMDBUF_RESERVE_WORDS  8192u    /* 32 KB */
 static unsigned jkaCmdFlushes = 0;
+/* JK M5B53 CLEARORDER: set once a draw is queued in the current command
+ * list; a mid-frame clear then splits the list first (see Clear). */
+static int jkaDrawnSinceSplit = 0;
+static unsigned jkaClearSplits = 0;
+/* GX queue entries this layer added since the queue last ran (citro3d's
+ * queue holds 32 per frame and libctru panics when it is full). */
+static int jkaGxQueueAdds = 0;
+static void ringFlush(const char *why); /* M5B53: used by Clear */
 static unsigned jkaCmdPeakPct = 0;
 
 #define DISPLAY_TRANSFER_FLAGS \
@@ -502,6 +510,8 @@ void jkaBackend_BeginFrame(void)
         jkaProbeFrameSubmitIdx = 0;
         jkaVCursor = 0; /* M5B4 ring: SYNCDRAW above fenced the previous frame */
         jkaICursor = 0;
+        jkaDrawnSinceSplit = 0;
+        jkaGxQueueAdds = 0;
         return;
     }
     jkaGpuDrawingMs = C3D_GetDrawingTime(); jkaGpuProcessingMs = C3D_GetProcessingTime(); /* M5B14: previous frame fenced by the begin */
@@ -513,6 +523,8 @@ void jkaBackend_BeginFrame(void)
     jkaVCursor = 0; /* M5B4 ring: the SYNCDRAW begin fenced the previous
                      * frame, so both rings restart at offset 0 */
     jkaICursor = 0;
+    jkaDrawnSinceSplit = 0;
+    jkaGxQueueAdds = 0;
 }
 
 void jkaBackend_Present(int eye)
@@ -620,6 +632,32 @@ void jkaBackend_Clear(GLbitfield mask)
     if (mask & GL_COLOR_BUFFER_BIT) bits |= C3D_CLEAR_COLOR;
     if (mask & (GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT)) bits |= C3D_CLEAR_DEPTH;
     if (!bits) return;
+    /* JK M5B53 CLEARORDER: citro3d's clear is a GX memory fill on the GX
+     * queue, but this frame's draws sit in the command list until
+     * FrameEnd, so a clear issued AFTER draws ran BEFORE all of them.
+     * The real view's depth clear after the yavin sky-portal scene was
+     * therefore lost: the world depth-tested against the portal's
+     * distant mountains, which showed as pale humps over the ground and
+     * trees (Nate's M5B52 videos). Submit the draws so far first
+     * (C3D_FrameSplit flushes and invalidates the framebuffer), so the
+     * fill lands between them and the draws after it. */
+    if (jkaGxQueueAdds >= 24)
+    {
+        /* Queue nearly full: run it (NOPRESENT flush) instead of adding
+         * a split; the draws so far are then done before the fill. */
+        ringFlush("GX queue nearly full before a clear");
+        jkaDrawnSinceSplit = 0;
+    }
+    else if (jkaDrawnSinceSplit)
+    {
+        C3D_FrameSplit(0);
+        jkaGxQueueAdds++;
+        jkaDrawnSinceSplit = 0;
+        jkaClearSplits++;
+        if (jkaClearSplits <= 4 || (jkaClearSplits & 4095) == 0)
+            jkaGL_Log("jkaGL M5B53 CLEARORDER split #%u: draws submitted before a mid-frame clear (mask=%x)",
+                      jkaClearSplits, (unsigned)mask);
+    }
     /* Depth buffer word: inverted depth (1.0 at near) in the top 24 bits,
      * stencil in the low 8 (PICA200 DEPTH24_STENCIL8 layout). */
     depthWord = ((u32)((1.0 - jkaState.clearDepth) * 16777215.0) << 8) |
@@ -633,6 +671,7 @@ void jkaBackend_Clear(GLbitfield mask)
                   (int)jkaState.scissorTest, (float)jkaState.clearDepth,
                   (unsigned)depthWord);
 #endif
+    jkaGxQueueAdds++; /* the fill below */
     C3D_RenderTargetClear(jkaTarget, bits,
                           packRGBA8(jkaState.clearColor[0], jkaState.clearColor[1],
                                     jkaState.clearColor[2], jkaState.clearColor[3]),
@@ -1729,6 +1768,8 @@ static void ringFlush(const char *why)
         jkaTarget->used = false;
         if (jkaBottomTarget) jkaBottomTarget->used = false;
         C3D_FrameEnd(0);
+        jkaGxQueueAdds = 0;     /* M5B53: FrameBegin waits for and clears the queue */
+        jkaDrawnSinceSplit = 0;
         if (!C3D_FrameBegin(0))
             JKA_LOG_ONCE("jkaGL: ring flush: C3D_FrameBegin returned FALSE after FrameEnd (frame-state desync shape, class 13); continuing on citro3d's open frame");
         C3D_FrameDrawOn(bound);
@@ -1995,6 +2036,29 @@ static void jkaSubmitDrawIndexedTimed(const JkaVertex *verts, int vertCount,
  * verts holds vertCount unique verts, the census counts indexCount
  * (so lvert stays comparable with the expanded path), and both
  * stencil-split passes reuse the one vertex/index upload. */
+#ifdef JKA_TEST_MIDCLEAR
+static void jkaTestMidClear(void)
+    /* M5B53 test build only: depth clears right after a draw, enough
+     * of them to drive the CLEARORDER split and the GX queue guard. */
+{
+    {
+        static int inTest = 0;
+        if (!inTest)
+        {
+            int k;
+            inTest = 1;
+            static unsigned calls = 0;
+            if (++calls <= 3) jkaGL_Log("jkaGL MIDCLEAR test: 13 depth clears after submit (inFrame=%d drawn=%d queueAdds=%d)", jkaInFrame, jkaDrawnSinceSplit, jkaGxQueueAdds);
+            for (k = 0; k < 13; k++) jkaBackend_Clear(GL_DEPTH_BUFFER_BIT);
+            inTest = 0;
+        }
+    }
+}
+#define JKA_TEST_MIDCLEAR_HOOK() jkaTestMidClear()
+#else
+#define JKA_TEST_MIDCLEAR_HOOK() ((void)0)
+#endif
+
 static void jkaSubmitInternal(const JkaVertex *verts, int count,
                               const unsigned short *indices, int indexCount)
 {
@@ -2104,6 +2168,7 @@ static void jkaSubmitInternal(const JkaVertex *verts, int count,
      * reset viewport. */
     verts = placeVerts(verts, count);
     if (indices) indices = placeIndices(indices, indexCount);
+    jkaDrawnSinceSplit = 1; /* M5B53 CLEARORDER */
 
     /* JK M5B52 CMDBUF: submit the command list early when this submit
      * might not fit in what's left of it (see JKA_CMDBUF_BYTES). The
@@ -2139,6 +2204,7 @@ static void jkaSubmitInternal(const JkaVertex *verts, int count,
         if (stateChanged) { jkaSubmitEmitTimed(NULL, -1); jkaEmitted = jkaState; jkaEmittedValid = GL_TRUE; }
         if (indices) jkaSubmitDrawIndexedTimed(verts, count, indices, indexCount);
         else         jkaSubmitDrawTimed(verts, count);
+        JKA_TEST_MIDCLEAR_HOOK();
         return;
     }
 

@@ -174,6 +174,14 @@ void QDECL Com_Printf( const char *fmt, ... ) {
 		return;
 	}
 
+#ifdef __3DS__
+	/* JK M5B53 QUIETDIAG: the port's diagnostic lines (they all start
+	 * "M<digit>", e.g. "M5B14 SKINFRAME ...") go to the SD log only.
+	 * Through the console they also showed as notify text over the top
+	 * of the game screen (Nate's M5B52 videos). No game message starts
+	 * that way. */
+	if ( !( msg[0] == 'M' && msg[1] >= '0' && msg[1] <= '9' ) )
+#endif
 	CL_ConsolePrint( msg );
 
 	p = msg;
