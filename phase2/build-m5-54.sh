@@ -4,6 +4,10 @@
 #   - LATEBEGIN: WIN_Present no longer waits for the GPU at once; the next
 #     frame opens at the first draw, clear, ring reservation or texture
 #     change, so game logic and scene building overlap the GPU.
+#   - ETCORDER: the ETC1 encoder tries the 5 modifier tables nearest each
+#     subblock's spread, nearest first (PC test on frames of Nate's videos:
+#     encode time -32%, RMSE 3.097 -> 3.101). ETC1 was 44 s of yavin1's load.
+#   - JPGFAST: libjpeg fast IDCT + plain chroma upsampling.
 #   - NOVSYNCWAIT: frame open skips the extra VBlank wait when frames are
 #     slower than 60 fps (the swap itself still happens in VBlank).
 # M5B53 (58.0.0) = M5B52 + fixes from Nate's M5B52 hardware run and videos
@@ -132,6 +136,8 @@ grep -q 'M5B51 ETCART' gl-layer/src/gl_texture.c && grep -q 'jkaGLSetStaticArtHi
 grep -q 'M5B52 CMDBUF flush' gl-layer/src/gl_core.c && grep -q 'C3D_Init(JKA_CMDBUF_BYTES)' gl-layer/src/gl_core.c || { echo "gl_core.c lacks the M5B52 CMDBUF fix"; exit 1; }
 grep -q 'M5B52 LOWSPEC' $M4/platform3ds/client_boot.cpp || { echo "client_boot.cpp lacks the M5B52 LOWSPEC settings"; exit 1; }
 grep -q 'M5B54 LATEBEGIN' gl-layer/src/gl_core.c && grep -q 'M5B54 LATEBEGIN' gl-layer/src/gl_texture.c || { echo "gl-layer lacks the M5B54 LATEBEGIN"; exit 1; }
+grep -q 'M5B54 ETCORDER' gl-layer/src/etc1_codec.c || { echo "etc1_codec.c lacks the M5B54 ETCORDER"; exit 1; }
+grep -q 'M5B54 JPGFAST' $M4/rd-common/tr_image_jpg.cpp || { echo "tr_image_jpg.cpp lacks the M5B54 JPGFAST"; exit 1; }
 grep -q 'M5B54 NOVSYNCWAIT' gl-layer/src/gl_core.c || { echo "gl_core.c lacks the M5B54 NOVSYNCWAIT"; exit 1; }
 grep -q 'M5B53 CLEARORDER' gl-layer/src/gl_core.c || { echo "gl_core.c lacks the M5B53 CLEARORDER fix"; exit 1; }
 grep -q 'M5B53 QUIETDIAG' $M4/code/qcommon/common.cpp || { echo "common.cpp lacks the M5B53 QUIETDIAG"; exit 1; }

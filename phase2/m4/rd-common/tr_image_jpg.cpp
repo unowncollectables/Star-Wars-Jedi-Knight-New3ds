@@ -213,6 +213,13 @@ void LoadJPG( const char *filename, unsigned char **pic, int *width, int *height
 		cinfo.scale_num = 1;
 		cinfo.scale_denom = 2;
 	}
+	/* JK M5B54 JPGFAST (load speed): libjpeg's fast integer IDCT and
+	 * plain chroma upsampling, the usual handheld settings. Decoding
+	 * was 44 s of the M5B52 yavin1 load; the image differences are
+	 * below what ETC1 compression and half-size textures already
+	 * change. */
+	cinfo.dct_method = JDCT_IFAST;
+	cinfo.do_fancy_upsampling = FALSE;
 #endif
 
 	/* Step 5: Start decompressor */
