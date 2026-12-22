@@ -1293,6 +1293,47 @@ void RB_SurfaceMesh(md3Surface_t *surface) {
 	RB_CHECKOVERFLOW( surface->numVerts, surface->numTriangles*3 );
 
 	LerpMeshVertexes (surface, backlerp);
+#ifdef __3DS__
+	if ( jkWorldStaticActive ) {
+		/* JK M5B55 STATICMERGE (see tr_backend.cpp): this entity's
+		 * vertices go into the batch in world space. Its lightingDiffuse
+		 * colours are worked out first, on the model-space normals with the
+		 * entity's own model-space light direction: line for line the sums
+		 * RB_CalcDiffuseColor would do for this entity alone. Then the
+		 * position and normal are moved by the entity's axis (already
+		 * scaled by ScaleModelAxis) and origin, as the entity matrix did. */
+		extern int jkStaticSurfs;
+		const trRefEntity_t *ent = backEnd.currentEntity;
+		const int ambientLightInt = ent->ambientLightInt;
+		const float *ax0 = ent->e.axis[0], *ax1 = ent->e.axis[1], *ax2 = ent->e.axis[2], *org = ent->e.origin;
+		const int first = tess.numVertexes, n = surface->numVerts;
+		for ( int v = first; v < first + n; v++ ) {
+			float *p = tess.xyz[v], *nm = tess.normal[v];
+			unsigned char *c = tess.vertexColors[v];
+			const float incoming = DotProduct( nm, ent->lightDir );
+			if ( incoming <= 0 ) {
+				*(int *)c = ambientLightInt;
+			} else {
+				int k;
+				k = Q_ftol( ent->ambientLight[0] + incoming * ent->directedLight[0] ); if ( k > 255 ) k = 255; c[0] = k;
+				k = Q_ftol( ent->ambientLight[1] + incoming * ent->directedLight[1] ); if ( k > 255 ) k = 255; c[1] = k;
+				k = Q_ftol( ent->ambientLight[2] + incoming * ent->directedLight[2] ); if ( k > 255 ) k = 255; c[2] = k;
+				c[3] = 255;
+			}
+			const float x = p[0], y = p[1], z = p[2];
+			p[0] = org[0] + x * ax0[0] + y * ax1[0] + z * ax2[0];
+			p[1] = org[1] + x * ax0[1] + y * ax1[1] + z * ax2[1];
+			p[2] = org[2] + x * ax0[2] + y * ax1[2] + z * ax2[2];
+			const float nx = nm[0], ny = nm[1], nz = nm[2];
+			nm[0] = nx * ax0[0] + ny * ax1[0] + nz * ax2[0];
+			nm[1] = nx * ax0[1] + ny * ax1[1] + nz * ax2[1];
+			nm[2] = nx * ax0[2] + ny * ax1[2] + nz * ax2[2];
+			VectorNormalizeFast( nm );
+		}
+		tess.jkStaticLit = qtrue;
+		jkStaticSurfs++;
+	}
+#endif
 
 	triangles = (int *) ((byte *)surface + surface->ofsTriangles);
 	indexes = surface->numTriangles * 3;

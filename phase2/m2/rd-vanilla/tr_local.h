@@ -67,6 +67,9 @@ typedef struct {
 	int			ambientLightInt;	// 32 bit rgba packed
 	vec3_t		directedLight;
 	int			dlightBits;
+#ifdef __3DS__
+	qboolean	jkStaticMerge;	/* JK M5B55 STATICMERGE: static scenery md3, drawable in world space (set per frame in R_AddEntitySurfaces) */
+#endif
 } trRefEntity_t;
 
 
@@ -476,6 +479,9 @@ typedef struct shader_s {
 
 	// True if this shader has a stage with glow in it (just an optimization).
 	bool hasGlow;
+#ifdef __3DS__
+	signed char	jkMergeState;	/* JK M5B55 STATICMERGE: 0 = not checked yet, 1 = world-space safe, -1 = not */
+#endif
 
 //	struct shader_s		*remappedShader;                  // current shader this one is remapped too
 	struct	shader_s	*next;
@@ -1129,6 +1135,11 @@ extern	cvar_t	*r_showcluster;
 
 extern cvar_t	*r_dlightStyle;
 extern cvar_t	*r_surfaceSprites;
+#ifdef __3DS__
+extern cvar_t	*r_jkStaticMerge;	/* JK M5B55 STATICMERGE switch (1 = on) */
+extern int	jkWorldStaticActive;	/* JK M5B55: backend is adding a static-merge entity's surface in world space */
+qboolean	JK_ShaderStaticMergeOK( shader_t *shader );
+#endif
 extern cvar_t	*r_surfaceWeather;
 
 extern cvar_t	*r_windSpeed;
@@ -1436,6 +1447,9 @@ struct shaderCommands_s
 
 	//rww - doing a fade, don't compute shader color/alpha overrides
 	bool		fading;
+#ifdef __3DS__
+	qboolean	jkStaticLit;	/* JK M5B55 STATICMERGE: this batch's lightingDiffuse colours were worked out per vertex at add time (tess.vertexColors) */
+#endif
 };
 
 #ifdef _MSC_VER

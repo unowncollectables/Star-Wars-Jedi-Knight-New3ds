@@ -134,6 +134,7 @@ int      jkaBackend_Init(void);
 void     jkaBackend_Shutdown(void);
 void     jkaBackend_BeginFrame(void);
 void     jkaBackend_EnsureFrame(void); /* M5B54 LATEBEGIN: open a deferred frame now (texture changes, draws) */
+extern volatile unsigned jkaTexUploadGen; /* JK M5B55 TEXUNIT: bumped by every GPU texture write (gl_texture.c) */
 void     jkaBackend_Present(int eye);
 void     jkaBackend_Clear(GLbitfield mask);
 void     jkaBackend_Finish(void);

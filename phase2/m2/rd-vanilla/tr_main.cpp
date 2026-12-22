@@ -1272,6 +1272,9 @@ void R_AddEntitySurfaces (void) {
 		ent = tr.currentEntity = &tr.refdef.entities[tr.currentEntityNum];
 
 		ent->needDlights = qfalse;
+#ifdef __3DS__
+		ent->jkStaticMerge = qfalse;	/* JK M5B55 STATICMERGE: decided below, per frame */
+#endif
 
 		// preshift the value we are going to OR into the drawsurf sort
 		tr.shiftedEntityNum = tr.currentEntityNum << QSORT_REFENTITYNUM_SHIFT;
@@ -1327,6 +1330,22 @@ void R_AddEntitySurfaces (void) {
 			} else {
 				switch ( tr.currentModel->type ) {
 				case MOD_MESH:
+#ifdef __3DS__
+					/* JK M5B55 STATICMERGE: a still, plain md3 (the
+					 * misc_model_static trees, rocks and grass cgame adds
+					 * each frame with only RF_LIGHTING_ORIGIN) can have its
+					 * surfaces added in world space, so copies sharing a
+					 * shader draw as one batch. The colours stay the
+					 * entity's own: worked out per vertex with exactly
+					 * RB_CalcDiffuseColor's sums. Anything animated,
+					 * tinted, skinned, view-attached or dlit stays on the
+					 * normal path. */
+					ent->jkStaticMerge = (qboolean)( r_jkStaticMerge && r_jkStaticMerge->integer
+						&& ( ent->e.renderfx & ~RF_LIGHTING_ORIGIN ) == 0
+						&& ent->e.frame == 0 && ent->e.oldframe == 0
+						&& ent->e.customShader == 0 && ent->e.customSkin == 0
+						&& ent->e.shaderTime == 0 && !ent->e.ghoul2 );
+#endif
 					R_AddMD3Surfaces( ent );
 					break;
 				case MOD_BRUSH:

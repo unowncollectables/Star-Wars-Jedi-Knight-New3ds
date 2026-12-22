@@ -49,6 +49,13 @@ static void JK_SceneCensusTick( void )
 				jkScene.batches, jkScene.skyBatches, jkScene.skyPortalSkipped, jkScene.portalScenes, jkScene.entBatches,
 				jkScene.passes, jkScene.multitex, jkScene.blended, jkScene.alphaTest, jkScene.spriteSkipped, jkScene.glowSkipped,
 				jkScene.defaultShader, jkScene.defaultImage, jkScene.fogPasses, jkScene.twoD, skyboxportal );
+			{	/* JK M5B55 STATICMERGE: merged scenery batches and the model surfaces they carried */
+				extern void JK_StaticMergeCensus( int *batches, int *surfs );
+				int mb, ms;
+				JK_StaticMergeCensus( &mb, &ms );
+				if ( jkScene.batches )
+					ri.Printf( PRINT_ALL, "M5B55 STATICMERGE 200f: mergedBatches=%d modelSurfaces=%d (on=%d)\n", mb, ms, r_jkStaticMerge ? r_jkStaticMerge->integer : -1 );
+			}
 			const int keep = jkScene.lastFrame;
 			memset( &jkScene, 0, sizeof(jkScene) );
 			jkScene.lastFrame = keep;
@@ -470,6 +477,9 @@ void RB_BeginSurface( shader_t *shader, int fogNum ) {
 	tess.currentStageIteratorFunc = shader->sky ? RB_StageIteratorSky : RB_StageIteratorGeneric;
 
 	tess.fading = false;
+#ifdef __3DS__
+	tess.jkStaticLit = qfalse;	/* JK M5B55 STATICMERGE: set by RB_SurfaceMesh's world-space path */
+#endif
 
 	tess.registration++;
 }
@@ -1466,6 +1476,12 @@ static void ComputeColors( shaderStage_t *pStage, alphaGen_t forceAlphaGen, colo
 			memset( tess.svars.colors, tr.identityLightByte, tess.numVertexes * 4 );
 			break;
 		case CGEN_LIGHTING_DIFFUSE:
+#ifdef __3DS__
+			if ( tess.jkStaticLit ) {	/* JK M5B55 STATICMERGE: each vertex already lit by its own entity */
+				memcpy( tess.svars.colors, tess.vertexColors, tess.numVertexes * 4 );
+				break;
+			}
+#endif
 			RB_CalcDiffuseColor( ( unsigned char * ) tess.svars.colors );
 			break;
 		case CGEN_LIGHTING_DIFFUSE_ENTITY:

@@ -695,6 +695,67 @@ static void JKA_FtEndSurface( void ) {
 }
 #endif /* __3DS__ */
 
+#ifdef __3DS__
+/* JK M5B55 STATICMERGE
+ *
+ * yavin1b places 270 misc_model_static models (95 copies of one tree);
+ * cgame adds each as its own entity every frame, and the batch loop
+ * below ends a batch at every entity change, so every model drew one
+ * batch per shader: ~380 of the ~400 batches a frame in Nate's M5B52
+ * yavin1b log, most of them 4-30 vertices.
+ *
+ * A surface of a static-merge entity (tr_main.cpp decides) whose shader
+ * passes the check here is added in world space instead: RB_SurfaceMesh
+ * transforms its vertices by the entity's own axis and origin, and works
+ * out its lightingDiffuse colours per vertex at that moment from the
+ * entity's own light (the same sums as RB_CalcDiffuseColor, on the same
+ * model-space normals). The batch then needs no matrix of its own, so
+ * consecutive copies sharing a shader stay in one batch. Every stage
+ * generator allowed below gives the same result in world space as in
+ * model space; anything that reads positions or vertex colours another
+ * way, deforms, sprites, sky and portal shaders keep the normal path. */
+int jkWorldStaticActive = 0;
+
+qboolean JK_ShaderStaticMergeOK( shader_t *shader )
+{
+	if ( !shader ) return qfalse;
+	if ( shader->jkMergeState ) return (qboolean)( shader->jkMergeState > 0 );
+	qboolean ok = qtrue;
+	if ( shader->numDeforms || shader->sky || shader->sort == SS_PORTAL || shader->entityMergable || !shader->stages )
+		ok = qfalse;
+	for ( int s = 0; ok && s < shader->numUnfoggedPasses; s++ ) {
+		const shaderStage_t *st = &shader->stages[s];
+		if ( !st->active ) break;
+		if ( st->ss ) { ok = qfalse; break; }
+		switch ( st->rgbGen ) {
+		case CGEN_IDENTITY: case CGEN_IDENTITY_LIGHTING: case CGEN_CONST:
+		case CGEN_WAVEFORM: case CGEN_LIGHTING_DIFFUSE: case CGEN_SKIP:
+			break;
+		default: ok = qfalse; break;
+		}
+		switch ( st->alphaGen ) {
+		case AGEN_IDENTITY: case AGEN_SKIP: case AGEN_CONST: case AGEN_WAVEFORM:
+			break;
+		default: ok = qfalse; break;
+		}
+		for ( int b = 0; ok && b < NUM_TEXTURE_BUNDLES; b++ ) {
+			const textureBundle_t *tb = &st->bundle[b];
+			if ( b > 0 && !tb->image ) continue;
+			if ( tb->tcGen != TCGEN_TEXTURE && tb->tcGen != TCGEN_IDENTITY && !( b > 0 && tb->tcGen == TCGEN_BAD ) ) { ok = qfalse; break; }
+			for ( int m = 0; m < tb->numTexMods; m++ ) {
+				if ( tb->texMods[m].type == TMOD_TURBULENT || tb->texMods[m].type == TMOD_ENTITY_TRANSLATE ) { ok = qfalse; break; }
+			}
+		}
+	}
+	shader->jkMergeState = ok ? 1 : -1;
+	return ok;
+}
+
+static int jkStaticBatches;
+int jkStaticSurfs;	/* census, reported with SCENECENSUS */
+void JK_StaticMergeCensus( int *batches, int *surfs ) { *batches = jkStaticBatches; *surfs = jkStaticSurfs; jkStaticBatches = jkStaticSurfs = 0; }
+#endif
+
 void RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 	shader_t		*shader, *oldShader;
 	int				fogNum, oldFogNum;
@@ -737,6 +798,10 @@ void RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 	oldDlighted = qfalse;
 	oldSort = (unsigned int) -1;
 	depthRange = qfalse;
+#ifdef __3DS__
+	int useWorldStatic = 0, oldUseWorldStatic = 0;	/* JK M5B55 STATICMERGE */
+	jkWorldStaticActive = 0;
+#endif
 
 	backEnd.pc.c_surfaces += numDrawSurfs;
 
@@ -763,6 +828,11 @@ void RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 		}
 
 		oldSort = drawSurf->sort;
+#ifdef __3DS__
+		useWorldStatic = ( entityNum != REFENTITYNUM_WORLD && !dlighted
+			&& backEnd.refdef.entities[entityNum].jkStaticMerge
+			&& JK_ShaderStaticMergeOK( shader ) );
+#endif
 
 		//
 		// change the tess parameters if needed
@@ -818,7 +888,12 @@ void RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 		}
 
 		if (shader != oldShader || fogNum != oldFogNum || dlighted != oldDlighted
+#ifdef __3DS__
+			|| useWorldStatic != oldUseWorldStatic
+			|| ( entityNum != oldEntityNum && !shader->entityMergable && !( useWorldStatic && oldUseWorldStatic ) ) )
+#else
 			|| ( entityNum != oldEntityNum && !shader->entityMergable ) )
+#endif
 		{
 			if (oldShader != NULL) {
 #ifdef __3DS__
@@ -837,14 +912,33 @@ void RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 			oldShader = shader;
 			oldFogNum = fogNum;
 			oldDlighted = dlighted;
+#ifdef __3DS__
+			if ( useWorldStatic ) jkStaticBatches++;
+#endif
 		}
 
 		//
 		// change the modelview matrix if needed
 		//
+#ifdef __3DS__
+		if ( entityNum != oldEntityNum || useWorldStatic != oldUseWorldStatic ) {
+#else
 		if ( entityNum != oldEntityNum ) {
+#endif
 			depthRange = qfalse;
 
+#ifdef __3DS__
+			if ( useWorldStatic ) {
+				/* JK M5B55 STATICMERGE: the entity's vertices arrive in
+				 * world space (RB_SurfaceMesh), so the batch draws with the
+				 * world matrix; the entity stays current for its frame,
+				 * lighting and shader time (0 for every merged entity). */
+				backEnd.currentEntity = &backEnd.refdef.entities[entityNum];
+				backEnd.refdef.floatTime = originalTime - backEnd.currentEntity->e.shaderTime;
+				backEnd.ori = backEnd.viewParms.world;
+				R_TransformDlights( backEnd.refdef.num_dlights, backEnd.refdef.dlights, &backEnd.ori );
+			} else
+#endif
 			if ( entityNum != REFENTITYNUM_WORLD ) {
 				backEnd.currentEntity = &backEnd.refdef.entities[entityNum];
 				backEnd.refdef.floatTime = originalTime - backEnd.currentEntity->e.shaderTime;
@@ -897,6 +991,10 @@ void RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 			}
 
 			oldEntityNum = entityNum;
+#ifdef __3DS__
+			oldUseWorldStatic = useWorldStatic;
+			jkWorldStaticActive = useWorldStatic;
+#endif
 		}
 
 		// add the triangles for this surface
@@ -915,6 +1013,9 @@ void RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 		RB_EndSurface();
 #endif
 	}
+#ifdef __3DS__
+	jkWorldStaticActive = 0;	/* JK M5B55: post-renders and anything after use the normal path */
+#endif
 
 #ifdef __3DS__
 	/* FRAMET: the final RB_EndSurface above still belongs to the last

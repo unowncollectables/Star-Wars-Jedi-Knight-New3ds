@@ -258,6 +258,11 @@ void jkaGLDebugResetSubmitStats(void)
 /* Backend                                                             */
 /* ================================================================== */
 #ifdef JKA_HAVE_C3D
+static void jkaUnitCtlInit(void);
+static unsigned jkaEmittedUploadGen; /* JK M5B55 TEXUNIT */
+static int jkaUnitCtlOK;
+static unsigned jkaUnitBinds, jkaUnitSkips, jkaUnitOffs;
+static int jkaUnitCacheValid; /* JK M5B55 TEXUNIT: defined with the unit cache below; cleared wherever emitted state is invalidated */
 
 #define JKA_SCREEN_W 400
 #define JKA_SCREEN_H 240
@@ -378,6 +383,7 @@ int jkaBackend_Init(void)
      * early (ringFlush) before it can fill. */
     if (!C3D_Init(JKA_CMDBUF_BYTES))
     { jkaGL_Log("jkaGL: C3D_Init failed"); return 0; }
+    jkaUnitCtlInit(); /* JK M5B55 TEXUNIT: check citro3d's layout, start with no units bound */
 
     jkaTarget = C3D_RenderTargetCreate(JKA_SCREEN_H, JKA_SCREEN_W, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
     if (!jkaTarget)
@@ -543,7 +549,7 @@ static void jkaBeginFrameNow(void)
         C3D_FrameDrawOn(jkaTarget);
         jkaTexFrameTick(); /* M4-5: age the retired GPU-object/stage list */
         jkaInFrame = 1;
-        jkaEmittedValid = GL_FALSE;
+        jkaEmittedValid = GL_FALSE; jkaUnitCacheValid = 0;
         jkaProbeFrameSubmitIdx = 0;
         jkaVCursor = 0; /* M5B4 ring: SYNCDRAW above fenced the previous frame */
         jkaICursor = 0;
@@ -555,7 +561,7 @@ static void jkaBeginFrameNow(void)
     C3D_FrameDrawOn(jkaTarget);
     jkaTexFrameTick(); /* M4-5: age the retired GPU-object/stage list */
     jkaInFrame = 1;
-    jkaEmittedValid = GL_FALSE; /* re-emit all state on the frame's first draw */
+    jkaEmittedValid = GL_FALSE; jkaUnitCacheValid = 0; /* re-emit all state on the frame's first draw */
     jkaProbeFrameSubmitIdx = 0; /* M4-4 probe: per-frame submit ordinal */
     jkaVCursor = 0; /* M5B4 ring: the SYNCDRAW begin fenced the previous
                      * frame, so both rings restart at offset 0 */
@@ -587,11 +593,16 @@ void jkaBackend_Present(int eye)
         jkaBottomHook();
         jkaBottomDrawing = 0;
         C3D_FrameDrawOn(jkaTarget);
-        jkaEmittedValid = GL_FALSE; /* borrowed state: re-emit next submit */
+        jkaEmittedValid = GL_FALSE; jkaUnitCacheValid = 0; /* borrowed state: re-emit next submit */
     }
     C3D_FrameEnd(0);
     jkaInFrame = 0;
     jkaFrames++;
+    if ((jkaFrames % 600) == 0 && jkaUnitCtlOK && (jkaUnitBinds || jkaUnitSkips || jkaUnitOffs))
+    {   /* JK M5B55 TEXUNIT: per 600 frames, unit binds made, binds skipped (same texture), units switched off */
+        jkaGL_Log("jkaGL M5B55 TEXUNIT 600f: binds=%u skipped=%u off=%u", jkaUnitBinds, jkaUnitSkips, jkaUnitOffs);
+        jkaUnitBinds = jkaUnitSkips = jkaUnitOffs = 0;
+    }
     /* JK M5B52 CMDBUF: log each new 10% step of the command list's
      * peak use (from 40%), so a run shows how close frames come. */
     {
@@ -641,11 +652,11 @@ int jkaGL_PumpBottomOnly(void)
     jkaICursor = 0;
     C3D_FrameDrawOn(jkaBottomTarget);
     jkaInFrame = 1;
-    jkaEmittedValid = GL_FALSE;
+    jkaEmittedValid = GL_FALSE; jkaUnitCacheValid = 0;
     jkaBottomDrawing = 1;
     jkaBottomHook();
     jkaBottomDrawing = 0;
-    jkaEmittedValid = GL_FALSE; /* borrowed state: re-emit next submit */
+    jkaEmittedValid = GL_FALSE; jkaUnitCacheValid = 0; /* borrowed state: re-emit next submit */
     C3D_FrameEnd(0);
     jkaInFrame = 0;
     return 1;
@@ -1031,6 +1042,7 @@ static void stateChkAfterEmit(void)
 }
 
 /* --- TEV programming -------------------------------------------------- */
+static void jkaTevSet(int stage, C3D_TexEnv *env); /* M5B55 TEXUNIT (below) */
 static void tevStage(int stage, int unit)
 {
     C3D_TexEnv env;
@@ -1044,7 +1056,7 @@ static void tevStage(int stage, int unit)
         C3D_TexEnvSrc(&env, C3D_Both, prevSrc, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
         C3D_TexEnvFunc(&env, C3D_Both, GPU_REPLACE);
         jkaStateChkTevFnv[stage & 1] = jkaStateChkFnv(&env, sizeof(env)); /* M5B14 D3 witness */
-        C3D_SetTexEnv(stage, &env);
+        jkaTevSet(stage, &env); /* M5B55 TEXUNIT: re-sent only when it changes */
         return;
     }
     switch (jkaState.texEnvMode[unit])
@@ -1082,7 +1094,7 @@ static void tevStage(int stage, int unit)
         break;
     }
     jkaStateChkTevFnv[stage & 1] = jkaStateChkFnv(&env, sizeof(env)); /* M5B14 D3 witness */
-    C3D_SetTexEnv(stage, &env);
+    jkaTevSet(stage, &env); /* M5B55 TEXUNIT */
 }
 
 /* --- M5B9 sub-rect viewport fix (m5-9-impl.md) --------------------
@@ -1141,6 +1153,88 @@ static void jkaFbRect(const GLint r[4], int *ix, int *iy, int *iw, int *ih)
 /* --- state emission --------------------------------------------------- */
 /* stOps: NULL for the state's front/default ops, else {fail,zfail,zpass}.
  * cullOverride: -1 for state cull, else a GPU_CULLMODE to force. */
+/* JK M5B55 TEXUNIT
+ *
+ * citro3d enables a texture unit for as long as a texture has ever been
+ * bound to it (C3D_Context.tex[unit] is never cleared; C3D_TexBind cannot
+ * take NULL for units 1-2), and every C3D_TexBind marks the units dirty,
+ * which makes the next draw clear the GPU texture cache. emitState used
+ * to bind both units on every state change, so after the first
+ * lightmapped (two-texture) draw of a frame every later draw kept unit 1
+ * switched on and fetching a lightmap nobody sampled, and every draw
+ * started from an empty texture cache.
+ *
+ * Now a unit is bound only when what it should hold changes: the texture
+ * the draw samples (or nothing, when its TEV stage passes through), the
+ * texture's GPU-visible fields, and jkaTexUploadGen, so any texture
+ * upload still forces a re-bind and a cache clear exactly as before. An
+ * unused unit is switched off. Unit 0 uses the public C3D_TexBind(0,
+ * NULL); units 1+ clear C3D_Context.tex[unit] and mark it dirty through
+ * the installed libcitro3d's own layout, which jkaUnitCtlInit checks at
+ * start (C3D_TexBind must write the pointer and flag where expected);
+ * if it doesn't match, the old bind-everything path stays.
+ * The TEV stages are likewise re-sent only when they change. */
+#define JKA_C3DCTX_FLAGS_OFS 0x20  /* offsetof(C3D_Context, flags), citro3d 1.7.x */
+#define JKA_C3DCTX_TEX_OFS   0x118 /* offsetof(C3D_Context, tex) */
+#define JKA_C3DIF_TEX(n)     (1u << (23 + (n)))
+extern unsigned char __C3D_Context[];
+static int jkaUnitCtlOK = 0;
+static int jkaUnitCacheValid = 0;
+typedef struct { const void *tex; const void *data; u32 param, fmt, dim, lod, border, gen; } JkaUnitSig;
+static JkaUnitSig jkaUnitLast[JKA_MAX_UNITS];
+static C3D_TexEnv jkaTevLast[6];
+static int jkaTevValid[6];
+static unsigned jkaUnitBinds, jkaUnitSkips, jkaUnitOffs;
+
+static void jkaUnitCtlInit(void)
+{
+    static C3D_Tex probe;
+    C3D_Tex **arr = (C3D_Tex **)(__C3D_Context + JKA_C3DCTX_TEX_OFS);
+    u32 *flags = (u32 *)(__C3D_Context + JKA_C3DCTX_FLAGS_OFS);
+    memset(&probe, 0, sizeof(probe));
+    probe.param = GPU_TEXTURE_MODE(GPU_TEX_2D);
+    *flags &= ~JKA_C3DIF_TEX(1);
+    C3D_TexBind(1, &probe);
+    jkaUnitCtlOK = (arr[1] == &probe) && (*flags & JKA_C3DIF_TEX(1)) != 0;
+    arr[1] = NULL;               /* leave unit 1 empty either way */
+    *flags |= JKA_C3DIF_TEX(1);
+    C3D_TexBind(0, NULL);
+    jkaUnitCacheValid = 0;
+    jkaGL_Log("jkaGL M5B55 TEXUNIT: unit control %s (citro3d context layout %s)",
+              jkaUnitCtlOK ? "on" : "OFF", jkaUnitCtlOK ? "matches" : "differs; binding every unit as before");
+}
+
+static void jkaUnitSet(int u, C3D_Tex *want)
+{
+    JkaUnitSig s;
+    memset(&s, 0, sizeof(s));
+    s.tex = want;
+    if (want)
+    {
+        s.data = want->data; s.param = want->param; s.fmt = (u32)want->fmt;
+        s.dim = want->dim; s.lod = want->lodParam; s.border = want->border;
+    }
+    s.gen = jkaTexUploadGen;
+    if (jkaUnitCacheValid && memcmp(&s, &jkaUnitLast[u], sizeof(s)) == 0) { jkaUnitSkips++; return; }
+    if (want) { C3D_TexBind(u, want); jkaUnitBinds++; }
+    else if (u == 0) { C3D_TexBind(0, NULL); jkaUnitOffs++; }
+    else
+    {
+        ((C3D_Tex **)(__C3D_Context + JKA_C3DCTX_TEX_OFS))[u] = NULL;
+        *(u32 *)(__C3D_Context + JKA_C3DCTX_FLAGS_OFS) |= JKA_C3DIF_TEX(u);
+        jkaUnitOffs++;
+    }
+    jkaUnitLast[u] = s;
+}
+
+static void jkaTevSet(int stage, C3D_TexEnv *env)
+{
+    if (jkaUnitCtlOK && jkaUnitCacheValid && jkaTevValid[stage] && memcmp(env, &jkaTevLast[stage], sizeof(*env)) == 0) return;
+    C3D_SetTexEnv(stage, env);
+    jkaTevLast[stage] = *env;
+    jkaTevValid[stage] = 1;
+}
+
 static void emitState(const GLenum *stOps, int cullOverride)
 {
     int u;
@@ -1224,7 +1318,10 @@ static void emitState(const GLenum *stOps, int cullOverride)
          * the rest of emitState. */
         jkaTexReassert(u);
         tex = (C3D_Tex*)jkaTexBoundC3D(u);
-        if (tex) C3D_TexBind(u, tex);
+        if (!jkaUnitCtlOK) { if (tex) C3D_TexBind(u, tex); continue; }
+        /* M5B55 TEXUNIT: the unit holds a texture only when this draw's
+         * TEV stage samples it (tevStage's own "usable" rule). */
+        jkaUnitSet(u, (tex && jkaState.tex2d[u]) ? tex : NULL);
     }
     tevStage(0, 0);
     tevStage(1, 1);
@@ -1236,9 +1333,10 @@ static void emitState(const GLenum *stOps, int cullOverride)
             C3D_TexEnvInit(&env);
             C3D_TexEnvSrc(&env, C3D_Both, GPU_PREVIOUS, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
             C3D_TexEnvFunc(&env, C3D_Both, GPU_REPLACE);
-            C3D_SetTexEnv(s, &env);
+            jkaTevSet(s, &env);
         }
     }
+    jkaUnitCacheValid = jkaUnitCtlOK;
     /* NOTE: PolygonOffset has no citro3d call to emit here — its units
      * term is folded into the MVP z-row in jkaClipRows (see there);
      * the factor term stays recorded-only. */
@@ -1823,7 +1921,7 @@ static void ringFlush(const char *why)
             jkaFbRect(jkaEmitted.viewport, &ix, &iy, &iw, &ih);
             C3D_SetViewport((u32)ix, (u32)iy, (u32)iw, (u32)ih);
         }
-        jkaEmittedValid = GL_FALSE;
+        jkaEmittedValid = GL_FALSE; jkaUnitCacheValid = 0;
         if (jkaRingFlushes <= 8 || (jkaRingFlushes & 255) == 0)
             jkaGL_Log("jkaGL RING FLUSH #%u (%s): GPU submit + queue fence, no screen transfer (M5B49 NOPRESENT)",
                       jkaRingFlushes, why);
@@ -2233,7 +2331,8 @@ static void jkaSubmitInternal(const JkaVertex *verts, int count,
 
     stateChanged = !jkaEmittedValid || memcmp(&jkaState, &jkaEmitted, sizeof(JkaState)) != 0
         || jkaTexDebugBoundName(0) != jkaEmittedTex[0]
-        || jkaTexDebugBoundName(1) != jkaEmittedTex[1];
+        || jkaTexDebugBoundName(1) != jkaEmittedTex[1]
+        || jkaTexUploadGen != jkaEmittedUploadGen; /* M5B55 TEXUNIT: a texture write since the last emit re-binds (cache clear) */
     if (jkaProbeEmitAll) stateChanged = 1; /* M4-4 arm C: no diffing while armed */
     split = jkaState.stencilTest && jkaState.stencilSeparate &&
             (jkaState.stFail != jkaState.stFailB || jkaState.stZFail != jkaState.stZFailB ||
@@ -2243,7 +2342,7 @@ static void jkaSubmitInternal(const JkaVertex *verts, int count,
 
     if (!split)
     {
-        if (stateChanged) { jkaSubmitEmitTimed(NULL, -1); jkaEmitted = jkaState; jkaEmittedValid = GL_TRUE; }
+        if (stateChanged) { jkaSubmitEmitTimed(NULL, -1); jkaEmitted = jkaState; jkaEmittedValid = GL_TRUE; jkaEmittedUploadGen = jkaTexUploadGen; }
         if (indices) jkaSubmitDrawIndexedTimed(verts, count, indices, indexCount);
         else         jkaSubmitDrawTimed(verts, count);
         JKA_TEST_MIDCLEAR_HOOK();
@@ -2281,7 +2380,7 @@ static void jkaSubmitInternal(const JkaVertex *verts, int count,
         if (indices) jkaSubmitDrawIndexedTimed(verts, count, indices, indexCount);
         else         jkaSubmitDrawTimed(verts, count);
     }
-    jkaEmittedValid = GL_FALSE; /* overrides were emitted; force re-emit next draw */
+    jkaEmittedValid = GL_FALSE; jkaUnitCacheValid = 0; /* overrides were emitted; force re-emit next draw */
 }
 
 void jkaBackend_Submit(const JkaVertex *verts, int count)

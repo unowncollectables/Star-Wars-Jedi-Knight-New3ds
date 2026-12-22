@@ -281,8 +281,10 @@ static unsigned texFnv1a(const unsigned char *p, size_t n)
 static volatile unsigned jkaTexFrameUploads = 0;
 static volatile unsigned jkaTexFrameBytes = 0;
 static volatile unsigned long long jkaTexFrameTicks = 0;
+volatile unsigned jkaTexUploadGen = 0; /* JK M5B55 TEXUNIT: bumped by every GPU texture write */
 static void texFrameNoteUpload(size_t bytes, unsigned long long ticks)
 {
+    jkaTexUploadGen++;
     jkaTexFrameUploads++;
     jkaTexFrameBytes += (unsigned)bytes;
     jkaTexFrameTicks += ticks;
