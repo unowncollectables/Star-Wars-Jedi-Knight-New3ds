@@ -53,6 +53,10 @@ static void JK_ShTopNote( const shader_t *sh, int isEnt, int verts )
 		}
 	}
 }
+/* M5B58: the census keeps shader pointers between prints; shaders are
+ * rebuilt at every map change (R_InitShaders), so the table is emptied
+ * there and a print never reads a shader from the previous map. */
+void JK_ShTopReset( void ) { memset( jkShTop, 0, sizeof( jkShTop ) ); }
 static void JK_ShTopPrint( void )
 {
 	for ( int r = 0; r < 8; r++ ) {
