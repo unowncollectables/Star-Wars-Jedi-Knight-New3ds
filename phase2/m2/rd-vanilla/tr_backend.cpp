@@ -808,6 +808,11 @@ static qboolean JK_SpriteMerge( int entityNum, int oldEntityNum, shader_t *shade
 	const trRefEntity_t *a = &backEnd.refdef.entities[entityNum], *b = &backEnd.refdef.entities[oldEntityNum];
 	if ( !JK_SpriteEnt( a ) || !JK_SpriteEnt( b ) ) return qfalse;
 	if ( a->e.renderfx != b->e.renderfx || a->e.shaderTime != b->e.shaderTime ) return qfalse;
+	/* Flags that make the stage iterator read the current entity (its
+	 * colour, alpha, skin number or position) or that take the entity out
+	 * of the normal list: each entity must keep its own batch. */
+	if ( a->e.renderfx & ( RF_RGB_TINT | RF_ALPHA_FADE | RF_FORCE_ENT_ALPHA | RF_DISTORTION | RF_SETANIMINDEX
+		| RF_DISINTEGRATE1 | RF_DISINTEGRATE2 | RF_VOLUMETRIC | RF_FIRST_PERSON ) ) return qfalse;
 	return JK_ShaderSpriteMergeOK( shader );
 }
 static int jkSpriteMerges;
