@@ -55,6 +55,55 @@ extern void JK_FS_ReadNameEnd( void );
 extern void JK_FS_StructuralBegin( void );
 extern void JK_FS_StructuralEnd( void );
 
+#ifdef __3DS__
+/* JK M5B55 FILESUSED: every file opened from a pk3 is listed once in
+ * sdmc:/jka/files-used.txt ("pk3<TAB>path" per line), so the exact set
+ * a level needs can be copied out of the player's own pk3s for the
+ * emulator gate. The list lives in memory and is written in one go
+ * (JK_SdWriteParts: one open, one write) when it has grown by 32 KB,
+ * when a map is entered and at exit. Log only; nothing else reads it. */
+extern "C" int JK_SdWriteParts( const char *path, const void *const *parts, const unsigned *sizes,
+                                const unsigned *offsets, int count );
+static char     *jkUsedBuf = NULL;
+static unsigned  jkUsedLen = 0, jkUsedCap = 0, jkUsedSaved = 0, jkUsedCount = 0;
+static unsigned  jkUsedHash[16384];
+extern "C" void JK_SaveUsedFiles( void )
+{
+	if ( !jkUsedBuf || jkUsedLen == jkUsedSaved ) return;
+	const void *parts[1] = { jkUsedBuf };
+	unsigned sizes[1] = { jkUsedLen }, offs[1] = { 0 };
+	if ( JK_SdWriteParts( "/jka/files-used.txt", parts, sizes, offs, 1 ) )
+		jkUsedSaved = jkUsedLen;
+}
+static void JK_NoteUsedFile( const char *path, const char *pakPath )
+{
+	unsigned h = 2166136261u, slot, k;
+	const char *p, *pakBase;
+	size_t need;
+	if ( jkUsedCount >= 12000 ) return; /* table ~3/4 full: stop listing */
+	for ( p = path; *p; p++ ) { h ^= (unsigned char)( *p >= 'A' && *p <= 'Z' ? *p + 32 : *p ); h *= 16777619u; }
+	if ( !h ) h = 1;
+	slot = h & 16383;
+	for ( k = 0; k < 16384; k++, slot = ( slot + 1 ) & 16383 ) {
+		if ( jkUsedHash[slot] == h ) return;      /* already listed */
+		if ( jkUsedHash[slot] == 0 ) break;
+	}
+	if ( k == 16384 ) return;
+	pakBase = strrchr( pakPath, '/' ); pakBase = pakBase ? pakBase + 1 : pakPath;
+	need = strlen( pakBase ) + strlen( path ) + 3;
+	if ( jkUsedLen + need > jkUsedCap ) {
+		unsigned ncap = jkUsedCap ? jkUsedCap * 2 : 65536;
+		char *nb = (char *)realloc( jkUsedBuf, ncap );
+		if ( !nb ) return;
+		jkUsedBuf = nb; jkUsedCap = ncap;
+	}
+	jkUsedHash[slot] = h;
+	jkUsedCount++;
+	jkUsedLen += (unsigned)sprintf( jkUsedBuf + jkUsedLen, "%s\t%s\n", pakBase, path );
+	if ( jkUsedLen - jkUsedSaved >= 32768 ) JK_SaveUsedFiles();
+}
+#endif
+
 #ifndef FINAL_BUILD
 #include "../client/client.h"
 #endif
@@ -1533,6 +1582,9 @@ long FS_FOpenFileRead( const char *filename, fileHandle_t *file, qboolean unique
 						fsh[*file].zipFilePos = pakFile->pos;
 						fsh[*file].zipFileLen = pakFile->len;
 
+#ifdef __3DS__
+						JK_NoteUsedFile( filename, pak->pakFilename ); /* M5B55 FILESUSED */
+#endif
 						if ( fs_debug->integer ) {
 							Com_Printf( "FS_FOpenFileRead: %s (found in '%s')\n",
 								filename, pak->pakFilename );

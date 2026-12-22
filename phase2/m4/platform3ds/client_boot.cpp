@@ -78,6 +78,7 @@ extern "C" void JK_LastWords_Census(const char *when); /* M5B49 (jk_lastwords.cp
 #include "jka_gl_platform.h" /* JkaGlSubmitStats draw-activity probe + M4-4 arms */
 #include "jka_witness.h"     /* M5B12: THE WITNESS init/shutdown (Item 2) */
 #include "client/keycodes.h" /* M5B53 BINDS log */
+extern "C" void JK_SaveUsedFiles(void); /* M5B55 FILESUSED (files.cpp) */
 #include "jk_btm.h"          /* M5B14: bottom-screen spec UI state landmarks */
 int M5B14_ZoneLiveBytes(void); /* M5B14: zone live figure (z_memman_pc.cpp) */
 #include "jka_framet.h"      /* M5B14 Lane G: FRAMET accumulators + G2COST timers + SKINCHK re-arm (ingame-perf-plan §3) */
@@ -541,6 +542,7 @@ void M4_RunClient(void) {
 				JKBtm_SetState(JKBTM_INGAME);
 				HLog("M5B30 JKBTM INGAME hook fired at map entry state=%d frames=%u (panel leaves LOADING; M5 MAP REACHED remains the CA_ACTIVE landmark)",
 					 st, frames);
+				JK_SaveUsedFiles(); /* M5B55 FILESUSED: the level's file list to SD */
 			}
 		}
 		if (!menuLogged && frames >= 300) {
@@ -756,6 +758,7 @@ void M4_RunClient(void) {
 
 	g_m4RecoveryArmed = false;
 	u64 ms = osGetTime() - loopT0;
+	JK_SaveUsedFiles(); /* M5B55 FILESUSED */
 	HLog("M4 EXIT requested (START/HOME): frames=%u elapsed=%llu ms — leaving client loop cleanly",
 		 frames, (unsigned long long)ms);
 	M4_ClientExitReceipts(g_m4ExitParked ? "home_park" : "start_exit");	/* M5B14: W31END + SNDSHUTDOWN */
