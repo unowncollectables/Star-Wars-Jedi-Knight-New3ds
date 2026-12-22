@@ -2387,11 +2387,31 @@ bIsImageFile
 builds path and scans for valid image extentions
 =================
 */
+#ifdef __3DS__
+extern qboolean JK_FS_FileExistsQuick( const char *filename ); /* M5B58 QUICKEXISTS (files.cpp) */
+#endif
 static qboolean IsImageFile(const char* dirptr, const char* skinname, qboolean building)
 {
 	char fpath[MAX_QPATH];
 	int f;
 
+#ifdef __3DS__
+	/* JK M5B58 QUICKEXISTS: same answer (an icon in .jpg, .png or .tga),
+	 * found without opening the pk3 again for each icon. */
+	/* test only: set jk_iconcheckverify 1 to also run the old check and log any difference */
+	const int jkVerify = Cvar_VariableIntegerValue( "jk_iconcheckverify" );
+	qboolean jkQuick = qfalse;
+	if ( !building )
+	{
+		static const char *const exts[3] = { "jpg", "png", "tga" };
+		for ( int e = 0; e < 3 && !jkQuick; e++ )
+		{
+			Com_sprintf(fpath, MAX_QPATH, "models/players/%s/icon_%s.%s", dirptr, skinname, exts[e]);
+			if ( JK_FS_FileExistsQuick( fpath ) ) jkQuick = qtrue;
+		}
+		if ( !jkVerify ) return jkQuick;
+	}
+#endif
 
 	Com_sprintf(fpath, MAX_QPATH, "models/players/%s/icon_%s.jpg", dirptr, skinname);
 	ui.FS_FOpenFile(fpath, &f, FS_READ);
@@ -2405,6 +2425,17 @@ static qboolean IsImageFile(const char* dirptr, const char* skinname, qboolean b
 		Com_sprintf(fpath, MAX_QPATH, "models/players/%s/icon_%s.tga", dirptr, skinname);
 		ui.FS_FOpenFile(fpath, &f, FS_READ);
 	}
+#ifdef __3DS__
+	if ( !building )
+	{
+		if ( f ) ui.FS_FCloseFile(f);
+		static int jkChecks = 0, jkDiffs = 0;
+		jkChecks++;
+		if ( (f != 0) != (jkQuick != 0) ) { jkDiffs++; Com_Printf( "M5B58 ICONCHECK differs: %s/%s old=%d quick=%d\n", dirptr, skinname, f != 0, (int)jkQuick ); }
+		if ( ( jkChecks & 63 ) == 0 ) Com_Printf( "M5B58 ICONCHECK verify checks=%d differences=%d\n", jkChecks, jkDiffs );
+		return (qboolean)( f != 0 );
+	}
+#endif
 	if (f)
 	{
 		ui.FS_FCloseFile(f);
@@ -2484,7 +2515,13 @@ static void UI_BuildPlayerModel_List( qboolean inGameLoad )
 	uiInfo.playerSpecies = (playerSpeciesInfo_t *)malloc(uiInfo.playerSpeciesMax * sizeof(playerSpeciesInfo_t));
 
 	// iterate directory of all player models
+#ifdef __3DS__
+	unsigned long long jkPmT = jkProfNow(), jkPmList = 0, jkPmChoice = 0, jkPmSkinList = 0, jkPmIcon = 0; /* M5B58 PMSPLIT */
+#endif
 	numdirs = ui.FS_GetFileList("models/players", "/", dirlist, dirListSize );
+#ifdef __3DS__
+	jkPmList += jkProfNow() - jkPmT;
+#endif
 	dirptr  = dirlist;
 	for (i=0; i<numdirs; i++,dirptr+=dirlen+1)
 	{
@@ -2509,16 +2546,33 @@ static void UI_BuildPlayerModel_List( qboolean inGameLoad )
 			continue;
 
 		Com_sprintf(fpath, sizeof(fpath), "models/players/%s/PlayerChoice.txt", dirptr);
+#ifdef __3DS__
+		/* JK M5B58 QUICKEXISTS: read the file through the shared pk3
+		 * handle (FS_ReadFile) instead of reopening the pk3 for it. */
+		void *jkChoiceBuf = NULL;
+		jkPmT = jkProfNow();
+		filelen = JK_FS_FileExistsQuick( fpath ) ? ui.FS_ReadFile( fpath, &jkChoiceBuf ) : -1;
+		jkPmChoice += jkProfNow() - jkPmT;
+		const qboolean jkHaveChoice = (qboolean)( jkChoiceBuf != NULL && filelen >= 0 );
+		if ( !jkHaveChoice && jkChoiceBuf ) { ui.FS_FreeFile( jkChoiceBuf ); jkChoiceBuf = NULL; }
+		if (jkHaveChoice)
+#else
 		filelen = ui.FS_FOpenFile(fpath, &f, FS_READ);
 
 		if (f)
+#endif
 		{
 			char filelist[2048];
 			playerSpeciesInfo_t *species = NULL;
 
 			std::vector<char> buffer(filelen + 1);
+#ifdef __3DS__
+			memcpy(&buffer[0], jkChoiceBuf, filelen);
+			ui.FS_FreeFile(jkChoiceBuf);
+#else
 			ui.FS_Read(&buffer[0], filelen, f);
 			ui.FS_FCloseFile(f);
+#endif
 
 			buffer[filelen] = 0;
 
@@ -2550,7 +2604,13 @@ static void UI_BuildPlayerModel_List( qboolean inGameLoad )
 			int		numfiles;
 			int		iSkinParts=0;
 
+#ifdef __3DS__
+			jkPmT = jkProfNow();
+#endif
 			numfiles = ui.FS_GetFileList( va("models/players/%s",dirptr), ".skin", filelist, sizeof(filelist) );
+#ifdef __3DS__
+			jkPmSkinList += jkProfNow() - jkPmT;
+#endif
 			fileptr  = filelist;
 			for (j=0; j<numfiles; j++,fileptr+=filelen+1)
 			{
@@ -2567,7 +2627,14 @@ static void UI_BuildPlayerModel_List( qboolean inGameLoad )
 				filelen = strlen(fileptr);
 				COM_StripExtension(fileptr,skinname, sizeof(skinname));
 
+#ifdef __3DS__
+				jkPmT = jkProfNow();
+				const qboolean jkIsImg = IsImageFile(dirptr, skinname, (qboolean)(building != 0));
+				jkPmIcon += jkProfNow() - jkPmT;
+				if (jkIsImg)
+#else
 				if (IsImageFile(dirptr, skinname, (qboolean)(building != 0)))
+#endif
 				{ //if it exists
 					if (Q_stricmpn(skinname,"head_",5) == 0)
 					{
@@ -2621,6 +2688,10 @@ static void UI_BuildPlayerModel_List( qboolean inGameLoad )
 		}
 	}
 
+#ifdef __3DS__
+	Com_Printf( "M5B58 PMSPLIT list=%.0f choice=%.0f skinlist=%.0f icon=%.0f ms (precache=%d)\n",
+		jkPmList / 268123.480, jkPmChoice / 268123.480, jkPmSkinList / 268123.480, jkPmIcon / 268123.480, ui_PrecacheModels.integer );
+#endif
 	if ( dirlist != stackDirList )
 	{
 		free(dirlist);
@@ -2741,6 +2812,26 @@ void _UI_Init( qboolean inGameLoad )
 	jkProfStep(JKP_UISTEP, jkT0, "UI_setup"); jkT0 = jkProfNow();
 	UI_BuildPlayerModel_List(inGameLoad);
 	jkProfStep(JKP_UISTEP, jkT0, "UI_playermodels"); jkT0 = jkProfNow();
+#ifdef __3DS__
+	if ( Cvar_VariableIntegerValue( "jk_iconcheckverify" ) )
+	{ /* test only: run both icon checks over every skin of a few character folders */
+		static const char *const jkDirs[] = { "stormtrooper", "reborn", "jedi_tf", "kyle", "alora2", "cultist", "jedi_hm", "jedi_rm", "jedi_zf" };
+		for ( size_t d = 0; d < sizeof( jkDirs ) / sizeof( jkDirs[0] ); d++ )
+		{
+			char jkList[4096], jkSkin[64];
+			const int n = ui.FS_GetFileList( va( "models/players/%s", jkDirs[d] ), ".skin", jkList, sizeof( jkList ) );
+			const char *p = jkList; int found = 0;
+			for ( int k = 0; k < n; k++, p += strlen( p ) + 1 )
+			{
+				COM_StripExtension( p, jkSkin, sizeof( jkSkin ) );
+				if ( IsImageFile( jkDirs[d], jkSkin, qfalse ) ) found++;
+			}
+			Com_Printf( "M5B58 ICONCHECK folder %s skins=%d withicon=%d\n", jkDirs[d], n, found );
+		}
+	}
+	{ int jkSkins = 0; for ( int k = 0; k < uiInfo.playerSpeciesCount; k++ ) jkSkins += uiInfo.playerSpecies[k].SkinHeadCount + uiInfo.playerSpecies[k].SkinTorsoCount + uiInfo.playerSpecies[k].SkinLegCount;
+	  Com_Printf( "M5B58 SPECIES count=%d skinparts=%d\n", uiInfo.playerSpeciesCount, jkSkins ); }
+#endif
 
 	String_Init();
 

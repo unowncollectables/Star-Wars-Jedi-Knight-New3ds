@@ -1460,6 +1460,34 @@ separate file or a ZIP file.
 */
 extern qboolean		com_fullyInitialized;
 
+#ifdef __3DS__
+/* JK M5B58 QUICKEXISTS: whether a file is in the search path, found the
+ * same way FS_FOpenFileRead finds it (pk3 hash tables in search order,
+ * then loose folders that may hold it), without opening it. Opening a
+ * pk3 file "unique" (as the UI does) reopens the whole pk3 on the SD
+ * card; the character-creation scan checked hundreds of icons that way
+ * (UI_playermodels: 40.5 s in Nate's M5B52 console log). */
+qboolean JK_FS_FileExistsQuick( const char *filename )
+{
+	if ( !filename || !fs_searchpaths ) return qfalse;
+	if ( filename[0] == '/' || filename[0] == '\\' ) filename++;
+	if ( strstr( filename, ".." ) || strstr( filename, "::" ) ) return qfalse;
+	for ( searchpath_t *search = fs_searchpaths; search; search = search->next ) {
+		if ( search->pack ) {
+			const long hash = FS_HashFileName( filename, search->pack->hashSize );
+			for ( fileInPack_t *pakFile = search->pack->hashTable[hash]; pakFile; pakFile = pakFile->next )
+				if ( !FS_FilenameCompare( pakFile->name, filename ) ) return qtrue;
+		} else if ( search->dir ) {
+			directory_t *dir = search->dir;
+			if ( !JK_LooseMayExist( dir->path, dir->gamedir, filename ) ) continue;
+			FILE *fp = fopen( FS_BuildOSPath( dir->path, dir->gamedir, filename ), "rb" );
+			if ( fp ) { fclose( fp ); return qtrue; }
+		}
+	}
+	return qfalse;
+}
+#endif
+
 long FS_FOpenFileRead( const char *filename, fileHandle_t *file, qboolean uniqueFILE ) {
 	searchpath_t	*search;
 	char			*netpath;
