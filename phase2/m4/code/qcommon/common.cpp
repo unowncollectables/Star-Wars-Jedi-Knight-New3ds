@@ -188,7 +188,14 @@ void QDECL Com_Printf( const char *fmt, ... ) {
 	 * Through the console they also showed as notify text over the top
 	 * of the game screen (Nate's M5B52 videos). No game message starts
 	 * that way. */
-	if ( !( msg[0] == 'M' && msg[1] >= '0' && msg[1] <= '9' ) )
+	/* JK M5B56 QUIETVIDEO: the PC game's prerendered videos (the .roq
+	 * files under video) are loose files, not in the assets pk3s, so a
+	 * console install usually lacks them and the game skips each video.
+	 * Its two "failed to open" lines then showed in red over the yavin1
+	 * cutscene; they now go to the SD log only, like the diagnostics. */
+	if ( !( msg[0] == 'M' && msg[1] >= '0' && msg[1] <= '9' )
+		&& !strstr( msg, "PlayCinematic(): Failed to open" )
+		&& !( strstr( msg, "playCinematic:" ) && strstr( msg, "not found" ) ) )
 #endif
 	CL_ConsolePrint( msg );
 
