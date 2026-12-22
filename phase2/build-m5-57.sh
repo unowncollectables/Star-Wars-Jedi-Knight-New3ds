@@ -3,6 +3,7 @@
 #   - CINLOG: the SD log records each video the game asks for, whether the
 #     file was found, and how many frames it showed (cl_cin.cpp is vendored).
 #   - CGSPLIT: cgame's frame by part in the log (cg_view.cpp is vendored).
+#   - GAMESPLIT: game frame by entity class in the log (g_main.cpp is vendored).
 #   - DENSEFETCH: renderer batches copy their vertices in order, no remap.
 #   - BYTECOLOR: vertex colours go to the GPU as bytes (32-byte vertices, was 44).
 # M5B56 (61.0.0) = M5B55 (all of it, below) + (Dec 22):
@@ -171,6 +172,7 @@ grep -q 'JK_ShaderSpriteMergeOK' m2/rd-vanilla/tr_backend.cpp && grep -q 'jkSpri
 grep -q 'M5B57 BYTECOLOR' gl-layer/shader/vshader.pica && grep -q 'GPU_UNSIGNED_BYTE, 4)' gl-layer/src/gl_core.c || { echo "gl-layer lacks the M5B57 BYTECOLOR"; exit 1; }
 grep -q 'M5B57 DENSEFETCH' gl-layer/src/gl_draw.c || { echo "gl_draw.c lacks the M5B57 DENSEFETCH"; exit 1; }
 grep -q 'M5B56 STATICLEAN' m2/rd-vanilla/tr_surface.cpp || { echo "tr_surface.cpp lacks the M5B56 STATICLEAN"; exit 1; }
+[ -f $M4/code/game/g_main.cpp ] && [ ! -L $M4/code/game/g_main.cpp ] && grep -q 'M5B57 GAMESPLIT' $M4/code/game/g_main.cpp || { echo "g_main.cpp must be the vendored M5B57 GAMESPLIT copy"; exit 1; }
 [ -f $M4/code/cgame/cg_view.cpp ] && [ ! -L $M4/code/cgame/cg_view.cpp ] && grep -q 'M5B57 CGSPLIT' $M4/code/cgame/cg_view.cpp || { echo "cg_view.cpp must be the vendored M5B57 CGSPLIT copy"; exit 1; }
 [ -f $M4/code/client/cl_cin.cpp ] && [ ! -L $M4/code/client/cl_cin.cpp ] && grep -q 'M5B57 CINLOG' $M4/code/client/cl_cin.cpp || { echo "cl_cin.cpp must be the vendored M5B57 CINLOG copy"; exit 1; }
 grep -q 'M5B55 CLSPLIT' $M4/code/client/cl_main.cpp && grep -q 'M5B55 CLSPLIT' $M4/platform3ds/client_boot.cpp || { echo "m4 lacks the M5B55 CLSPLIT timers"; exit 1; }
