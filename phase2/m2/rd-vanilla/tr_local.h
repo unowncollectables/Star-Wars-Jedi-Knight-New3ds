@@ -481,6 +481,7 @@ typedef struct shader_s {
 	bool hasGlow;
 #ifdef __3DS__
 	signed char	jkMergeState;	/* JK M5B55 STATICMERGE: 0 = not checked yet, 1 = world-space safe, -1 = not */
+	signed char	jkSpriteState;	/* JK M5B55 SPRITEMERGE: 0 = not checked yet, 1 = per-vertex colour only, -1 = not */
 #endif
 
 //	struct shader_s		*remappedShader;                  // current shader this one is remapped too

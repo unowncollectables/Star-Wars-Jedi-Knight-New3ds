@@ -47,6 +47,14 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 extern "C" {
 volatile unsigned long long jkaLogicSvTicks = 0;
 volatile unsigned long long jkaLogicGameTicks = 0;
+/* JK M5B55 CLSPLIT: the client side of the frame, so FRAMET's resid can be
+ * split: whole CL_Frame, SCR_UpdateScreen inside it (cgame scene building +
+ * the renderer sections FRAMET already times), and S_Update (mixing and
+ * music decode). Printed on the LOGICT line (client_boot.cpp). */
+volatile unsigned long long jkaLogicClTicks = 0;
+volatile unsigned long long jkaLogicScrTicks = 0;
+volatile unsigned long long jkaLogicSndTicks = 0;
+unsigned long long JK_LogicTick( void ) { return svcGetSystemTick(); } /* M5B55 CLSPLIT: tick source for TUs without the 3DS headers */
 volatile unsigned int jkaLogicCollideEvents = 0;
 volatile unsigned long long jkaLogicCollideTicks = 0;
 }
@@ -1549,7 +1557,13 @@ void Com_Frame( void ) {
 			}
 
 			JKWitnessStamp(JK_WP_RENDER_START); /* M5B12 witness wp 2 */
+#ifdef __3DS__
+			{ const u64 jkaClT0 = svcGetSystemTick();
+			  CL_Frame (msec, fractionMsec);
+			  jkaLogicClTicks += svcGetSystemTick() - jkaClT0; } /* M5B55 CLSPLIT */
+#else
 			CL_Frame (msec, fractionMsec);
+#endif
 			JKWitnessStamp(JK_WP_RENDER_END); /* M5B12 witness wp 3 */
 
 			if ( com_speeds->integer ) {

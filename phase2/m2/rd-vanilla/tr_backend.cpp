@@ -751,9 +751,71 @@ qboolean JK_ShaderStaticMergeOK( shader_t *shader )
 	return ok;
 }
 
+/* JK M5B55 SPRITEMERGE
+ *
+ * Effect particles (fire, smoke, steam, sparks) are RT_SPRITE and
+ * RT_ORIENTED_QUAD entities: one quad each, already built in world space
+ * (R_RotateForEntity gives non-model entities the world orientation) with
+ * the entity's colour written into each vertex (RB_AddQuadStamp). The
+ * loop below still ended the batch at every particle, so a fire or a
+ * steam vent drew one batch per quad (~110 a frame in yavin1). Two such
+ * entities may share a batch when nothing the stage iterator reads from
+ * the current entity differs: same draw flags, same shader time, and a
+ * shader whose colours and alphas come only from the vertices or from
+ * constants. Draw order is unchanged, so blending gives the same result. */
+static qboolean JK_ShaderSpriteMergeOK( shader_t *shader )
+{
+	if ( !shader ) return qfalse;
+	if ( shader->jkSpriteState ) return (qboolean)( shader->jkSpriteState > 0 );
+	qboolean ok = qtrue;
+	if ( shader->numDeforms || shader->sky || shader->sort == SS_PORTAL || !shader->stages )
+		ok = qfalse;
+	for ( int s = 0; ok && s < shader->numUnfoggedPasses; s++ ) {
+		const shaderStage_t *st = &shader->stages[s];
+		if ( !st->active ) break;
+		if ( st->ss ) { ok = qfalse; break; }
+		switch ( st->rgbGen ) {
+		case CGEN_IDENTITY: case CGEN_IDENTITY_LIGHTING: case CGEN_CONST: case CGEN_SKIP:
+		case CGEN_VERTEX: case CGEN_EXACT_VERTEX: case CGEN_ONE_MINUS_VERTEX: case CGEN_WAVEFORM:
+			break;
+		default: ok = qfalse; break;
+		}
+		switch ( st->alphaGen ) {
+		case AGEN_IDENTITY: case AGEN_SKIP: case AGEN_CONST: case AGEN_WAVEFORM:
+		case AGEN_VERTEX: case AGEN_ONE_MINUS_VERTEX:
+			break;
+		default: ok = qfalse; break;
+		}
+		for ( int b = 0; ok && b < NUM_TEXTURE_BUNDLES; b++ ) {
+			const textureBundle_t *tb = &st->bundle[b];
+			if ( b > 0 && !tb->image ) continue;
+			if ( tb->tcGen != TCGEN_TEXTURE && tb->tcGen != TCGEN_IDENTITY && !( b > 0 && tb->tcGen == TCGEN_BAD ) ) { ok = qfalse; break; }
+			for ( int m = 0; m < tb->numTexMods; m++ )
+				if ( tb->texMods[m].type == TMOD_ENTITY_TRANSLATE ) { ok = qfalse; break; }
+		}
+	}
+	shader->jkSpriteState = ok ? 1 : -1;
+	return ok;
+}
+static inline qboolean JK_SpriteEnt( const trRefEntity_t *e )
+{
+	return (qboolean)( e->e.reType == RT_SPRITE || e->e.reType == RT_ORIENTED_QUAD );
+}
+static qboolean JK_SpriteMerge( int entityNum, int oldEntityNum, shader_t *shader )
+{
+	if ( !r_jkStaticMerge || !r_jkStaticMerge->integer ) return qfalse;
+	if ( entityNum == REFENTITYNUM_WORLD || oldEntityNum == REFENTITYNUM_WORLD || oldEntityNum < 0 ) return qfalse;
+	const trRefEntity_t *a = &backEnd.refdef.entities[entityNum], *b = &backEnd.refdef.entities[oldEntityNum];
+	if ( !JK_SpriteEnt( a ) || !JK_SpriteEnt( b ) ) return qfalse;
+	if ( a->e.renderfx != b->e.renderfx || a->e.shaderTime != b->e.shaderTime ) return qfalse;
+	return JK_ShaderSpriteMergeOK( shader );
+}
+static int jkSpriteMerges;
+
 static int jkStaticBatches;
 int jkStaticSurfs;	/* census, reported with SCENECENSUS */
 void JK_StaticMergeCensus( int *batches, int *surfs ) { *batches = jkStaticBatches; *surfs = jkStaticSurfs; jkStaticBatches = jkStaticSurfs = 0; }
+int JK_SpriteMergeCensus( void ) { const int n = jkSpriteMerges; jkSpriteMerges = 0; return n; }
 #endif
 
 void RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
@@ -890,7 +952,9 @@ void RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 		if (shader != oldShader || fogNum != oldFogNum || dlighted != oldDlighted
 #ifdef __3DS__
 			|| useWorldStatic != oldUseWorldStatic
-			|| ( entityNum != oldEntityNum && !shader->entityMergable && !( useWorldStatic && oldUseWorldStatic ) ) )
+			|| ( entityNum != oldEntityNum && !shader->entityMergable && !( useWorldStatic && oldUseWorldStatic )
+				&& !( shader == oldShader && fogNum == oldFogNum && dlighted == oldDlighted
+					&& JK_SpriteMerge( entityNum, oldEntityNum, shader ) && ( ++jkSpriteMerges, 1 ) ) ) )
 #else
 			|| ( entityNum != oldEntityNum && !shader->entityMergable ) )
 #endif

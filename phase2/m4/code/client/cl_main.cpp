@@ -797,6 +797,12 @@ CL_Frame
 extern cvar_t	*cl_newClock;
 static unsigned int frameCount;
 float avgFrametime=0.0;
+#ifdef __3DS__
+extern "C" { /* M5B55 CLSPLIT (common.cpp) */
+extern volatile unsigned long long jkaLogicScrTicks, jkaLogicSndTicks;
+unsigned long long JK_LogicTick( void );
+}
+#endif
 void CL_Frame ( int msec,float fractionMsec ) {
 
 	if ( !com_cl_running->integer ) {
@@ -907,10 +913,22 @@ void CL_Frame ( int msec,float fractionMsec ) {
 		}
 	} else {
 		// update the screen
+#ifdef __3DS__
+		{ const unsigned long long jkaScrT0 = JK_LogicTick();
+		  SCR_UpdateScreen();
+		  jkaLogicScrTicks += JK_LogicTick() - jkaScrT0; } /* M5B55 CLSPLIT */
+#else
 		SCR_UpdateScreen();
+#endif
 	}
 	// update audio
+#ifdef __3DS__
+	{ const unsigned long long jkaSndT0 = JK_LogicTick();
+	  S_Update();
+	  jkaLogicSndTicks += JK_LogicTick() - jkaSndT0; } /* M5B55 CLSPLIT */
+#else
 	S_Update();
+#endif
 
 	// advance local effects for next frame
 	SCR_RunCinematic();

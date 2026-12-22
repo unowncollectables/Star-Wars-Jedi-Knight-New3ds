@@ -39,6 +39,33 @@ static struct {
 	unsigned passes, multitex, blended, alphaTest, spriteSkipped, glowSkipped;
 	unsigned defaultShader, defaultImage, fogPasses, twoD;
 } jkScene = { -1 };
+/* JK M5B55 SHADERTOP: which shaders make up the 3D batches (and how many
+ * of those batches are entity batches), top 8 per census window. */
+#define JK_SHTOP_N 128
+static struct { const shader_t *sh; unsigned batches, ent, verts; } jkShTop[JK_SHTOP_N];
+static void JK_ShTopNote( const shader_t *sh, int isEnt, int verts )
+{
+	unsigned h = ( (unsigned)(size_t)sh >> 4 ) & ( JK_SHTOP_N - 1 );
+	for ( int k = 0; k < JK_SHTOP_N; k++, h = ( h + 1 ) & ( JK_SHTOP_N - 1 ) ) {
+		if ( jkShTop[h].sh == sh || !jkShTop[h].sh ) {
+			jkShTop[h].sh = sh; jkShTop[h].batches++; jkShTop[h].ent += isEnt ? 1 : 0; jkShTop[h].verts += verts;
+			return;
+		}
+	}
+}
+static void JK_ShTopPrint( void )
+{
+	for ( int r = 0; r < 8; r++ ) {
+		int best = -1;
+		for ( int i = 0; i < JK_SHTOP_N; i++ )
+			if ( jkShTop[i].sh && jkShTop[i].batches && ( best < 0 || jkShTop[i].batches > jkShTop[best].batches ) ) best = i;
+		if ( best < 0 ) break;
+		ri.Printf( PRINT_ALL, "M5B55 SHADERTOP %d: %s batches=%u ent=%u verts=%u\n", r + 1,
+			jkShTop[best].sh->name, jkShTop[best].batches, jkShTop[best].ent, jkShTop[best].verts );
+		jkShTop[best].batches = 0;	/* taken */
+	}
+	memset( jkShTop, 0, sizeof( jkShTop ) );
+}
 static void JK_SceneCensusTick( void )
 {
 	if ( jkScene.lastFrame != tr.frameCount ) {
@@ -53,8 +80,11 @@ static void JK_SceneCensusTick( void )
 				extern void JK_StaticMergeCensus( int *batches, int *surfs );
 				int mb, ms;
 				JK_StaticMergeCensus( &mb, &ms );
+				extern int JK_SpriteMergeCensus( void );
+				const int sm = JK_SpriteMergeCensus();
 				if ( jkScene.batches )
-					ri.Printf( PRINT_ALL, "M5B55 STATICMERGE 200f: mergedBatches=%d modelSurfaces=%d (on=%d)\n", mb, ms, r_jkStaticMerge ? r_jkStaticMerge->integer : -1 );
+					ri.Printf( PRINT_ALL, "M5B55 STATICMERGE 200f: mergedBatches=%d modelSurfaces=%d spriteJoins=%d (on=%d)\n", mb, ms, sm, r_jkStaticMerge ? r_jkStaticMerge->integer : -1 );
+				if ( jkScene.batches ) JK_ShTopPrint(); else memset( jkShTop, 0, sizeof( jkShTop ) );
 			}
 			const int keep = jkScene.lastFrame;
 			memset( &jkScene, 0, sizeof(jkScene) );
@@ -2311,6 +2341,7 @@ void RB_EndSurface( void ) {
 		if ( tess.currentStageIteratorFunc == RB_StageIteratorSky ) jkScene.skyBatches++;
 		if ( backEnd.refdef.rdflags & RDF_SKYBOXPORTAL ) jkScene.portalScenes++;
 		if ( backEnd.currentEntity && backEnd.currentEntity != &tr.worldEntity ) jkScene.entBatches++;
+		if ( tess.shader ) JK_ShTopNote( tess.shader, backEnd.currentEntity && backEnd.currentEntity != &tr.worldEntity, tess.numVertexes );
 		if ( tess.shader && tess.shader->defaultShader ) jkScene.defaultShader++;
 		if ( tess.shader && tess.shader->numUnfoggedPasses > 0 && tess.xstages[0].active &&
 			 tess.xstages[0].bundle[0].image == tr.defaultImage ) jkScene.defaultImage++;

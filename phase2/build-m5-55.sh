@@ -159,6 +159,8 @@ grep -q 'M5B53 PARKEXIT' $M4/source/main.cpp || { echo "main.cpp lacks the M5B53
 grep -q 'M5B53 B-CROUCH' $M4/platform3ds/sys_3ds_input.cpp || { echo "sys_3ds_input.cpp lacks the M5B53 B-CROUCH"; exit 1; }
 grep -q 'M5B52 SCENECENSUS' m2/rd-vanilla/tr_shade.cpp || { echo "tr_shade.cpp lacks the M5B52 SCENECENSUS"; exit 1; }
 grep -q 'M5B55 STATICMERGE' m2/rd-vanilla/tr_backend.cpp && grep -q 'M5B55 STATICMERGE' m2/rd-vanilla/tr_surface.cpp && grep -q 'M5B55 STATICMERGE' m2/rd-vanilla/tr_main.cpp && grep -q 'jkStaticLit' m2/rd-vanilla/tr_shade.cpp || { echo "rd-vanilla lacks the M5B55 STATICMERGE"; exit 1; }
+grep -q 'JK_ShaderSpriteMergeOK' m2/rd-vanilla/tr_backend.cpp && grep -q 'jkSpriteState' m2/rd-vanilla/tr_local.h || { echo "rd-vanilla lacks the M5B55 SPRITEMERGE"; exit 1; }
+grep -q 'M5B55 CLSPLIT' $M4/code/client/cl_main.cpp && grep -q 'M5B55 CLSPLIT' $M4/platform3ds/client_boot.cpp || { echo "m4 lacks the M5B55 CLSPLIT timers"; exit 1; }
 grep -q 'M5B55 TEXUNIT' gl-layer/src/gl_core.c && grep -q 'jkaTexUploadGen++' gl-layer/src/gl_texture.c || { echo "gl-layer lacks the M5B55 TEXUNIT"; exit 1; }
 grep -q 'JK_NoteUsedFile' $M4/code/qcommon/files.cpp && grep -q 'JK_SaveUsedFiles' $M4/platform3ds/client_boot.cpp || { echo "m4 lacks the M5B55 FILESUSED list"; exit 1; }
 if [ -L $M4/rd-vanilla ]; then rm $M4/rd-vanilla; fi

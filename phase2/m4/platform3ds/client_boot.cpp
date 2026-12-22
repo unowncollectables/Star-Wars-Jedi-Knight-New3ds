@@ -90,6 +90,7 @@ extern volatile unsigned long long jkaLogicSvTicks;
 extern volatile unsigned long long jkaLogicGameTicks;
 extern volatile unsigned int jkaLogicCollideEvents;
 extern volatile unsigned long long jkaLogicCollideTicks;
+extern volatile unsigned long long jkaLogicClTicks, jkaLogicScrTicks, jkaLogicSndTicks; /* M5B55 CLSPLIT */
 }
 
 /* M5B14 Lane G in-game instrument bundle state (ingame-perf-plan
@@ -99,6 +100,7 @@ extern volatile unsigned long long jkaLogicCollideTicks;
 static unsigned long long s_ftSnap[JKA_FT_N];
 static unsigned int s_ftSurfSnap[JKA_FT_N];
 static unsigned long long s_logicSvSnap = 0, s_logicGameSnap = 0;
+static unsigned long long s_logicClSnap = 0, s_logicScrSnap = 0, s_logicSndSnap = 0; /* M5B55 CLSPLIT */
 static unsigned int s_frameHist[4] = { 0, 0, 0, 0 }; /* <=16.7 / <=33.3 / <=50 / >50 ms */
 static double s_frameWorstMs = 0.0;
 static unsigned s_bundleWin = 0;
@@ -108,6 +110,7 @@ static void BundleSnapReset(void)
 {
 	for (int i = 0; i < JKA_FT_N; i++) { s_ftSnap[i] = jkaFtTicks[i]; s_ftSurfSnap[i] = jkaFtSurfs[i]; }
 	s_logicSvSnap = jkaLogicSvTicks; s_logicGameSnap = jkaLogicGameTicks;
+	s_logicClSnap = jkaLogicClTicks; s_logicScrSnap = jkaLogicScrTicks; s_logicSndSnap = jkaLogicSndTicks; /* M5B55 CLSPLIT */
 	jkaG2TimReset();
 	jkaGLDebugResetTexFrameStats();
 	s_frameHist[0] = s_frameHist[1] = s_frameHist[2] = s_frameHist[3] = 0;
@@ -723,6 +726,12 @@ void M4_RunClient(void) {
 						 (double)(jkaLogicSvTicks - s_logicSvSnap) / 268123.480 / (double)wf,
 						 (double)(jkaLogicGameTicks - s_logicGameSnap) / 268123.480 / (double)wf,
 						 (unsigned)jkaLogicCollideEvents, (double)jkaLogicCollideTicks / 268123.480 / (double)wf);
+					/* M5B55 CLSPLIT: client side, ms per frame. cgame (scene
+					 * building, effects) is scr minus FRAMET's renderer sections. */
+					HLog("M5B55 CLSPLIT cl=%.2f scr=%.2f snd=%.2f (ms/frame; cgame+client draw = scr - front-world-ghoul2-other-present)",
+						 (double)(jkaLogicClTicks - s_logicClSnap) / 268123.480 / (double)wf,
+						 (double)(jkaLogicScrTicks - s_logicScrSnap) / 268123.480 / (double)wf,
+						 (double)(jkaLogicSndTicks - s_logicSndSnap) / 268123.480 / (double)wf);
 					{ unsigned tu = 0, tb = 0; unsigned long long tt = 0;
 					  jkaGLDebugTexFrameStats(&tu, &tb, &tt);
 					  HLog("M5B19 TEXFRAME uploads=%u bytes=%u ms=%.2f", tu, tb, (double)tt / 268123.480); }
