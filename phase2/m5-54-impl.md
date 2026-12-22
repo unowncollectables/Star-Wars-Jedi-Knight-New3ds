@@ -20,12 +20,25 @@ C3D_FRAME_SYNCDRAW also waits for the next VBlank tick. Frames more than
 frames keep it, so menus stay capped at 60 fps (emulator: 49 fps on the
 loading screen, under the cap).
 
+## ETCORDER (etc1_codec.c): load speed
+ETC1 encoding was 44 s of the 120 s yavin1 load (M5B52 LOADPROF etc1).
+evalSubblockFast now tries the modifier table whose span fits the
+subblock's spread first, then outward, 5 tables (was all 8 in order).
+PC benchmark on 7 frames from Nate's videos (512x512, best of 6): 41.9 ->
+28.3 ms per image (-32%), RMSE 3.097 -> 3.101. With all 8 tables the
+span-first order gives identical output 13% faster.
+
+## JPGFAST (tr_image_jpg.cpp)
+JDCT_IFAST and no fancy chroma upsampling on the 3DS.
+
 ## Checked, not changed
-- yavin1b: M5B48 ran out of main memory ~12 s in. Since then: sounds capped
-  at 10 MB (yavin1b held 19 MB) and static image copies freed (~8 MB);
-  M5B52 in game had ~12.6 MB main free. Not yet seen on hardware.
+- yavin1b: the M5B52 hardware run loaded yavin1b (BSPSPLIT checksum
+  c4cc6ad8) and reached INGAME there, then played on with ~12.6 MB main
+  free; the M5B48 out-of-memory there is gone.
 - Cutscene layer: yavin1's cutscene uses the same sky-portal scene as the
   M5B53 CLEARORDER fault; no other cause found in code.
 - Lowered settings kept: the GPU is the slowest part of a frame.
-- All textures are single-level (no mipmaps); mips would cost ~+33% of
-  ~25 MB texture memory, more than the ~9 MB linear free in game.
+- All textures are single-level (no mipmaps). Mips would likely cut GPU
+  time, but cost ~+3 MB linear per level (of ~9 MB free) plus ~33% more
+  encode time; not taken while yavin1b's margin is unproven over a
+  whole session.
