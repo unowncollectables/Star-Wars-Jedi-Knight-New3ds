@@ -413,7 +413,7 @@ int jkaBackend_Init(void)
     attr = C3D_GetAttrInfo();
     AttrInfo_Init(attr);
     AttrInfo_AddLoader(attr, 0, GPU_FLOAT, 3); /* v0 position */
-    AttrInfo_AddLoader(attr, 1, GPU_FLOAT, 4); /* v1 colour */
+    AttrInfo_AddLoader(attr, 1, GPU_UNSIGNED_BYTE, 4); /* v1 colour: bytes, scaled to 0..1 in the shader (M5B57 BYTECOLOR) */
     AttrInfo_AddLoader(attr, 2, GPU_FLOAT, 2); /* v2 texcoord0 */
     AttrInfo_AddLoader(attr, 3, GPU_FLOAT, 2); /* v3 texcoord1 */
 
@@ -523,6 +523,7 @@ void jkaBackend_BeginFrame(void)
     jkaBeginPending = 1;
 }
 
+volatile unsigned long long jkaGlBeginWaitTicks = 0; /* M5B57 BEGINWAIT */
 static void jkaBeginFrameNow(void)
 {
     if (!jkaTarget) return;
@@ -537,7 +538,13 @@ static void jkaBeginFrameNow(void)
      * now get a well-defined no-op; the double-begin itself is
      * removed in sys_3ds_window.cpp. */
     if (jkaInFrame) return; /* a frame is already open: nothing to do */
-    if (!jkaBeginFrameRaw())
+    /* JK M5B57 BEGINWAIT: the begin waits for the previous frame's GPU
+     * work; since M5B54 it runs inside the frame's first draw, so its
+     * wait is timed apart from that draw's vertex copy. */
+    const u64 jkaBwT0 = svcGetSystemTick();
+    const int jkaBwOk = jkaBeginFrameRaw();
+    jkaGlBeginWaitTicks += svcGetSystemTick() - jkaBwT0;
+    if (!jkaBwOk)
     {
         /* citro3d says a frame IS in progress although jkaInFrame was
          * 0 — the two frame states have desynced. Do not pretend a
@@ -757,9 +764,9 @@ void jkaBackend_Clear(GLbitfield mask)
         const GLboolean saveBlend = jkaState.blend, saveCull = jkaState.cullFace;
         const GLdouble saveDN = jkaState.depthNear, saveDFar = jkaState.depthFar;
         static const JkaVertex tri[3] = {
-            { { -1.0f,  1.0f, 1.0f }, { 1, 1, 1, 1 }, { { 0, 0 }, { 0, 0 } } },
-            { { -1.0f, -3.0f, 1.0f }, { 1, 1, 1, 1 }, { { 0, 0 }, { 0, 0 } } },
-            { {  3.0f,  1.0f, 1.0f }, { 1, 1, 1, 1 }, { { 0, 0 }, { 0, 0 } } },
+            { { -1.0f,  1.0f, 1.0f }, { 255, 255, 255, 255 }, { { 0, 0 }, { 0, 0 } } },
+            { { -1.0f, -3.0f, 1.0f }, { 255, 255, 255, 255 }, { { 0, 0 }, { 0, 0 } } },
+            { {  3.0f,  1.0f, 1.0f }, { 255, 255, 255, 255 }, { { 0, 0 }, { 0, 0 } } },
         };
         jkaState.viewport[0] = 0; jkaState.viewport[1] = 0;
         jkaState.viewport[2] = 400; jkaState.viewport[3] = 240;
@@ -1581,10 +1588,10 @@ static void censusLogSubmit(const JkaVertex *verts, int count, int censusVerts)
               approx ? "~" : "",
               (unsigned)tname, tw, th,
               mean[0], mean[1], mean[2], mean[3],
-              count > 0 ? verts[0].col[0] : 0.0f,
-              count > 0 ? verts[0].col[1] : 0.0f,
-              count > 0 ? verts[0].col[2] : 0.0f,
-              count > 0 ? verts[0].col[3] : 0.0f,
+              count > 0 ? verts[0].col[0] / 255.0f : 0.0f,
+              count > 0 ? verts[0].col[1] / 255.0f : 0.0f,
+              count > 0 ? verts[0].col[2] / 255.0f : 0.0f,
+              count > 0 ? verts[0].col[3] / 255.0f : 0.0f,
               (int)jkaState.tex2d[0], jkaState.texEnvMode[0],
               (int)jkaState.blend, jkaState.blendSrc, jkaState.blendDst,
               (int)jkaState.alphaTest, jkaState.alphaFunc, jkaState.alphaRef,
@@ -1670,10 +1677,10 @@ static void census2LogSubmit(const JkaVertex *verts, int count, int censusVerts)
               approx ? "~" : "",
               (unsigned)tname, tw, th,
               mean[0], mean[1], mean[2], mean[3],
-              count > 0 ? verts[0].col[0] : 0.0f,
-              count > 0 ? verts[0].col[1] : 0.0f,
-              count > 0 ? verts[0].col[2] : 0.0f,
-              count > 0 ? verts[0].col[3] : 0.0f,
+              count > 0 ? verts[0].col[0] / 255.0f : 0.0f,
+              count > 0 ? verts[0].col[1] / 255.0f : 0.0f,
+              count > 0 ? verts[0].col[2] / 255.0f : 0.0f,
+              count > 0 ? verts[0].col[3] / 255.0f : 0.0f,
               (int)jkaState.tex2d[0], jkaState.texEnvMode[0],
               (int)jkaState.blend, jkaState.blendSrc, jkaState.blendDst,
               (int)jkaState.alphaTest, jkaState.alphaFunc, jkaState.alphaRef,

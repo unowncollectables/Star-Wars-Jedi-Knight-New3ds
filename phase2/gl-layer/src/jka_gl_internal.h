@@ -45,9 +45,9 @@
 typedef struct
 {
     float pos[3];
-    float col[4];
+    unsigned char col[4]; /* JK M5B57 BYTECOLOR: 0..255; the vertex shader scales by 1/255 */
     float tc[2][2];
-} JkaVertex; /* 44 bytes */
+} JkaVertex; /* 32 bytes (44 with float colours before M5B57) */
 
 /* Array pointer record (client arrays, §2.3). */
 typedef struct

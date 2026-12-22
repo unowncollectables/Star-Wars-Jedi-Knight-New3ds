@@ -91,6 +91,8 @@ extern volatile unsigned long long jkaLogicGameTicks;
 extern volatile unsigned int jkaLogicCollideEvents;
 extern volatile unsigned long long jkaLogicCollideTicks;
 extern volatile unsigned long long jkaLogicClTicks, jkaLogicScrTicks, jkaLogicSndTicks; /* M5B55 CLSPLIT */
+extern volatile unsigned long long jkaCgTicks[8]; /* M5B57 CGSPLIT */
+extern volatile unsigned long long jkaGlBeginWaitTicks; /* M5B57 BEGINWAIT (gl_core.c) */
 }
 
 /* M5B14 Lane G in-game instrument bundle state (ingame-perf-plan
@@ -101,6 +103,8 @@ static unsigned long long s_ftSnap[JKA_FT_N];
 static unsigned int s_ftSurfSnap[JKA_FT_N];
 static unsigned long long s_logicSvSnap = 0, s_logicGameSnap = 0;
 static unsigned long long s_logicClSnap = 0, s_logicScrSnap = 0, s_logicSndSnap = 0; /* M5B55 CLSPLIT */
+static unsigned long long s_cgSnap[8]; /* M5B57 CGSPLIT */
+static unsigned long long s_beginWaitSnap = 0; /* M5B57 BEGINWAIT */
 static unsigned int s_frameHist[4] = { 0, 0, 0, 0 }; /* <=16.7 / <=33.3 / <=50 / >50 ms */
 static double s_frameWorstMs = 0.0;
 static unsigned s_bundleWin = 0;
@@ -111,6 +115,7 @@ static void BundleSnapReset(void)
 	for (int i = 0; i < JKA_FT_N; i++) { s_ftSnap[i] = jkaFtTicks[i]; s_ftSurfSnap[i] = jkaFtSurfs[i]; }
 	s_logicSvSnap = jkaLogicSvTicks; s_logicGameSnap = jkaLogicGameTicks;
 	s_logicClSnap = jkaLogicClTicks; s_logicScrSnap = jkaLogicScrTicks; s_logicSndSnap = jkaLogicSndTicks; /* M5B55 CLSPLIT */
+	for (int i = 0; i < 8; i++) s_cgSnap[i] = jkaCgTicks[i]; /* M5B57 CGSPLIT */
 	jkaG2TimReset();
 	jkaGLDebugResetTexFrameStats();
 	s_frameHist[0] = s_frameHist[1] = s_frameHist[2] = s_frameHist[3] = 0;
@@ -732,12 +737,21 @@ void M4_RunClient(void) {
 						 (double)(jkaLogicClTicks - s_logicClSnap) / 268123.480 / (double)wf,
 						 (double)(jkaLogicScrTicks - s_logicScrSnap) / 268123.480 / (double)wf,
 						 (double)(jkaLogicSndTicks - s_logicSndSnap) / 268123.480 / (double)wf);
+					/* M5B57 CGSPLIT: cgame's frame by part, ms per frame. portal and
+					 * draw include the renderer's scene setup they call. */
+					{ double c[8]; for (int i = 0; i < 8; i++) c[i] = (double)(jkaCgTicks[i] - s_cgSnap[i]) / 268123.480 / (double)wf;
+					  HLog("M5B57 CGSPLIT cg=%.2f snap+predict=%.2f portal=%.2f ents=%.2f marks+misc=%.2f fx=%.2f localents=%.2f draw=%.2f rest=%.2f",
+						   c[7], c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7] - (c[0]+c[1]+c[2]+c[3]+c[4]+c[5]+c[6])); }
 					{ unsigned tu = 0, tb = 0; unsigned long long tt = 0;
 					  jkaGLDebugTexFrameStats(&tu, &tb, &tt);
 					  HLog("M5B19 TEXFRAME uploads=%u bytes=%u ms=%.2f", tu, tb, (double)tt / 268123.480); }
-					HLog("M5B19 RE submits=%u verts=%u fetchVerts=%u fetchUnique=%u emits=%u",
+					HLog("M5B19 RE submits=%u verts=%u fetchVerts=%u fetchUnique=%u emits=%u fetchms=%.2f emitms=%.2f drawms=%.2f beginwaitms=%.2f (M5B57: GL layer ms per frame; fetch includes the begin wait)",
 						 ls.submits[0] + ls.submits[1], ls.verts[0] + ls.verts[1],
-						 ls.fetchVerts, ls.fetchUniqueVerts, ls.emits[0] + ls.emits[1]);
+						 ls.fetchVerts, ls.fetchUniqueVerts, ls.emits[0] + ls.emits[1],
+						 (double)ls.fetchTicks / 268123.480 / (double)wf, (double)ls.emitTicks / 268123.480 / (double)wf,
+						 (double)ls.drawTicks / 268123.480 / (double)wf,
+						 (double)(jkaGlBeginWaitTicks - s_beginWaitSnap) / 268123.480 / (double)wf);
+					s_beginWaitSnap = jkaGlBeginWaitTicks;
 					HLog("M5B19 FRAMEHIST le16=%u le33=%u le50=%u gt50=%u worst=%.2f",
 						 s_frameHist[0], s_frameHist[1], s_frameHist[2], s_frameHist[3], s_frameWorstMs);
 					BundleSnapReset();

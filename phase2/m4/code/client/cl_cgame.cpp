@@ -1474,6 +1474,9 @@ qboolean CL_GameCommand( void ) {
 CL_CGameRendering
 =====================
 */
+#ifdef __3DS__
+extern "C" { extern volatile unsigned long long jkaCgTicks[8]; unsigned long long JK_LogicTick( void ); } /* M5B57 CGSPLIT */
+#endif
 void CL_CGameRendering( stereoFrame_t stereo ) {
 #if 0
 	if ( cls.state == CA_ACTIVE ) {
@@ -1490,7 +1493,13 @@ void CL_CGameRendering( stereoFrame_t stereo ) {
 		timei-=0;
 	}
 	re.G2API_SetTime(cl.serverTime,G2T_CG_TIME);
+#ifdef __3DS__
+	{ const unsigned long long jkcgT0 = JK_LogicTick();
+	  VM_Call( CG_DRAW_ACTIVE_FRAME,timei, stereo, qfalse );
+	  jkaCgTicks[7] += JK_LogicTick() - jkcgT0; } /* M5B57 CGSPLIT: whole cgame frame */
+#else
 	VM_Call( CG_DRAW_ACTIVE_FRAME,timei, stereo, qfalse );
+#endif
 //	VM_Debug( 0 );
 }
 

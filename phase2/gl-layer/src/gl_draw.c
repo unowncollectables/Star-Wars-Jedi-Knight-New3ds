@@ -42,6 +42,7 @@
  * On host builds the tick source is 0, so the counters stay 0 — same
  * pattern as the submit accumulators. */
 volatile unsigned long long jkaGlFetchTicks = 0;
+volatile unsigned int jkaGlDenseDraws = 0; /* M5B57 DENSEFETCH draws */
 volatile unsigned int jkaGlFetchVerts = 0;
 volatile unsigned int jkaGlFetchFastVerts = 0;
 /* Night-shift perf (candidate 1): unique vertices actually fetched.
@@ -74,6 +75,21 @@ int  jkaGLDebugIndexedOpt(void) { return jkaIndexedOpt; }
 /* Current attributes + immediate accumulator                          */
 /* ------------------------------------------------------------------ */
 static GLfloat jkaCurColor[4] = { 1, 1, 1, 1 };
+/* JK M5B57 BYTECOLOR: vertex colours travel as bytes. A float colour is
+ * clamped to [0,1] (as GL clamps it before rasterising) and rounded to
+ * the nearest 1/255; byte array colours are copied as they are. The
+ * current colour is kept in both forms. */
+static unsigned char jkaCurColorB[4] = { 255, 255, 255, 255 };
+static inline unsigned char jkaColF2B(float f)
+{
+    if (!(f > 0.0f)) return 0;
+    if (f >= 1.0f) return 255;
+    return (unsigned char)(f * 255.0f + 0.5f);
+}
+static void jkaCurColorSync(void)
+{
+    int i; for (i = 0; i < 4; i++) jkaCurColorB[i] = jkaColF2B(jkaCurColor[i]);
+}
 static GLfloat jkaCurTC[JKA_MAX_UNITS][2] = { {0,0}, {0,0} };
 
 /* Build 12 red-smear ladder phase P-D (instrumentation only): when
@@ -172,13 +188,12 @@ static void fetchVertex(GLint idx, JkaVertex *out)
 
     if (jkaState.colorArray && jkaState.cptr.ptr)
     {
-        out->col[0] = fetchComp(&jkaState.cptr, idx, 0, 1);
-        out->col[1] = jkaState.cptr.size >= 2 ? fetchComp(&jkaState.cptr, idx, 1, 1) : 0.0f;
-        out->col[2] = jkaState.cptr.size >= 3 ? fetchComp(&jkaState.cptr, idx, 2, 1) : 0.0f;
-        out->col[3] = jkaState.cptr.size >= 4 ? fetchComp(&jkaState.cptr, idx, 3, 1) : 1.0f;
+        out->col[0] = jkaColF2B(fetchComp(&jkaState.cptr, idx, 0, 1));
+        out->col[1] = jkaColF2B(jkaState.cptr.size >= 2 ? fetchComp(&jkaState.cptr, idx, 1, 1) : 0.0f);
+        out->col[2] = jkaColF2B(jkaState.cptr.size >= 3 ? fetchComp(&jkaState.cptr, idx, 2, 1) : 0.0f);
+        out->col[3] = jkaColF2B(jkaState.cptr.size >= 4 ? fetchComp(&jkaState.cptr, idx, 3, 1) : 1.0f);
     } else {
-        out->col[0] = jkaCurColor[0]; out->col[1] = jkaCurColor[1];
-        out->col[2] = jkaCurColor[2]; out->col[3] = jkaCurColor[3];
+        memcpy(out->col, jkaCurColorB, 4);
     }
 
     for (u = 0; u < JKA_MAX_UNITS; u++)
@@ -282,14 +297,9 @@ JKA_FORCE_INLINE void fetchVertexFast(GLint idx, JkaVertex *out, const JkaFastLa
     memcpy(out->pos, fl->posBase + (size_t)idx * 16, 3 * sizeof(float));
     if (fl->colBase)
     {
-        const unsigned char *c = fl->colBase + (size_t)idx * 4;
-        out->col[0] = jkaUbyteNorm[c[0]];
-        out->col[1] = jkaUbyteNorm[c[1]];
-        out->col[2] = jkaUbyteNorm[c[2]];
-        out->col[3] = jkaUbyteNorm[c[3]];
+        memcpy(out->col, fl->colBase + (size_t)idx * 4, 4);
     } else {
-        out->col[0] = jkaCurColor[0]; out->col[1] = jkaCurColor[1];
-        out->col[2] = jkaCurColor[2]; out->col[3] = jkaCurColor[3];
+        memcpy(out->col, jkaCurColorB, 4);
     }
     for (u = 0; u < JKA_MAX_UNITS; u++)
     {
@@ -310,14 +320,9 @@ JKA_FORCE_INLINE void fetchVertexFast1U(GLint idx, JkaVertex *out, const JkaFast
     memcpy(out->pos, fl->posBase + (size_t)idx * 16, 3 * sizeof(float));
     if (fl->colBase)
     {
-        const unsigned char *c = fl->colBase + (size_t)idx * 4;
-        out->col[0] = jkaUbyteNorm[c[0]];
-        out->col[1] = jkaUbyteNorm[c[1]];
-        out->col[2] = jkaUbyteNorm[c[2]];
-        out->col[3] = jkaUbyteNorm[c[3]];
+        memcpy(out->col, fl->colBase + (size_t)idx * 4, 4);
     } else {
-        out->col[0] = jkaCurColor[0]; out->col[1] = jkaCurColor[1];
-        out->col[2] = jkaCurColor[2]; out->col[3] = jkaCurColor[3];
+        memcpy(out->col, jkaCurColorB, 4);
     }
     if (fl->tcBase[0])
         memcpy(out->tc[0], fl->tcBase[0] + (size_t)idx * 8, 2 * sizeof(float));
@@ -456,8 +461,7 @@ static void pushCurrent(GLfloat x, GLfloat y, GLfloat z)
 {
     JkaVertex v;
     v.pos[0] = x; v.pos[1] = y; v.pos[2] = z;
-    v.col[0] = jkaCurColor[0]; v.col[1] = jkaCurColor[1];
-    v.col[2] = jkaCurColor[2]; v.col[3] = jkaCurColor[3];
+    memcpy(v.col, jkaCurColorB, 4);
     v.tc[0][0] = jkaCurTC[0][0]; v.tc[0][1] = jkaCurTC[0][1];
     v.tc[1][0] = jkaCurTC[1][0]; v.tc[1][1] = jkaCurTC[1][1];
     tcMaybeSwap(&v);
@@ -492,13 +496,14 @@ void jkaGLMultiTexCoord2fARB(GLenum target, GLfloat s, GLfloat t)
 }
 
 void jkaGLColor3f(GLfloat r, GLfloat g, GLfloat b)
-{ jkaCurColor[0] = r; jkaCurColor[1] = g; jkaCurColor[2] = b; }
+{ jkaCurColor[0] = r; jkaCurColor[1] = g; jkaCurColor[2] = b; jkaCurColorSync(); }
 void jkaGLColor4f(GLfloat r, GLfloat g, GLfloat b, GLfloat a)
-{ jkaCurColor[0] = r; jkaCurColor[1] = g; jkaCurColor[2] = b; jkaCurColor[3] = a; }
+{ jkaCurColor[0] = r; jkaCurColor[1] = g; jkaCurColor[2] = b; jkaCurColor[3] = a; jkaCurColorSync(); }
 void jkaGLColor4ub(GLubyte r, GLubyte g, GLubyte b, GLubyte a)
 {
     jkaCurColor[0] = r / 255.0f; jkaCurColor[1] = g / 255.0f;
     jkaCurColor[2] = b / 255.0f; jkaCurColor[3] = a / 255.0f;
+    jkaCurColorB[0] = r; jkaCurColorB[1] = g; jkaCurColorB[2] = b; jkaCurColorB[3] = a;
 }
 void jkaGLColor4ubv(const GLubyte *v)
 { if (v) jkaGLColor4ub(v[0], v[1], v[2], v[3]); }
@@ -681,7 +686,7 @@ static int drawElementsIndexed(GLenum mode, GLsizei count, GLenum type,
                                const GLvoid *indices, const JkaFastLayout *fl)
 {
     GLsizei i;
-    int trim, maxIdx = -1, uniq = 0;
+    int trim, maxIdx = -1, minIdx = 0x7fffffff, uniq = 0;
     JkaVertex *dstVerts;
     unsigned short *dstIdx;
     const unsigned long long ft0 = JKA_FETCH_TICK();
@@ -694,20 +699,81 @@ static int drawElementsIndexed(GLenum mode, GLsizei count, GLenum type,
     if (type == GL_UNSIGNED_INT)
     {
         const unsigned int *ib = (const unsigned int*)indices;
-        for (i = 0; i < trim; i++) if ((int)ib[i] > maxIdx) maxIdx = (int)ib[i];
+        for (i = 0; i < trim; i++) { const int x = (int)ib[i]; if (x > maxIdx) maxIdx = x; if (x < minIdx) minIdx = x; }
     }
     else if (type == GL_UNSIGNED_SHORT)
     {
         const unsigned short *ib = (const unsigned short*)indices;
-        for (i = 0; i < trim; i++) if ((int)ib[i] > maxIdx) maxIdx = (int)ib[i];
+        for (i = 0; i < trim; i++) { const int x = (int)ib[i]; if (x > maxIdx) maxIdx = x; if (x < minIdx) minIdx = x; }
     }
     else
     {
         const unsigned char *ib = (const unsigned char*)indices;
-        for (i = 0; i < trim; i++) if ((int)ib[i] > maxIdx) maxIdx = (int)ib[i];
+        for (i = 0; i < trim; i++) { const int x = (int)ib[i]; if (x > maxIdx) maxIdx = x; if (x < minIdx) minIdx = x; }
     }
-    /* Unique count <= maxIdx+1 must fit the u16 index + VBuf design. */
-    if (maxIdx < 0 || maxIdx >= 65536) return 0;
+    /* Unique count <= maxIdx+1 must fit the u16 index + VBuf design.
+     * M5B57: an index past INT_MAX reads as negative here; such an
+     * array takes the generic path instead of indexing the remap
+     * table with it. */
+    if (maxIdx < 0 || maxIdx >= 65536 || minIdx < 0) return 0;
+
+    /* JK M5B57 DENSEFETCH: the renderer's batches (tess) use every
+     * vertex from the lowest index to the highest, so the per-index
+     * remap below (a table cleared per draw, a lookup per index) only
+     * reordered the same vertices. When the index span is no larger
+     * than the index count, fetch the span in order and copy the
+     * indices shifted by the lowest one: the same vertices and the
+     * same triangles, in vertex-buffer order instead of first-use
+     * order. Sparse index arrays keep the remap path. */
+    {
+        const int span = maxIdx - minIdx + 1;
+        if (span <= trim)
+        {
+            JkaVertex *dv = jkaBackend_DirectVerts(span);
+            unsigned short *di;
+            int v;
+            if (!dv)
+            {
+                if (span > jkaUniqCap)
+                {
+                    JkaVertex *nb = (JkaVertex*)realloc(jkaUniqScratch, (size_t)span * sizeof(JkaVertex));
+                    if (!nb) return 0;
+                    jkaUniqScratch = nb; jkaUniqCap = span;
+                }
+                dv = jkaUniqScratch;
+            }
+            di = jkaBackend_DirectIndices(trim);
+            if (!di)
+            {
+                if (trim > jkaIdxCap)
+                {
+                    unsigned short *nb = (unsigned short*)realloc(jkaIdxScratch, (size_t)trim * sizeof(unsigned short));
+                    if (!nb) return 0;
+                    jkaIdxScratch = nb; jkaIdxCap = trim;
+                }
+                di = jkaIdxScratch;
+            }
+            if (!fl->tcBase[1])
+                for (v = 0; v < span; v++) fetchVertexFast1U((GLint)(minIdx + v), &dv[v], fl);
+            else
+                for (v = 0; v < span; v++) fetchVertexFast((GLint)(minIdx + v), &dv[v], fl);
+            if (type == GL_UNSIGNED_INT)
+            { const unsigned int *ib = (const unsigned int*)indices; for (i = 0; i < trim; i++) di[i] = (unsigned short)((int)ib[i] - minIdx); }
+            else if (type == GL_UNSIGNED_SHORT)
+            { const unsigned short *ib = (const unsigned short*)indices; for (i = 0; i < trim; i++) di[i] = (unsigned short)((int)ib[i] - minIdx); }
+            else
+            { const unsigned char *ib = (const unsigned char*)indices; for (i = 0; i < trim; i++) di[i] = (unsigned short)((int)ib[i] - minIdx); }
+            jkaGlFetchTicks += JKA_FETCH_TICK() - ft0;
+            jkaGlFetchVerts += (unsigned int)count;
+            jkaGlFetchFastVerts += (unsigned int)count;
+            jkaGlFetchUniqueVerts += (unsigned int)span;
+            jkaGlDenseDraws++;
+            if (count % 3)
+                jkaGL_Log("jkaGL: GL_TRIANGLES draw with %d verts (not a multiple of 3); trailing %d dropped", count, count % 3);
+            jkaBackend_SubmitIndexed(dv, span, di, trim);
+            return 1;
+        }
+    }
 
     if (maxIdx + 1 > jkaRemapCap)
     {

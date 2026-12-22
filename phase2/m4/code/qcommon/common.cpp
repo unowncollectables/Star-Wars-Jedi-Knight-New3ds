@@ -54,6 +54,7 @@ volatile unsigned long long jkaLogicGameTicks = 0;
 volatile unsigned long long jkaLogicClTicks = 0;
 volatile unsigned long long jkaLogicScrTicks = 0;
 volatile unsigned long long jkaLogicSndTicks = 0;
+volatile unsigned long long jkaCgTicks[8] = { 0 }; /* M5B57 CGSPLIT: cg_view.cpp sections, [7] = whole cgame frame */
 unsigned long long JK_LogicTick( void ) { return svcGetSystemTick(); } /* M5B55 CLSPLIT: tick source for TUs without the 3DS headers */
 volatile unsigned int jkaLogicCollideEvents = 0;
 volatile unsigned long long jkaLogicCollideTicks = 0;
