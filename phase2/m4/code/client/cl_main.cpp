@@ -909,6 +909,9 @@ void CL_Frame ( int msec,float fractionMsec ) {
 			S_StopSounds();		//kill em all but music
 			cl_skippingcin->modified=qfalse;
 			Com_Printf (S_COLOR_YELLOW "%s", SE_GetString("CON_TEXT_SKIPPING"));
+#ifdef __3DS__
+			Com_Printf ("M5B57 CINLOG in-engine cutscene skipped (skippingCinematic set)\n");
+#endif
 			SCR_UpdateScreen();
 		}
 	} else {
