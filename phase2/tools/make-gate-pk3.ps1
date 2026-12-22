@@ -138,6 +138,35 @@ if (Test-Path -LiteralPath $listPath) {
         }
     }
     $playerDirs = @{ "_humanoid" = $true }
+    foreach ($m in $Maps) { $playerDirs["_humanoid_" + $m.ToLowerInvariant()] = $true }   # per-level cutscene animations
+    $playerDirs["player"] = $true   # default player model/skin the game asks for
+    # characters that only the levels' cutscene scripts spawn: read the compiled scripts
+    # (scripts/<map>/... and any script an entity names, following scripts they run)
+    $playerFolders = @{}
+    foreach ($k in @($index.Keys)) { $q = $k.Split('/'); if ($q.Count -ge 4 -and $q[0] -eq "models" -and $q[1] -eq "players") { $playerFolders[$q[2]] = $true } }
+    $scriptQueue = New-Object System.Collections.Queue
+    $scriptSeen = @{}
+    foreach ($k in @($index.Keys)) {
+        foreach ($m in $Maps) { if ($k.StartsWith("scripts/" + $m.ToLowerInvariant() + "/") -and $k.EndsWith(".ibi")) { $scriptQueue.Enqueue($k) } }
+    }
+    foreach ($n in @($names.Keys)) { $sk = "scripts/" + $n + ".ibi"; if ($index.ContainsKey($sk)) { $scriptQueue.Enqueue($sk) } }
+    while ($scriptQueue.Count -gt 0) {
+        $sk = $scriptQueue.Dequeue()
+        if ($scriptSeen.ContainsKey($sk)) { continue }
+        $scriptSeen[$sk] = $true
+        $sb = ReadEntryBytes $index[$sk]
+        $str = [System.Text.Encoding]::ASCII.GetString($sb)
+        foreach ($mt in [regex]::Matches($str, '[A-Za-z0-9_/\.\-]{3,}')) {
+            $v = Norm $mt.Value
+            if ($npcModel.ContainsKey($v)) { $npcTypes[$v] = $true }
+            elseif ($playerFolders.ContainsKey($v)) { $playerDirs[$v] = $true }
+            if ($v.Contains("/")) {
+                $nx = "scripts/" + ($v -replace '\.ibi$', '') + ".ibi"
+                if ($index.ContainsKey($nx) -and -not $scriptSeen.ContainsKey($nx)) { $scriptQueue.Enqueue($nx) }
+                $names[($v -replace '\.(md3|glm|ase|jpg|tga|png|wav|mp3)$', '')] = $true; AddArea $v
+            }
+        }
+    }
     foreach ($t in $npcTypes.Keys) { if ($npcModel.ContainsKey($t)) { $playerDirs[$npcModel[$t]] = $true } else { $playerDirs[$t] = $true } }
     # always-needed shared data
     $always = @("shaders/", "scripts/", "ext_data/", "ui/", "strings/", "fonts/", "gfx/", "effects/",
@@ -158,7 +187,7 @@ if (Test-Path -LiteralPath $listPath) {
         }
         if ($take) { $want[$k] = $true }
     }
-    Write-Host ("Worked out from {0}: {1} files ({2} texture/model folders, {3} character folders)" -f ($Maps -join ", "), $want.Count, $areas.Count, $playerDirs.Count)
+    Write-Host ("Worked out from {0}: {1} files ({2} texture/model folders, {3} character folders, {4} scripts read)" -f ($Maps -join ", "), $want.Count, $areas.Count, $playerDirs.Count, $scriptSeen.Count)
 }
 
 # ---- write the small pk3
