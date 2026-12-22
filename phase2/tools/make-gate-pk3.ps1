@@ -18,15 +18,25 @@
 #    unless -WithSound (then sound effects and the levels' music, still
 #    no voice lines or video).
 #
+# Also: every small text/data file (.txt .cfg .skin .npc .menu .ibi ...)
+# anywhere, since the game reads some of them at every level start.
+#  -AllCharacters  every models/players folder (cutscene and menu models).
+#  -Skip x.pk3     leave out files already in x.pk3 (an earlier run), so a
+#                  second run makes only the extras; both packs load.
+#
 # Use (PowerShell, in the folder holding this script):
 #   powershell -ExecutionPolicy Bypass -File make-gate-pk3.ps1 -Base "D:\path\to\GameData\base"
+# Extras on top of an earlier jka-gate run:
+#   powershell -ExecutionPolicy Bypass -File make-gate-pk3.ps1 -Base "D:\path\to\GameData\base" -Out jka-gate2 -Skip jka-gate.pk3 -WithSound -AllCharacters
 param(
     [Parameter(Mandatory=$true)][string]$Base,
     [string[]]$Maps = @("yavin1", "yavin1b"),
     [string]$List = "files-used.txt",
     [string]$Out = "jka-gate",
     [int]$PartBytes = 9000000,
-    [switch]$WithSound
+    [switch]$WithSound,
+    [switch]$AllCharacters,
+    [string]$Skip = ""
 )
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.IO.Compression
@@ -42,7 +52,7 @@ function ReadEntryBytes($e) {
 function ReadEntryText($e) { return [System.Text.Encoding]::ASCII.GetString((ReadEntryBytes $e)) }
 
 # ---- open the pk3s; later names win (assets3 over assets0), as in the game
-$paks = Get-ChildItem -LiteralPath $Base -Filter "*.pk3" | Sort-Object Name
+$paks = Get-ChildItem -LiteralPath $Base -Filter "*.pk3" | Where-Object { $_.Name -match '\.pk3$' -and -not $_.Name.ToLowerInvariant().StartsWith("jka-gate") } | Sort-Object Name   # never read our own output
 if (-not $paks) { throw "No .pk3 files in $Base" }
 $zips = @(); $index = @{}   # path -> entry (last pk3 wins)
 foreach ($p in $paks) {
@@ -132,9 +142,14 @@ if (Test-Path -LiteralPath $listPath) {
     foreach ($k in @($index.Keys)) {
         if (-not ($k.StartsWith("ext_data/npcs/") -and $k.EndsWith(".npc"))) { continue }
         $text = [regex]::Replace((ReadEntryText $index[$k]), '//[^\n]*', '')
-        foreach ($mt in [regex]::Matches($text, '(?s)([A-Za-z0-9_]+)\s*\{(.*?)\n\}')) {
-            $pm = [regex]::Match($mt.Groups[2].Value, '(?i)playerModel\s+"?([A-Za-z0-9_]+)')
-            if ($pm.Success) { $npcModel[$mt.Groups[1].Value.ToLowerInvariant()] = $pm.Groups[1].Value.ToLowerInvariant() }
+        $tk = @([regex]::Matches($text, '\{|\}|"[^"]*"|[^\s\{\}"]+') | ForEach-Object { $_.Value })
+        $depth = 0; $cur = $null; $prev = $null
+        for ($ti = 0; $ti -lt $tk.Count; $ti++) {
+            $v = $tk[$ti]
+            if ($v -eq "{") { if ($depth -eq 0 -and $prev) { $cur = $prev.Trim('"').ToLowerInvariant() }; $depth++ }
+            elseif ($v -eq "}") { $depth--; if ($depth -lt 0) { $depth = 0 } }
+            elseif ($depth -eq 1 -and $cur -and $v -ieq "playerModel" -and $ti + 1 -lt $tk.Count) { $npcModel[$cur] = $tk[$ti + 1].Trim('"').ToLowerInvariant() }
+            $prev = $v
         }
     }
     $playerDirs = @{ "_humanoid" = $true }
@@ -161,6 +176,7 @@ if (Test-Path -LiteralPath $listPath) {
             if ($npcModel.ContainsKey($v)) { $npcTypes[$v] = $true }
             elseif ($playerFolders.ContainsKey($v)) { $playerDirs[$v] = $true }
             if ($v.Contains("/")) {
+                if ($WithSound -and $index.ContainsKey($v)) { $want[$v] = $true }
                 $nx = "scripts/" + ($v -replace '\.ibi$', '') + ".ibi"
                 if ($index.ContainsKey($nx) -and -not $scriptSeen.ContainsKey($nx)) { $scriptQueue.Enqueue($nx) }
                 $names[($v -replace '\.(md3|glm|ase|jpg|tga|png|wav|mp3)$', '')] = $true; AddArea $v
@@ -180,7 +196,8 @@ if (Test-Path -LiteralPath $listPath) {
             $q = $k.Split('/')
             if ($q.Count -ge 2 -and $q[0] -eq "textures" -and $areas.ContainsKey("textures/" + $q[1])) { $take = $true }
             elseif ($q.Count -ge 3 -and $q[0] -eq "models" -and $q[1] -eq "map_objects" -and $areas.ContainsKey("models/map_objects/" + $q[2])) { $take = $true }
-            elseif ($q.Count -ge 3 -and $q[0] -eq "models" -and $q[1] -eq "players" -and ($q[2].StartsWith("jedi_") -or $playerDirs.ContainsKey($q[2]))) { $take = $true }
+            elseif ($q.Count -ge 3 -and $q[0] -eq "models" -and $q[1] -eq "players" -and ($AllCharacters -or $q[2].StartsWith("jedi_") -or $playerDirs.ContainsKey($q[2]))) { $take = $true }
+            elseif ($k -match '\.(txt|cfg|skin|npc|sab|dat|efx|menu|shader|ibi|veh|vwp|str|ent|roff)$') { $take = $true }
             elseif ($names.ContainsKey(($k -replace '\.(jpg|tga|png|md3|glm|skin)$', ''))) { $take = $true }
             elseif ($WithSound -and $q[0] -eq "sound" -and -not ($q.Count -ge 2 -and $q[1] -eq "chars")) { $take = $true }
             elseif ($WithSound -and $q[0] -eq "music" -and ($musicFiles.ContainsKey($k) -or $musicFiles.ContainsKey(($k -replace '\.mp3$', '')))) { $take = $true }
@@ -188,6 +205,16 @@ if (Test-Path -LiteralPath $listPath) {
         if ($take) { $want[$k] = $true }
     }
     Write-Host ("Worked out from {0}: {1} files ({2} texture/model folders, {3} character folders, {4} scripts read)" -f ($Maps -join ", "), $want.Count, $areas.Count, $playerDirs.Count, $scriptSeen.Count)
+}
+
+# ---- leave out what an earlier pack already holds
+if ($Skip) {
+    $skipPath = $Skip; if (-not [System.IO.Path]::IsPathRooted($skipPath)) { $skipPath = Join-Path $here $skipPath }
+    if (-not (Test-Path -LiteralPath $skipPath)) { throw "Skip pack not found: $skipPath" }
+    if ((Resolve-Path -LiteralPath $skipPath).Path -eq (Join-Path $here ($Out + ".pk3"))) { throw "-Skip names the pack this run would write; use another -Out" }
+    $sz = [System.IO.Compression.ZipFile]::OpenRead($skipPath); $skipped = 0
+    try { foreach ($e in $sz.Entries) { $n = Norm $e.FullName; if ($want.ContainsKey($n)) { $want.Remove($n); $skipped++ } } } finally { $sz.Dispose() }
+    Write-Host ("Left out {0} files already in {1}" -f $skipped, $Skip)
 }
 
 # ---- write the small pk3
