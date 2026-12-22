@@ -1944,6 +1944,7 @@ void jkaGLBindTexture(GLenum target, GLuint texture)
 void jkaGLTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height,
                      GLint border, GLenum format, GLenum type, const GLvoid *pixels)
 {
+    jkaBackend_EnsureFrame(); /* M5B54 LATEBEGIN: GPU done with the last frame before texture memory changes */
     JkaTex *t;
     unsigned char *linear, *padded;
     int bpp = 4, is565 = 0, pw, ph;
@@ -2203,13 +2204,16 @@ static void texParamCommon(GLenum target, GLenum pname, GLint ip, GLfloat fp, in
 }
 
 void jkaGLTexParameteri(GLenum target, GLenum pname, GLint param)
-{ texParamCommon(target, pname, param, (GLfloat)param, 0); }
+{
+    jkaBackend_EnsureFrame(); /* M5B54 LATEBEGIN: GPU done with the last frame before texture memory changes */ texParamCommon(target, pname, param, (GLfloat)param, 0); }
 
 void jkaGLTexParameterf(GLenum target, GLenum pname, GLfloat param)
-{ texParamCommon(target, pname, (GLint)param, param, 1); }
+{
+    jkaBackend_EnsureFrame(); /* M5B54 LATEBEGIN: GPU done with the last frame before texture memory changes */ texParamCommon(target, pname, (GLint)param, param, 1); }
 
 void jkaGLTexParameterfv(GLenum target, GLenum pname, const GLfloat *params)
 {
+    jkaBackend_EnsureFrame(); /* M5B54 LATEBEGIN: GPU done with the last frame before texture memory changes */
     if (!params) { jkaSetError(GL_INVALID_VALUE); return; }
     texParamCommon(target, pname, (GLint)params[0], params[0], 1);
 }
@@ -2396,6 +2400,7 @@ unsigned jkaGLDebugTexSubFrozen(void) { return jkaGlTexSubFrozen; }
 void jkaGLTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
                         GLsizei width, GLsizei height, GLenum format, GLenum type, const GLvoid *pixels)
 {
+    jkaBackend_EnsureFrame(); /* M5B54 LATEBEGIN: GPU done with the last frame before texture memory changes */
     JkaTex *t;
     unsigned char *conv;
     int bpp = 4, is565 = 0, y;
@@ -2550,6 +2555,7 @@ void jkaGLTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset
 
 void jkaGLDeleteTextures(GLsizei n, const GLuint *textures)
 {
+    jkaBackend_EnsureFrame(); /* M5B54 LATEBEGIN: GPU done with the last frame before texture memory changes */
     GLsizei i; int u;
     if (n < 0) { jkaSetError(GL_INVALID_VALUE); return; }
     if (!textures) return;
@@ -2617,6 +2623,7 @@ void jkaGLTexReleaseCpuCopy(void)
 
 int jkaGLTexImageCached(const JkaTexCacheRec *rec, const void *bytes)
 {
+    jkaBackend_EnsureFrame(); /* M5B54 LATEBEGIN: GPU done with the last frame before texture memory changes */
     JkaTex *t = texFind(jkaTexBound[jkaState.activeUnit], 0);
     if (!t || !rec || !bytes || rec->w < 8 || rec->h < 8 || rec->w > 1024 || rec->h > 1024) return 0;
 #ifdef JKA_HAVE_C3D

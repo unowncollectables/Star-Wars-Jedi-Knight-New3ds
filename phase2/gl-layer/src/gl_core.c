@@ -477,10 +477,47 @@ static int jkaBeginFrameRaw(void)
         jkaFrameBeginAsyncMisses++;
         /* fall through to the shipped SYNCDRAW begin */
     }
-    return C3D_FrameBegin(C3D_FRAME_SYNCDRAW) ? 1 : 0;
+    /* JK M5B54 NOVSYNCWAIT: SYNCDRAW also waits for the next VBlank
+     * tick, up to 16.7 ms on top of the GPU wait. In game a frame takes
+     * ~100 ms, so that wait was pure loss; the screen swap itself still
+     * happens in VBlank (citro3d's VBlank handler), so nothing tears.
+     * Frames faster than 60 fps (menus) keep the sync as the frame cap. */
+    {
+        static u64 lastBeginMs = 0;
+        const u64 now = osGetTime();
+        const int fast = (now - lastBeginMs) < 20; /* 20 ms: VBlank-paced gaps read 16-17 ms */
+        lastBeginMs = now;
+        return C3D_FrameBegin(fast ? C3D_FRAME_SYNCDRAW : 0) ? 1 : 0;
+    }
+}
+
+/* JK M5B54 LATEBEGIN: WIN_Present presents and at once opens the next
+ * frame, and opening a frame waits for the GPU to finish the one just
+ * sent. The M5B52 run spent ~53 ms of CPU and ~58 ms of GPU per frame,
+ * one after the other (wall ~110 ms). Opening is now deferred to the
+ * first call that really needs an open frame (a draw, a clear, ring
+ * space, a texture change, Present), so game logic and the renderer's
+ * scene building for the next frame run while the GPU still draws the
+ * last one. */
+static int jkaBeginPending = 0;
+static void jkaBeginFrameNow(void);
+void jkaBackend_EnsureFrame(void)
+{
+    if (jkaBeginPending && !jkaInFrame)
+    {
+        jkaBeginPending = 0;
+        jkaBeginFrameNow();
+    }
 }
 
 void jkaBackend_BeginFrame(void)
+{
+    if (!jkaTarget) return;
+    if (jkaInFrame) return;
+    jkaBeginPending = 1;
+}
+
+static void jkaBeginFrameNow(void)
 {
     if (!jkaTarget) return;
     /* Registry class 13 (programme-support/audit-greps-jk.md), fixed
@@ -532,6 +569,7 @@ void jkaBackend_Present(int eye)
     JKWitnessStamp(JK_WP_ENDFRAME); /* M5B12 witness wp 12 */
     if (eye != 0)
         JKA_LOG_ONCE("jkaGL: Present(eye=%d) — Spike A is mono; rendering eye 0 only (scope R6)", eye);
+    jkaBackend_EnsureFrame(); /* M5B54 LATEBEGIN: a frame with no draws still presents */
     if (!jkaInFrame) return;
     /* M4-7: the M4-6 sentinel present hook that ran here is deleted
      * with the sentinel section (gl_texture.c). */
@@ -567,7 +605,7 @@ void jkaBackend_Present(int eye)
     }
 }
 
-int jkaBackend_InFrame(void) { return jkaInFrame; }
+int jkaBackend_InFrame(void) { return jkaInFrame || jkaBeginPending; } /* M5B54: a pending frame counts as open */
 unsigned jkaBackend_FrameCount(void) { return jkaFrames; }
 
 /* M5B14 Lane D: bottom target readiness for the UI module. */
@@ -591,7 +629,7 @@ int jkaGL_PumpBottomOnly(void)
      * (exit line loadpumps=0). Present the open frame -- the bottom
      * hook fires inside Present when dirty -- and re-open it, exactly
      * the interleave M4_LoadStage already performs mid-boot. */
-    if (jkaInFrame)
+    if (jkaInFrame || jkaBeginPending) /* M5B54: pending = open */
     {
         jkaBackend_Present(0);
         jkaBackend_BeginFrame();
@@ -618,7 +656,7 @@ void jkaBackend_Finish(void)
     /* Real fence when outside a frame (C3D_FrameSync waits for the GPU
      * frame-completion signal). Inside a frame citro3d offers no
      * mid-frame fence; commands flush at FrameEnd — logged once. */
-    if (jkaInFrame)
+    if (jkaInFrame || jkaBeginPending) /* M5B54: a pending frame counts as open */
         JKA_LOG_ONCE("jkaGL: Finish inside a frame: citro3d has no mid-frame fence; commands flush at FrameEnd (frame-granularity Finish)");
     else if (jkaTarget)
         C3D_FrameSync();
@@ -628,6 +666,7 @@ void jkaBackend_Clear(GLbitfield mask)
 {
     C3D_ClearBits bits = 0;
     u32 depthWord;
+    jkaBackend_EnsureFrame(); /* M5B54 LATEBEGIN */
     if (!jkaTarget || !jkaInFrame) return;
     if (mask & GL_COLOR_BUFFER_BIT) bits |= C3D_CLEAR_COLOR;
     if (mask & (GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT)) bits |= C3D_CLEAR_DEPTH;
@@ -1981,12 +2020,14 @@ static void drawChunksIndexed(const JkaVertex *verts, int vertCount,
  * streak-fan race; see the ring note above.) */
 JkaVertex *jkaBackend_DirectVerts(int vertCount)
 {
+    jkaBackend_EnsureFrame(); /* M5B54 LATEBEGIN: ring space is reused only after the GPU wait */
     if (!jkaVBuf || vertCount < 0 || vertCount > JKA_VBUF_VERTS) return NULL;
     return ringVerts(vertCount);
 }
 
 unsigned short *jkaBackend_DirectIndices(int indexCount)
 {
+    jkaBackend_EnsureFrame(); /* M5B54 LATEBEGIN: ring space is reused only after the GPU wait */
     if (!jkaIBuf || indexCount < 0 || indexCount > JKA_IBUF_INDICES) return NULL;
     return ringIndices(indexCount);
 }
@@ -2064,6 +2105,7 @@ static void jkaSubmitInternal(const JkaVertex *verts, int count,
 {
     int stateChanged, split;
     const int censusVerts = indices ? indexCount : count;
+    jkaBackend_EnsureFrame(); /* M5B54 LATEBEGIN */
     if (!jkaInFrame || !verts || censusVerts <= 0) return;
     JKWitnessStamp(JK_WP_SUBMIT); /* M5B12 witness wp 7: the layer's single submit choke point */
 
@@ -2261,6 +2303,7 @@ static unsigned jkaFramesHost = 0;
 int jkaBackend_Init(void) { return 1; }
 void jkaBackend_Shutdown(void) { }
 void jkaBackend_BeginFrame(void) { jkaInFrameHost = 1; jkaEmittedValid = GL_FALSE; }
+void jkaBackend_EnsureFrame(void) { }
 void jkaGLDebugSetFrameBeginAsync(int on) { (void)on; }
 int jkaGLDebugFrameBeginAsync(unsigned *misses) { if (misses) *misses = 0; return 0; }
 void jkaGLDebugGpuTimes(float *d, float *pr) { if (d) *d = 0.0f; if (pr) *pr = 0.0f; }
