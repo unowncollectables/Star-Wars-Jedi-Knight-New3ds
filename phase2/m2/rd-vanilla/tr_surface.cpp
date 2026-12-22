@@ -1304,14 +1304,28 @@ void RB_SurfaceMesh(md3Surface_t *surface) {
 		 * scaled by ScaleModelAxis) and origin, as the entity matrix did. */
 		extern int jkStaticSurfs;
 		const trRefEntity_t *ent = backEnd.currentEntity;
+		/* JK M5B56 STATICLEAN: only a lightingDiffuse stage reads these
+		 * colours, and nothing reads the normals after this (the merge
+		 * admits no environment maps, specular alpha, deforms or dynamic
+		 * light passes, and the diffuse colours are worked out here), so
+		 * the colours are made only when a stage uses them and the
+		 * normals stay as they are instead of being turned and
+		 * renormalised every vertex every frame. */
+		qboolean needLit = qfalse;
+		for ( int st = 0; st < tess.shader->numUnfoggedPasses; st++ ) {
+			if ( !tess.shader->stages[st].active ) break;
+			if ( tess.shader->stages[st].rgbGen == CGEN_LIGHTING_DIFFUSE ) { needLit = qtrue; break; }
+		}
 		const int ambientLightInt = ent->ambientLightInt;
 		const float *ax0 = ent->e.axis[0], *ax1 = ent->e.axis[1], *ax2 = ent->e.axis[2], *org = ent->e.origin;
 		const int first = tess.numVertexes, n = surface->numVerts;
 		for ( int v = first; v < first + n; v++ ) {
 			float *p = tess.xyz[v], *nm = tess.normal[v];
 			unsigned char *c = tess.vertexColors[v];
-			const float incoming = DotProduct( nm, ent->lightDir );
-			if ( incoming <= 0 ) {
+			const float incoming = needLit ? DotProduct( nm, ent->lightDir ) : 0.0f;
+			if ( !needLit ) {
+				/* colours unused by this shader */
+			} else if ( incoming <= 0 ) {
 				*(int *)c = ambientLightInt;
 			} else {
 				int k;
@@ -1324,13 +1338,8 @@ void RB_SurfaceMesh(md3Surface_t *surface) {
 			p[0] = org[0] + x * ax0[0] + y * ax1[0] + z * ax2[0];
 			p[1] = org[1] + x * ax0[1] + y * ax1[1] + z * ax2[1];
 			p[2] = org[2] + x * ax0[2] + y * ax1[2] + z * ax2[2];
-			const float nx = nm[0], ny = nm[1], nz = nm[2];
-			nm[0] = nx * ax0[0] + ny * ax1[0] + nz * ax2[0];
-			nm[1] = nx * ax0[1] + ny * ax1[1] + nz * ax2[1];
-			nm[2] = nx * ax0[2] + ny * ax1[2] + nz * ax2[2];
-			VectorNormalizeFast( nm );
 		}
-		tess.jkStaticLit = qtrue;
+		if ( needLit ) tess.jkStaticLit = qtrue;
 		jkStaticSurfs++;
 	}
 #endif

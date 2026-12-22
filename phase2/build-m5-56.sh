@@ -1,6 +1,7 @@
 # Builds the JK M5B56 SHIP build (tag M5B56) on the base tree.
 # M5B56 (61.0.0) = M5B55 (all of it, below) + (Dec 22):
 #   - QUIETVIDEO: the missing-video lines stay out of the on-screen text.
+#   - STATICLEAN: merged scenery skips the normal turn and unused colours.
 # M5B55 (60.0.0) = M5B54 (all of it) + deep frame rate round (Dec 22):
 #   - STATICMERGE: static scenery models (misc_model_static trees, rocks,
 #     grass: 270 in yavin1b) that share a shader now draw as one batch in
@@ -162,6 +163,7 @@ grep -q 'M5B53 B-CROUCH' $M4/platform3ds/sys_3ds_input.cpp || { echo "sys_3ds_in
 grep -q 'M5B52 SCENECENSUS' m2/rd-vanilla/tr_shade.cpp || { echo "tr_shade.cpp lacks the M5B52 SCENECENSUS"; exit 1; }
 grep -q 'M5B55 STATICMERGE' m2/rd-vanilla/tr_backend.cpp && grep -q 'M5B55 STATICMERGE' m2/rd-vanilla/tr_surface.cpp && grep -q 'M5B55 STATICMERGE' m2/rd-vanilla/tr_main.cpp && grep -q 'jkStaticLit' m2/rd-vanilla/tr_shade.cpp || { echo "rd-vanilla lacks the M5B55 STATICMERGE"; exit 1; }
 grep -q 'JK_ShaderSpriteMergeOK' m2/rd-vanilla/tr_backend.cpp && grep -q 'jkSpriteState' m2/rd-vanilla/tr_local.h || { echo "rd-vanilla lacks the M5B55 SPRITEMERGE"; exit 1; }
+grep -q 'M5B56 STATICLEAN' m2/rd-vanilla/tr_surface.cpp || { echo "tr_surface.cpp lacks the M5B56 STATICLEAN"; exit 1; }
 grep -q 'M5B56 QUIETVIDEO' $M4/code/qcommon/common.cpp || { echo "common.cpp lacks the M5B56 QUIETVIDEO"; exit 1; }
 grep -q 'M5B55 CLSPLIT' $M4/code/client/cl_main.cpp && grep -q 'M5B55 CLSPLIT' $M4/platform3ds/client_boot.cpp || { echo "m4 lacks the M5B55 CLSPLIT timers"; exit 1; }
 grep -q 'M5B55 TEXUNIT' gl-layer/src/gl_core.c && grep -q 'jkaTexUploadGen++' gl-layer/src/gl_texture.c || { echo "gl-layer lacks the M5B55 TEXUNIT"; exit 1; }
