@@ -1000,6 +1000,14 @@ fileHandle_t FS_SV_FOpenFileWrite( const char *filename ) {
 
 	Com_DPrintf( "writing to: %s\n", ospath );
 	fsh[f].handleFiles.file.o = fopen( ospath, "wb" );
+#ifdef __3DS__
+	/* JK M5B59 WRITEBUF: a stdio FILE on the SD card gets a 1 KiB buffer
+	 * here (the device reports no block size), so a save game reached the
+	 * card 1 KiB at a time: the first yavin1b autosave held the game for
+	 * ~5 s in Nate's M5B58 log. 64 KB writes instead (stdio allocates the
+	 * buffer at the first write; if it cannot, the default stays). */
+	if ( fsh[f].handleFiles.file.o ) setvbuf( fsh[f].handleFiles.file.o, NULL, _IOFBF, 64 * 1024 );
+#endif
 
 	Q_strncpyz( fsh[f].name, filename, sizeof( fsh[f].name ) );
 
@@ -1234,6 +1242,14 @@ fileHandle_t FS_FOpenFileWrite( const char *filename, qboolean safe ) {
 	// when running with +set logfile 1 +set developer 1
 	//Com_DPrintf( "writing to: %s\n", ospath );
 	fsh[f].handleFiles.file.o = fopen( ospath, "wb" );
+#ifdef __3DS__
+	/* JK M5B59 WRITEBUF: a stdio FILE on the SD card gets a 1 KiB buffer
+	 * here (the device reports no block size), so a save game reached the
+	 * card 1 KiB at a time: the first yavin1b autosave held the game for
+	 * ~5 s in Nate's M5B58 log. 64 KB writes instead (stdio allocates the
+	 * buffer at the first write; if it cannot, the default stays). */
+	if ( fsh[f].handleFiles.file.o ) setvbuf( fsh[f].handleFiles.file.o, NULL, _IOFBF, 64 * 1024 );
+#endif
 
 	Q_strncpyz( fsh[f].name, filename, sizeof( fsh[f].name ) );
 
@@ -1280,6 +1296,14 @@ fileHandle_t FS_FOpenFileAppend( const char *filename ) {
 	}
 
 	fsh[f].handleFiles.file.o = fopen( ospath, "ab" );
+#ifdef __3DS__
+	/* JK M5B59 WRITEBUF: a stdio FILE on the SD card gets a 1 KiB buffer
+	 * here (the device reports no block size), so a save game reached the
+	 * card 1 KiB at a time: the first yavin1b autosave held the game for
+	 * ~5 s in Nate's M5B58 log. 64 KB writes instead (stdio allocates the
+	 * buffer at the first write; if it cannot, the default stays). */
+	if ( fsh[f].handleFiles.file.o ) setvbuf( fsh[f].handleFiles.file.o, NULL, _IOFBF, 64 * 1024 );
+#endif
 	fsh[f].handleSync = qfalse;
 	if (!fsh[f].handleFiles.file.o) {
 		f = 0;

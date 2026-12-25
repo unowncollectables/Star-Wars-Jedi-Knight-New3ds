@@ -179,6 +179,7 @@ grep -q 'M5B57 BYTECOLOR' gl-layer/shader/vshader.pica && grep -q 'GPU_UNSIGNED_
 grep -q 'JK_FS_FileExistsQuick' $M4/code/qcommon/files.cpp && grep -q 'M5B58 QUICKEXISTS' $M4/code/ui/ui_main.cpp || { echo "m4 lacks the M5B58 QUICKEXISTS"; exit 1; }
 grep -q 'M5B59 EARLYKICK' gl-layer/src/gl_core.c && grep -q 'r_jkEarlyKick' m2/rd-vanilla/tr_cmds.cpp || { echo "M5B59 EARLYKICK missing"; exit 1; }
 grep -q 'M5B59 TEXPACK' $M4/rd-vanilla/tr_image.cpp && grep -q 'JK_SdReplace' $M4/source/jk_sdfile.cpp && grep -q 'jkaGLTexImageCachedRead' gl-layer/src/gl_texture.c || { echo "M5B59 TEXPACK missing"; exit 1; }
+grep -q 'M5B59 SNDPACK' $M4/code/client/snd_mem.cpp && grep -q 'JK_SndPackSave' $M4/code/client/cl_cgame.cpp && grep -q 'M5B59 WRITEBUF' $M4/code/qcommon/files.cpp || { echo "M5B59 SNDPACK/WRITEBUF missing"; exit 1; }
 grep -q 'M5B57 DENSEFETCH' gl-layer/src/gl_draw.c || { echo "gl_draw.c lacks the M5B57 DENSEFETCH"; exit 1; }
 grep -q 'M5B56 STATICLEAN' m2/rd-vanilla/tr_surface.cpp || { echo "tr_surface.cpp lacks the M5B56 STATICLEAN"; exit 1; }
 [ -f $M4/code/game/g_main.cpp ] && [ ! -L $M4/code/game/g_main.cpp ] && grep -q 'M5B57 GAMESPLIT' $M4/code/game/g_main.cpp || { echo "g_main.cpp must be the vendored M5B57 GAMESPLIT copy"; exit 1; }

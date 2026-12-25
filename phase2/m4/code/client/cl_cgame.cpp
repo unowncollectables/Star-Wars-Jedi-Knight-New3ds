@@ -1601,9 +1601,15 @@ void CL_AdjustTimeDelta( void ) {
 CL_FirstSnapshot
 ==================
 */
+#ifdef __3DS__
+extern void JK_SndPackSave(const char *why);	/* M5B59 SNDPACK (snd_mem.cpp) */
+#endif
 void CL_FirstSnapshot( void ) {
 
 	re.RegisterMedia_LevelLoadEnd();
+#ifdef __3DS__
+	JK_SndPackSave("levelloadend");	/* M5B59 SNDPACK: the level's sounds, all loaded now */
+#endif
 
 	cls.state = CA_ACTIVE;
 

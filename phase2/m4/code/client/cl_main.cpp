@@ -159,6 +159,8 @@ void CL_FlushMemory( void ) {
 	 * in SV_SpawnServer), so everything loaded so far counts as
 	 * old. */
 	{
+		extern void JK_SndPackSave(const char *why);	/* M5B59 SNDPACK: sounds first played in the last level, before they are dropped */
+		JK_SndPackSave("maploadstart");
 		extern qboolean SND_RegisterAudio_LevelLoadEnd(qboolean bDeleteEverythingNotUsedThisLevel);
 		const int iBefore = Z_MemSize(TAG_SND_RAWDATA) + Z_MemSize(TAG_SND_MP3STREAMHDR);
 		SND_RegisterAudio_LevelLoadEnd(qtrue);

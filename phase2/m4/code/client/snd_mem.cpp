@@ -1004,11 +1004,310 @@ static qboolean S_LoadSound_Actual( sfx_t *sfx )
 // wrapper function for above so I can guarantee that we don't attempt any audio-dumping during this call because
 //	of a z_malloc() fail recovery...
 //
+#ifdef __3DS__
+#include "../../source/jk_loadprof.h" /* jkProfNow (M5B59) */
+#endif
+#ifdef __3DS__
+/* ===== JK M5B59 SNDPACK ======================================
+ * Every level change drops the last level's sounds (M5B47 SNDFLUSH),
+ * and every sound then loads again: pk3 inflate, MP3 decode, resample
+ * to the mixing rate. 16 s of the yavin1 load in Nate's M5B58 log.
+ * Finished 16-bit sounds now go into one data file,
+ * sdmc:/jka/cache/snd.jtd, appended in one go when a level finishes
+ * loading (and when the next one starts, for sounds first played in
+ * game), with a small index, snd.jti. Later loads read each sound
+ * straight into its sound memory and check it against the hash saved
+ * with it; anything missing, unreadable or changed loads from the pk3
+ * as before. Sounds that stay MP3 and play from their MP3 data (voices,
+ * music) are not packed. s_sndpack 0 turns it off; deleting
+ * sdmc:/jka/cache rebuilds it. Key: the sound's name, the mixing rate
+ * and the sound language. */
+extern "C" {
+void JK_SdMkdir(const char *path);
+int  JK_SdWriteParts(const char *path, const void *const *parts, const unsigned *sizes, const unsigned *offsets, int count);
+int  JK_SdOpenRead(const char *path, unsigned *handleOut);
+int  JK_SdRead(unsigned handle, unsigned offset, void *dst, unsigned size);
+void JK_SdClose(unsigned handle);
+void JK_SdDelete(const char *path);
+int  JK_SdSize(const char *path, unsigned *sizeOut);
+int  JK_SdReplace(const char *from, const char *to);
+void HLog(const char *fmt, ...);
+}
+#define JK_SP_MAGIC		0x50534B4Au	/* "JKSP" */
+#define JK_SP_VERSION	1
+#define JK_SP_PROC		1
+#define JK_SP_INDEX		"/jka/cache/snd.jti"
+#define JK_SP_DATA		"/jka/cache/snd.jtd"
+#define JK_SP_NAMELEN	64
+#define JK_SP_MAXDATA	0x20000000u	/* 512 MB */
+typedef struct { unsigned magic, version, count, dataBytes, reserved[4]; } jkSpIdxHdr_t;
+typedef struct { unsigned keyHash, offset, samples, dataFnv, volRange, settings; } jkSpIdxEnt_t;	/* entry: name[64] then samples*2 bytes */
+
+static cvar_t		*s_sndpack = NULL;
+static int			jkSpLoaded = 0, jkSpBroken = 0, jkSpReadOpen = 0;
+static unsigned		jkSpReadHandle = 0;
+static jkSpIdxEnt_t	*jkSpIdx = NULL;
+static unsigned		jkSpCount = 0, jkSpCap = 0, jkSpDataBytes = 0;
+static int			*jkSpTable = NULL;
+static unsigned		jkSpTableSize = 0;
+static sfx_t		**jkSpPend = NULL;
+static unsigned		jkSpPendCount = 0, jkSpPendCap = 0;
+static unsigned		jkSpHits = 0, jkSpMisses = 0, jkSpBad = 0, jkSpSaved = 0;
+static unsigned long long jkSpHitTicks = 0;
+
+static unsigned JK_SpFnv(const void *p, unsigned n, unsigned h)
+{
+	const unsigned char *b = (const unsigned char *)p;
+	for (unsigned i = 0; i < n; i++) { h ^= b[i]; h *= 16777619u; }
+	return h;
+}
+static int JK_SpEnabled(void)
+{
+	if (!s_sndpack) s_sndpack = Cvar_Get("s_sndpack", "1", 0);
+	return s_sndpack && s_sndpack->integer;
+}
+static unsigned JK_SpSettings(void)
+{
+	const int vals[2] = { JK_SP_PROC, dma.speed };
+	unsigned h = JK_SpFnv(vals, sizeof(vals), 2166136261u);
+	const char *l1 = Cvar_VariableString("s_language"), *l2 = Cvar_VariableString("se_language");
+	h = JK_SpFnv(l1, (unsigned)strlen(l1), h); h ^= 0x2f; h *= 16777619u;
+	h = JK_SpFnv(l2, (unsigned)strlen(l2), h);
+	return h ? h : 1;
+}
+static void JK_SpName(const sfx_t *sfx, char out[JK_SP_NAMELEN])
+{
+	memset(out, 0, JK_SP_NAMELEN);
+	Q_strncpyz(out, sfx->sSoundName, JK_SP_NAMELEN);
+	Q_strlwr(out);
+}
+static void JK_SpTableBuild(void)
+{
+	unsigned want = 64;
+	while (want < jkSpCount * 2 + 16) want <<= 1;
+	if (want != jkSpTableSize)
+	{
+		int *nt = (int *)realloc(jkSpTable, want * sizeof(int));
+		if (!nt) { free(jkSpTable); jkSpTable = NULL; jkSpTableSize = 0; return; }
+		jkSpTable = nt; jkSpTableSize = want;
+	}
+	for (unsigned i = 0; i < jkSpTableSize; i++) jkSpTable[i] = -1;
+	for (unsigned e = 0; e < jkSpCount; e++)
+	{
+		unsigned slot = jkSpIdx[e].keyHash & (jkSpTableSize - 1);
+		while (jkSpTable[slot] >= 0) slot = (slot + 1) & (jkSpTableSize - 1);
+		jkSpTable[slot] = (int)e;
+	}
+}
+static int JK_SpIdxGrow(unsigned need)
+{
+	if (need <= jkSpCap) return 1;
+	unsigned nc = jkSpCap ? jkSpCap : 256;
+	while (nc < need) nc <<= 1;
+	jkSpIdxEnt_t *ni = (jkSpIdxEnt_t *)realloc(jkSpIdx, nc * sizeof(jkSpIdxEnt_t));
+	if (!ni) return 0;
+	jkSpIdx = ni; jkSpCap = nc;
+	return 1;
+}
+static void JK_SpLoadIndex(void)
+{
+	if (jkSpLoaded) return;
+	jkSpLoaded = 1;
+	jkSpCount = 0; jkSpDataBytes = 0;
+	unsigned fh = 0, dataSize = 0;
+	if (!JK_SdOpenRead(JK_SP_INDEX, &fh)) { JK_SpTableBuild(); return; }
+	jkSpIdxHdr_t ih;
+	int ok = JK_SdRead(fh, 0, &ih, sizeof(ih)) && ih.magic == JK_SP_MAGIC && ih.version == JK_SP_VERSION
+		&& ih.count < 200000 && JK_SpIdxGrow(ih.count)
+		&& (ih.count == 0 || JK_SdRead(fh, sizeof(ih), jkSpIdx, ih.count * sizeof(jkSpIdxEnt_t)));
+	JK_SdClose(fh);
+	if (ok) ok = JK_SdSize(JK_SP_DATA, &dataSize) && dataSize >= ih.dataBytes;
+	for (unsigned e = 0; ok && e < ih.count; e++)
+		ok = jkSpIdx[e].samples > 0 && jkSpIdx[e].samples < 0x8000000u && jkSpIdx[e].offset <= ih.dataBytes
+			&& JK_SP_NAMELEN + jkSpIdx[e].samples * 2u <= ih.dataBytes - jkSpIdx[e].offset;
+	if (!ok)
+	{
+		HLog("M5B59 SNDPACK LOADPROF index unreadable or does not match the data file; starting a new pack");
+		JK_SdDelete(JK_SP_INDEX);
+		JK_SdDelete(JK_SP_DATA);
+		JK_SpTableBuild();
+		return;
+	}
+	jkSpCount = ih.count;
+	jkSpDataBytes = ih.dataBytes;
+	JK_SpTableBuild();
+	HLog("M5B59 SNDPACK LOADPROF index %u sounds, %u KB", jkSpCount, jkSpDataBytes >> 10);
+}
+extern void JK_ZoneSoftBegin(void);
+extern void JK_ZoneSoftEnd(void);
+/* qtrue: the sound came from the pack */
+static qboolean JK_SpLookup(sfx_t *sfx)
+{
+	if (strlen(sfx->sSoundName) >= JK_SP_NAMELEN || sfx->sSoundName[0] == '*') return qfalse;
+	JK_SpLoadIndex();
+	if (!jkSpCount || !jkSpTable) return qfalse;
+	char name[JK_SP_NAMELEN], nameBuf[JK_SP_NAMELEN];
+	JK_SpName(sfx, name);
+	const unsigned settings = JK_SpSettings();
+	const unsigned kh = JK_SpFnv(name, (unsigned)strlen(name), 2166136261u) ^ settings;
+	for (unsigned slot = kh & (jkSpTableSize - 1); jkSpTable[slot] >= 0; slot = (slot + 1) & (jkSpTableSize - 1))
+	{
+		const jkSpIdxEnt_t *e = &jkSpIdx[jkSpTable[slot]];
+		if (e->keyHash != kh || e->settings != settings) continue;
+		if (!jkSpReadOpen)
+		{
+			if (!JK_SdOpenRead(JK_SP_DATA, &jkSpReadHandle)) return qfalse;
+			jkSpReadOpen = 1;
+		}
+		if (!JK_SdRead(jkSpReadHandle, e->offset, nameBuf, JK_SP_NAMELEN)) { jkSpBad++; return qfalse; }
+		nameBuf[JK_SP_NAMELEN - 1] = 0;
+		if (strcmp(nameBuf, name)) continue;	/* hash collision */
+		JK_ZoneSoftBegin();
+		short *pcm = (short *) SND_malloc( (int)e->samples * 2, sfx );
+		JK_ZoneSoftEnd();
+		if (!pcm) return qfalse;
+		if (!JK_SdRead(jkSpReadHandle, e->offset + JK_SP_NAMELEN, pcm, e->samples * 2u)
+			|| JK_SpFnv(pcm, e->samples * 2u, 2166136261u) != e->dataFnv)
+		{
+			Z_Free(pcm);
+			jkSpBad++;
+			HLog("M5B59 SNDPACK %s: pack bytes unreadable or changed; loading the file instead", name);
+			return qfalse;
+		}
+		SND_TouchSFX(sfx);
+		sfx->eSoundCompressionMethod = ct_16;
+		sfx->iSoundLengthInSamples = (int)e->samples;
+		sfx->pSoundData = pcm;
+		sfx->fVolRange = (float)e->volRange;
+		return qtrue;
+	}
+	return qfalse;
+}
+static void JK_SpNoteMiss(sfx_t *sfx)
+{
+	if (jkSpBroken || strlen(sfx->sSoundName) >= JK_SP_NAMELEN) return;
+	for (unsigned i = 0; i < jkSpPendCount; i++) if (jkSpPend[i] == sfx) return;
+	if (jkSpPendCount == jkSpPendCap)
+	{
+		const unsigned nc = jkSpPendCap ? jkSpPendCap * 2 : 128;
+		sfx_t **np = (sfx_t **)realloc(jkSpPend, nc * sizeof(sfx_t *));
+		if (!np) return;
+		jkSpPend = np; jkSpPendCap = nc;
+	}
+	jkSpPend[jkSpPendCount++] = sfx;
+}
+/* Appends every noted sound still in memory as 16-bit samples to snd.jtd
+ * in one write, then rewrites snd.jti. */
+void JK_SndPackSave(const char *why)
+{
+	if (!JK_SpEnabled() || !jkSpPendCount || jkSpBroken) { jkSpPendCount = 0; return; }
+	const unsigned long long t0 = jkProfNow();
+	JK_SpLoadIndex();
+	if (jkSpReadOpen) { JK_SdClose(jkSpReadHandle); jkSpReadOpen = 0; }
+	const unsigned settings = JK_SpSettings();
+	char *names = (char *)malloc(jkSpPendCount * JK_SP_NAMELEN);
+	const void **parts = (const void **)malloc(jkSpPendCount * 2 * sizeof(void *));
+	unsigned *sizes = (unsigned *)malloc(jkSpPendCount * 2 * sizeof(unsigned));
+	unsigned *offs = (unsigned *)malloc(jkSpPendCount * 2 * sizeof(unsigned));
+	jkSpIdxEnt_t *ents = (jkSpIdxEnt_t *)malloc(jkSpPendCount * sizeof(jkSpIdxEnt_t));
+	if (!names || !parts || !sizes || !offs || !ents || !JK_SpIdxGrow(jkSpCount + jkSpPendCount))
+	{
+		free(names); free(parts); free(sizes); free(offs); free(ents);
+		HLog("M5B59 SNDPACK LOADPROF %s: no memory to save %u sounds; they load from the files next time", why, jkSpPendCount);
+		jkSpPendCount = 0;
+		return;
+	}
+	const unsigned oldData = jkSpDataBytes;
+	unsigned n = 0, np = 0, fofs = jkSpDataBytes, skipped = 0;
+	for (unsigned i = 0; i < jkSpPendCount; i++)
+	{
+		sfx_t *sfx = jkSpPend[i];
+		if (!sfx->bInMemory || sfx->bDefaultSound || !sfx->pSoundData || sfx->pMP3StreamHeader
+			|| sfx->eSoundCompressionMethod != ct_16 || sfx->iSoundLengthInSamples <= 0) { skipped++; continue; }
+		char *nm = names + n * JK_SP_NAMELEN;
+		JK_SpName(sfx, nm);
+		const unsigned kh = JK_SpFnv(nm, (unsigned)strlen(nm), 2166136261u) ^ settings;
+		int dup = 0;
+		for (unsigned k = 0; k < n && !dup; k++) dup = ents[k].keyHash == kh;
+		if (!dup && jkSpTable)
+			for (unsigned slot = kh & (jkSpTableSize - 1); jkSpTable[slot] >= 0 && !dup; slot = (slot + 1) & (jkSpTableSize - 1))
+				dup = jkSpIdx[jkSpTable[slot]].keyHash == kh && jkSpIdx[jkSpTable[slot]].settings == settings;
+		if (dup) continue;
+		const unsigned bytes = (unsigned)sfx->iSoundLengthInSamples * 2u;
+		if (fofs + JK_SP_NAMELEN + bytes > JK_SP_MAXDATA) break;
+		parts[np] = nm; sizes[np] = JK_SP_NAMELEN; offs[np] = fofs; np++;
+		parts[np] = sfx->pSoundData; sizes[np] = bytes; offs[np] = fofs + JK_SP_NAMELEN; np++;
+		ents[n].keyHash = kh;
+		ents[n].offset = fofs;
+		ents[n].samples = (unsigned)sfx->iSoundLengthInSamples;
+		ents[n].dataFnv = JK_SpFnv(sfx->pSoundData, bytes, 2166136261u);
+		ents[n].volRange = (unsigned)sfx->fVolRange;
+		ents[n].settings = settings;
+		n++;
+		fofs += JK_SP_NAMELEN + bytes;
+	}
+	jkSpPendCount = 0;
+	int ok = 1;
+	if (n)
+	{
+		JK_SdMkdir("/jka");
+		JK_SdMkdir("/jka/cache");
+		ok = JK_SdWriteParts(JK_SP_DATA, parts, sizes, offs, (int)np);
+		if (ok)
+		{
+			memcpy(jkSpIdx + jkSpCount, ents, n * sizeof(jkSpIdxEnt_t));
+			jkSpIdxHdr_t ih;
+			memset(&ih, 0, sizeof(ih));
+			ih.magic = JK_SP_MAGIC; ih.version = JK_SP_VERSION;
+			ih.count = jkSpCount + n; ih.dataBytes = fofs;
+			const void *ip[2] = { &ih, jkSpIdx };
+			const unsigned is[2] = { sizeof(ih), ih.count * (unsigned)sizeof(jkSpIdxEnt_t) };
+			const unsigned io[2] = { 0, sizeof(ih) };
+			JK_SdDelete(JK_SP_INDEX ".tmp");
+			ok = JK_SdWriteParts(JK_SP_INDEX ".tmp", ip, is, io, 2) && JK_SdReplace(JK_SP_INDEX ".tmp", JK_SP_INDEX);
+			if (ok) { jkSpCount = ih.count; jkSpDataBytes = fofs; JK_SpTableBuild(); jkSpSaved += n; }
+		}
+		if (!ok)
+		{
+			jkSpBroken = 1;
+			HLog("M5B59 SNDPACK LOADPROF %s: saving failed; the pack keeps what it had and saving stops this session", why);
+		}
+	}
+	free(names); free(parts); free(sizes); free(offs); free(ents);
+	HLog("M5B59 SNDPACK LOADPROF %s saved=%u (%u KB) notpacked=%u in %u ms; pack now %u sounds %u KB; hits=%u (%u ms) misses=%u bad=%u",
+		why, ok ? n : 0, ok && n ? (fofs - oldData) >> 10 : 0, skipped, (unsigned)((jkProfNow() - t0) / 268111u),
+		jkSpCount, jkSpDataBytes >> 10, jkSpHits, (unsigned)(jkSpHitTicks / 268111u), jkSpMisses, jkSpBad);
+}
+#endif
+
 qboolean S_LoadSound( sfx_t *sfx )
 {
 	gbInsideLoadSound = qtrue;	// !!!!!!!!!!!!!
 
+#ifdef __3DS__
+		/* JK M5B59 SNDPACK */
+		const int jkSpOn = JK_SpEnabled();
+		if (jkSpOn)
+		{
+			const unsigned long long jkSpT0 = jkProfNow();
+			const qboolean jkHit = JK_SpLookup(sfx);
+			jkSpHitTicks += jkProfNow() - jkSpT0;
+			if (jkHit)
+			{
+				jkSpHits++;
+				gbInsideLoadSound = qfalse;
+				return qtrue;
+			}
+		}
 		qboolean bReturn = S_LoadSound_Actual( sfx );
+		if (jkSpOn && bReturn)
+		{
+			jkSpMisses++;
+			JK_SpNoteMiss(sfx);
+		}
+#else
+		qboolean bReturn = S_LoadSound_Actual( sfx );
+#endif
 
 	gbInsideLoadSound = qfalse;	// !!!!!!!!!!!!!
 
