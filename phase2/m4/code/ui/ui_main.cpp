@@ -2714,6 +2714,17 @@ void UI_Shutdown( void )
 UI_Init
 =================
 */
+#ifdef __3DS__
+/* M5B60 UIMENUSPLIT: timed stand-ins for the menu loader's registrations */
+static qhandle_t (*jkUiShaderFn)(const char *) = NULL;
+static sfxHandle_t (*jkUiSoundFn)(const char *, qboolean) = NULL;
+static qhandle_t (*jkUiModelFn)(const char *) = NULL;
+static unsigned long long jkUiRegTicks[3];
+static unsigned int jkUiRegCount[3];
+static qhandle_t JK_UiShaderTimed( const char *n ) { unsigned long long t = jkProfNow(); qhandle_t h = jkUiShaderFn(n); jkUiRegTicks[0] += jkProfNow() - t; jkUiRegCount[0]++; return h; }
+static sfxHandle_t JK_UiSoundTimed( const char *n, qboolean c ) { unsigned long long t = jkProfNow(); sfxHandle_t h = jkUiSoundFn(n, c); jkUiRegTicks[1] += jkProfNow() - t; jkUiRegCount[1]++; return h; }
+static qhandle_t JK_UiModelTimed( const char *n ) { unsigned long long t = jkProfNow(); qhandle_t h = jkUiModelFn(n); jkUiRegTicks[2] += jkProfNow() - t; jkUiRegCount[2]++; return h; }
+#endif
 void _UI_Init( qboolean inGameLoad )
 {
 	unsigned long long jkT0 = jkProfNow();
@@ -2842,6 +2853,23 @@ void _UI_Init( qboolean inGameLoad )
 		menuSet = "ui/menus.txt";
 	}
 
+#ifdef __3DS__
+	/* JK M5B60 UIMENUSPLIT: where UI_menus goes (it was 11 s of the yavin1
+	 * load on hardware in M5B58): asset registration by kind, the image
+	 * work inside it, file reads, and the rest (menu text parsing). */
+	unsigned long long jkUiProf0[16];
+	for (int i = 0; i < 16; i++) jkUiProf0[i] = jkProfTicks[i];
+	qhandle_t (*jkUiShaderOrig)(const char *) = ui.R_RegisterShaderNoMip;
+	sfxHandle_t (*jkUiSoundOrig)(const char *, qboolean) = uiInfo.uiDC.registerSound;
+	qhandle_t (*jkUiModelOrig)(const char *) = uiInfo.uiDC.registerModel;
+	jkUiShaderFn = jkUiShaderOrig; jkUiSoundFn = jkUiSoundOrig; jkUiModelFn = jkUiModelOrig;
+	jkUiRegTicks[0] = jkUiRegTicks[1] = jkUiRegTicks[2] = 0;
+	jkUiRegCount[0] = jkUiRegCount[1] = jkUiRegCount[2] = 0;
+	ui.R_RegisterShaderNoMip = JK_UiShaderTimed;
+	uiInfo.uiDC.registerSound = JK_UiSoundTimed;
+	uiInfo.uiDC.registerModel = JK_UiModelTimed;
+	const unsigned long long jkUiM0 = jkProfNow();
+#endif
 #ifndef JK2_MODE
 	if (inGameLoad)
 	{
@@ -2852,6 +2880,26 @@ void _UI_Init( qboolean inGameLoad )
 	{
 		UI_LoadMenus(menuSet, qtrue);
 	}
+#ifdef __3DS__
+	{
+		ui.R_RegisterShaderNoMip = jkUiShaderOrig;
+		uiInfo.uiDC.registerSound = jkUiSoundOrig;
+		uiInfo.uiDC.registerModel = jkUiModelOrig;
+		const double tpm = 268111.856;
+		const double tot = (jkProfNow() - jkUiM0) / tpm;
+		const double reg = (jkUiRegTicks[0] + jkUiRegTicks[1] + jkUiRegTicks[2]) / tpm;
+		const double fsr = (jkProfTicks[JKP_FSREAD] - jkUiProf0[JKP_FSREAD]) / tpm;
+		Com_Printf("M5B60 UIMENUSPLIT %s total=%.0f ms: shaders=%.0f (%u) sounds=%.0f (%u) models=%.0f (%u) | inside: texpack=%.0f decode=%.0f upload=%.0f etc1=%.0f sndreg=%.0f | fsread=%.0f (all) | parse+rest=%.0f\n",
+				   inGameLoad ? "ingame" : "boot", tot,
+				   jkUiRegTicks[0] / tpm, jkUiRegCount[0], jkUiRegTicks[1] / tpm, jkUiRegCount[1], jkUiRegTicks[2] / tpm, jkUiRegCount[2],
+				   (jkProfTicks[JKP_PNGDECODE] - jkUiProf0[JKP_PNGDECODE]) / tpm,
+				   (jkProfTicks[JKP_IMGDECODE] - jkUiProf0[JKP_IMGDECODE]) / tpm,
+				   (jkProfTicks[JKP_IMGUPLOAD] - jkUiProf0[JKP_IMGUPLOAD]) / tpm,
+				   (jkProfTicks[JKP_ETC1] - jkUiProf0[JKP_ETC1]) / tpm,
+				   (jkProfTicks[JKP_SNDREG] - jkUiProf0[JKP_SNDREG]) / tpm,
+				   fsr, tot - reg);
+	}
+#endif
 
 	jkProfStep(JKP_UISTEP, jkT0, "UI_menus"); jkT0 = jkProfNow();
 	Menus_CloseAll();
