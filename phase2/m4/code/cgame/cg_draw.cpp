@@ -4235,6 +4235,8 @@ Perform all drawing needed to completely fill the screen
 extern "C" unsigned long long JK_LogicTick( void );
 extern unsigned long long jkCgEntTicks[6];
 extern unsigned int jkCgEntCount[6];
+extern unsigned long long jkCgPlayerBone, jkCgPlayerBolt;
+extern unsigned int jkCgPlayerBoneN, jkCgPlayerBoltN;
 static unsigned long long jkCgDrawTicks[2] = { 0 };
 static int jkCgDrawFrames = 0;
 static void CG_JkDrawActive_Body( stereoFrame_t stereoView );
@@ -4244,12 +4246,14 @@ void CG_DrawActive( stereoFrame_t stereoView )
 	if (++jkCgDrawFrames >= 600)
 	{
 		const double tpm = 268111.856, f = (double)jkCgDrawFrames;
-		Com_Printf("M5B60 CGDRAW 600f renderscene=%.2f hud2d=%.2f | ents: common=%.2f players=%.2f (%.1f) general=%.2f (%.1f) movers=%.2f (%.1f) missiles=%.2f (%.1f) other=%.2f (%.1f) ms/frame (entities/frame)\n",
+		Com_Printf("M5B60 CGDRAW 600f renderscene=%.2f hud2d=%.2f | ents: common=%.2f players=%.2f (%.1f) general=%.2f (%.1f) movers=%.2f (%.1f) missiles=%.2f (%.1f) other=%.2f (%.1f) ms/frame (entities/frame) | in players: skeleton=%.2f (%.1f) boltmatrix=%.2f (%.1f, incl. skeleton)\n",
 				   jkCgDrawTicks[0] / tpm / f, jkCgDrawTicks[1] / tpm / f,
 				   jkCgEntTicks[0] / tpm / f,
 				   jkCgEntTicks[1] / tpm / f, jkCgEntCount[1] / f, jkCgEntTicks[2] / tpm / f, jkCgEntCount[2] / f,
 				   jkCgEntTicks[3] / tpm / f, jkCgEntCount[3] / f, jkCgEntTicks[4] / tpm / f, jkCgEntCount[4] / f,
-				   jkCgEntTicks[5] / tpm / f, jkCgEntCount[5] / f);
+				   jkCgEntTicks[5] / tpm / f, jkCgEntCount[5] / f,
+				   jkCgPlayerBone / tpm / f, jkCgPlayerBoneN / f, jkCgPlayerBolt / tpm / f, jkCgPlayerBoltN / f);
+		jkCgPlayerBone = jkCgPlayerBolt = 0; jkCgPlayerBoneN = jkCgPlayerBoltN = 0;
 		jkCgDrawFrames = 0;
 		jkCgDrawTicks[0] = jkCgDrawTicks[1] = 0;
 		for (int i = 0; i < 6; i++) { jkCgEntTicks[i] = 0; jkCgEntCount[i] = 0; }

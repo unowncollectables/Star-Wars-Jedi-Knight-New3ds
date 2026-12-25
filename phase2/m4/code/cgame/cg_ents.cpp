@@ -2353,6 +2353,9 @@ CG_AddCEntity
 extern "C" unsigned long long JK_LogicTick( void );
 unsigned long long jkCgEntTicks[6] = { 0 };
 unsigned int jkCgEntCount[6] = { 0 };
+extern "C" { extern volatile unsigned long long jkG2BoneTicks, jkG2BoltTicks; extern volatile unsigned int jkG2BoneCalls, jkG2BoltCalls; }
+unsigned long long jkCgPlayerBone = 0, jkCgPlayerBolt = 0;	/* skeleton work inside CG_Player */
+unsigned int jkCgPlayerBoneN = 0, jkCgPlayerBoltN = 0;
 #endif
 static void CG_AddCEntity( centity_t *cent )
 {
@@ -2406,7 +2409,19 @@ Ghoul2 Insert End
 	}
 	{ unsigned long long n = JK_LogicTick(); jkCgEntTicks[0] += n - jkT0; jkT0 = n; }
 	jkCgEntCount[jkKind]++;
-	struct JkEntKindScope { int k; unsigned long long t; ~JkEntKindScope() { jkCgEntTicks[k] += JK_LogicTick() - t; } } jkEntScope = { jkKind, jkT0 };
+	struct JkEntKindScope
+	{
+		int k; unsigned long long t, b, l; unsigned int bn, ln;
+		~JkEntKindScope()
+		{
+			jkCgEntTicks[k] += JK_LogicTick() - t;
+			if (k == 1)
+			{
+				jkCgPlayerBone += jkG2BoneTicks - b; jkCgPlayerBolt += jkG2BoltTicks - l;
+				jkCgPlayerBoneN += jkG2BoneCalls - bn; jkCgPlayerBoltN += jkG2BoltCalls - ln;
+			}
+		}
+	} jkEntScope = { jkKind, jkT0, jkG2BoneTicks, jkG2BoltTicks, jkG2BoneCalls, jkG2BoltCalls };
 #endif
 
 	switch ( cent->currentState.eType ) {
