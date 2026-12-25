@@ -754,8 +754,14 @@ void SaveGhoul2InfoArray()
 }
 
 // this is the ONLY function to read entity states directly
+#ifdef __3DS__
+static void JK_PoseForget( void );	/* M5B60 POSECACHE: models removed, forget the kept pose */
+#endif
 void G2API_CleanGhoul2Models(CGhoul2Info_v &ghoul2)
 {
+#ifdef __3DS__
+	JK_PoseForget();
+#endif
 #ifdef _G2_GORE
 	G2API_ClearSkinGore ( ghoul2 );
 #endif
@@ -943,6 +949,9 @@ int G2API_GetSurfaceRenderStatus(CGhoul2Info *ghlInfo, const char *surfaceName)
 
 qboolean G2API_RemoveGhoul2Model(CGhoul2Info_v &ghlInfo, const int modelIndex)
 {
+#ifdef __3DS__
+	JK_PoseForget();
+#endif
 	// sanity check
 	if (!ghlInfo.size() || (ghlInfo.size() <= modelIndex) || modelIndex < 0 || (ghlInfo[modelIndex].mModelindex <0))
 	{
@@ -1723,9 +1732,17 @@ void G2API_DetachEnt(int *boltInfo)
 
 bool G2_NeedsRecalc(CGhoul2Info *ghlInfo,int frameNum);
 
+#ifdef __3DS__
+#include <3ds.h>
+extern "C" { extern volatile unsigned long long jkG2BoltTicks; extern volatile unsigned int jkG2BoltCalls; }
+struct JkG2BoltTimer { unsigned long long t; JkG2BoltTimer() : t(svcGetSystemTick()) {} ~JkG2BoltTimer() { jkG2BoltTicks += svcGetSystemTick() - t; jkG2BoltCalls++; } };
+#endif
 qboolean G2API_GetBoltMatrix(CGhoul2Info_v &ghoul2, const int modelIndex, const int boltIndex, mdxaBone_t *matrix, const vec3_t angles,
 							 const vec3_t position, const int AframeNum, qhandle_t *modelList, const vec3_t scale )
 {
+#ifdef __3DS__
+	JkG2BoltTimer jkBoltTimer;	/* M5B60 NPCSPLIT */
+#endif
 	G2ERROR(ghoul2.IsValid(),"Invalid ghlInfo");
 	G2ERROR(matrix,"NULL matrix");
 	G2ERROR(modelIndex>=0&&modelIndex<ghoul2.size(),"Invalid ModelIndex");
@@ -1896,6 +1913,188 @@ static int QDECL QsortDistance( const void *a, const void *b ) {
 }
 
 
+#ifdef __3DS__
+extern "C" { volatile unsigned long long jkG2CollProf[3] = { 0 }; volatile unsigned int jkG2CollCalls = 0, jkG2CollRepeats = 0; }	/* skeleton, transform, triangles */
+#endif
+#ifdef __3DS__
+/* JK M5B60 POSECACHE: a saber swing checks the same body several times in
+ * one game frame (78% of mesh checks in an emulator fight were the same
+ * body again), and each check re-posed every vertex of it. The last posed
+ * body is kept in the server vertex heap and used again only when the
+ * next check is the same body, at the same time, LOD and scale, with the
+ * same models, surface overrides and EVERY referenced bone matrix equal
+ * byte for byte; then the vertices would come out identical anyway, so
+ * the triangle test sees exactly what it did before. Anything else poses
+ * it again as the original code did. r_jkPoseCache 0 turns it off. */
+#define JKPC_MAXMODELS	6
+#define JKPC_MAXSLIST	64
+#define JKPC_MAXBONES	160
+int G2_DecideTraceLod(CGhoul2Info &ghoul2, int useLod);
+void *G2_FindSurface(const model_s *mod, int index, int lod);
+const mdxaBone_t &EvalBoneCache(int index, CBoneCache *boneCache);
+const surfaceInfo_t *G2_FindOverrideSurface(int surfaceNum, const surfaceInfo_v &surfaceList);
+struct JkPoseModel
+{
+	int				valid;
+	const model_t	*mod;
+	const void		*mdxm;
+	int				numSurfaces;
+	CBoneCache		*bc;
+	int				surfRoot;
+	int				lod;
+	intptr_t		*tva;
+	int				nSlist;
+	surfaceInfo_t	slist[JKPC_MAXSLIST];
+	int				nBones;
+	short			bones[JKPC_MAXBONES];
+	mdxaBone_t		mats[JKPC_MAXBONES];
+};
+static struct
+{
+	int				valid;
+	const void		*g2;
+	int				nModels;
+	int				frame;
+	int				useLod;
+	float			scale[3];
+	unsigned		heapGen;
+	JkPoseModel		m[JKPC_MAXMODELS];
+} jkPose;
+static unsigned jkPoseHeapGen = 1;	/* bumped by anything else that resets the server vertex heap */
+static void JK_PoseForget( void ) { jkPoseHeapGen++; }
+extern "C" { volatile unsigned int jkPoseHits = 0, jkPoseMisses = 0, jkPoseVerified = 0, jkPoseDiffs = 0; }
+static cvar_t *r_jkPoseCache = NULL, *r_jkPoseVerify = NULL;
+
+/* r_jkPoseVerify 1 (test only): on a hit, pose the body again into a
+ * separate heap and compare every vertex float with the kept ones. */
+static void JK_PoseVerify( CGhoul2Info_v &ghoul2, int frameNumber, int useLod, vec3_t scale )
+{
+	static CMiniHeap *verifyHeap = NULL;
+	if (!verifyHeap) verifyHeap = new CMiniHeap(1024 * 1024);
+	if (!verifyHeap) return;
+	verifyHeap->ResetHeap();
+	intptr_t *kept[JKPC_MAXMODELS];
+	for (int i = 0; i < jkPose.nModels; i++) kept[i] = ghoul2[i].mTransformedVertsArray;
+#ifdef _G2_GORE
+	G2_TransformModel(ghoul2, frameNumber, scale, verifyHeap, useLod, false);
+#else
+	G2_TransformModel(ghoul2, frameNumber, scale, verifyHeap, useLod);
+#endif
+	bool same = true;
+	for (int i = 0; i < jkPose.nModels && same; i++)
+	{
+		CGhoul2Info &g = ghoul2[i];
+		if (!g.mValid) continue;
+		const JkPoseModel &m = jkPose.m[i];
+		for (int sIdx = 0; sIdx < m.numSurfaces && same; sIdx++)
+		{
+			const intptr_t a = kept[i][sIdx], b = g.mTransformedVertsArray[sIdx];
+			if (!a != !b) { same = false; break; }
+			if (!a) continue;
+			const mdxmSurface_t *surf = (const mdxmSurface_t *)G2_FindSurface(g.currentModel, sIdx, m.lod);
+			if (memcmp((const void *)a, (const void *)b, surf->numVerts * 5 * sizeof(float))) same = false;
+		}
+	}
+	for (int i = 0; i < jkPose.nModels; i++) ghoul2[i].mTransformedVertsArray = kept[i];
+	jkPoseVerified++;
+	if (!same) jkPoseDiffs++;
+}
+
+static bool JK_PoseHit( CGhoul2Info_v &ghoul2, int frameNumber, int useLod, const vec3_t scale )
+{
+	if (!jkPose.valid || jkPose.heapGen != jkPoseHeapGen)		return false;
+	if (jkPose.g2 != (const void *)&ghoul2 || jkPose.nModels != ghoul2.size())	return false;
+	if (jkPose.frame != frameNumber || jkPose.useLod != useLod)	return false;
+	if (memcmp(jkPose.scale, scale, sizeof(jkPose.scale)))		return false;
+	for (int i = 0; i < jkPose.nModels; i++)
+	{
+		CGhoul2Info &g = ghoul2[i];
+		const JkPoseModel &m = jkPose.m[i];
+		if (m.valid != (g.mValid ? 1 : 0))						return false;
+		if (!g.mValid)											continue;
+		if (m.mod != g.currentModel || !g.currentModel || m.mdxm != (const void *)g.currentModel->mdxm)	return false;
+		if (m.numSurfaces != g.currentModel->mdxm->numSurfaces)	return false;
+		if (m.bc != g.mBoneCache || m.surfRoot != g.mSurfaceRoot)	return false;
+		if (m.lod != G2_DecideTraceLod(g, useLod))				return false;
+		if (m.nSlist != (int)g.mSlist.size())					return false;
+		if (m.nSlist && memcmp(m.slist, &g.mSlist[0], m.nSlist * sizeof(surfaceInfo_t)))	return false;
+	}
+	for (int i = 0; i < jkPose.nModels; i++)
+	{
+		CGhoul2Info &g = ghoul2[i];
+		const JkPoseModel &m = jkPose.m[i];
+		if (!g.mValid) continue;
+		for (int k = 0; k < m.nBones; k++)
+		{
+			if (memcmp(&EvalBoneCache(m.bones[k], g.mBoneCache), &m.mats[k], sizeof(mdxaBone_t)))	return false;
+		}
+	}
+	return true;
+}
+
+/* after a fresh pose: remember it (its vertices stay in the server heap) */
+static void JK_PoseStore( CGhoul2Info_v &ghoul2, int frameNumber, int useLod, const vec3_t scale )
+{
+	jkPose.valid = 0;
+	if (ghoul2.size() > JKPC_MAXMODELS) return;
+	for (int i = 0; i < ghoul2.size(); i++)
+	{
+		CGhoul2Info &g = ghoul2[i];
+		JkPoseModel &m = jkPose.m[i];
+		m.valid = g.mValid ? 1 : 0;
+		if (!g.mValid) continue;
+		if (!g.currentModel || !g.currentModel->mdxm || !g.mTransformedVertsArray || !g.mBoneCache) return;
+		if ((int)g.mSlist.size() > JKPC_MAXSLIST) return;
+		m.mod = g.currentModel;
+		m.mdxm = g.currentModel->mdxm;
+		m.numSurfaces = g.currentModel->mdxm->numSurfaces;
+		m.bc = g.mBoneCache;
+		m.surfRoot = g.mSurfaceRoot;
+		m.lod = G2_DecideTraceLod(g, useLod);
+		m.tva = g.mTransformedVertsArray;
+		m.nSlist = (int)g.mSlist.size();
+		if (m.nSlist) memcpy(m.slist, &g.mSlist[0], m.nSlist * sizeof(surfaceInfo_t));
+		m.nBones = 0;
+		for (int sIdx = 0; sIdx < m.numSurfaces; sIdx++)
+		{
+			if (!m.tva[sIdx]) continue;	/* not posed (switched off) */
+			const mdxmSurface_t *surf = (const mdxmSurface_t *)G2_FindSurface(g.currentModel, sIdx, m.lod);
+			const int *refs = (const int *)((const byte *)surf + surf->ofsBoneReferences);
+			for (int r = 0; r < surf->numBoneReferences; r++)
+			{
+				int k;
+				for (k = 0; k < m.nBones; k++) if (m.bones[k] == refs[r]) break;
+				if (k < m.nBones) continue;
+				if (m.nBones >= JKPC_MAXBONES) return;
+				m.bones[m.nBones] = (short)refs[r];
+				m.mats[m.nBones] = EvalBoneCache(refs[r], g.mBoneCache);
+				m.nBones++;
+			}
+		}
+	}
+	jkPose.g2 = (const void *)&ghoul2;
+	jkPose.nModels = ghoul2.size();
+	jkPose.frame = frameNumber;
+	jkPose.useLod = useLod;
+	memcpy(jkPose.scale, scale, sizeof(jkPose.scale));
+	jkPose.heapGen = jkPoseHeapGen;
+	jkPose.valid = 1;
+}
+
+/* a hit: point each model at its kept vertices, as G2_TransformModel would */
+static void JK_PoseApply( CGhoul2Info_v &ghoul2, int frameNumber )
+{
+	for (int i = 0; i < jkPose.nModels; i++)
+	{
+		CGhoul2Info &g = ghoul2[i];
+		if (!g.mValid) continue;
+		g.mMeshFrameNum = frameNumber;
+		g.mTransformedVertsArray = jkPose.m[i].tva;
+		G2_FindOverrideSurface(-1, g.mSlist);
+	}
+}
+#endif
+
 void G2API_CollisionDetect(CCollisionRecord *collRecMap, CGhoul2Info_v &ghoul2, const vec3_t angles, const vec3_t position,
 							int AframeNumber, int entNum, vec3_t rayStart, vec3_t rayEnd, vec3_t scale, CMiniHeap *,
 							EG2_Collision eG2TraceType, int useLod, float fRadius)
@@ -1907,14 +2106,37 @@ void G2API_CollisionDetect(CCollisionRecord *collRecMap, CGhoul2Info_v &ghoul2, 
 		int frameNumber=G2API_GetTime(AframeNumber);
 
 		vec3_t	transRayStart, transRayEnd;
+#ifdef __3DS__
+		unsigned long long jkT = svcGetSystemTick();	/* M5B60 NPCSPLIT: collision by part */
+#define JKCD_ADD(i) do { unsigned long long n = svcGetSystemTick(); jkG2CollProf[i] += n - jkT; jkT = n; } while (0)
+#else
+#define JKCD_ADD(i)
+#endif
 
 		// make sure we have transformed the whole skeletons for each model
 		G2_ConstructGhoulSkeleton(ghoul2, frameNumber,true, scale);
+		JKCD_ADD(0);
 
 		// pre generate the world matrix - used to transform the incoming ray
 		G2_GenerateWorldMatrix(angles, position);
 
+#ifdef __3DS__
+		if (!r_jkPoseCache) r_jkPoseCache = ri.Cvar_Get("r_jkPoseCache", "1", 0);
+		const bool jkPoseOn = r_jkPoseCache->integer != 0;
+		if (jkPoseOn && JK_PoseHit(ghoul2, frameNumber, useLod, scale))
+		{
+			JK_PoseApply(ghoul2, frameNumber);
+			jkPoseHits++;
+			if (!r_jkPoseVerify) r_jkPoseVerify = ri.Cvar_Get("r_jkPoseVerify", "0", 0);
+			if (r_jkPoseVerify->integer) JK_PoseVerify(ghoul2, frameNumber, useLod, scale);
+		}
+		else
+#endif
+		{
 		ri.GetG2VertSpaceServer()->ResetHeap();
+#ifdef __3DS__
+		jkPose.valid = 0;
+#endif
 
 		// now having done that, time to build the model
 #ifdef _G2_GORE
@@ -1922,6 +2144,12 @@ void G2API_CollisionDetect(CCollisionRecord *collRecMap, CGhoul2Info_v &ghoul2, 
 #else
 		G2_TransformModel(ghoul2, frameNumber, scale,ri.GetG2VertSpaceServer(), useLod);
 #endif
+#ifdef __3DS__
+		if (jkPoseOn) JK_PoseStore(ghoul2, frameNumber, useLod, scale);
+		jkPoseMisses++;
+#endif
+		}
+		JKCD_ADD(1);
 
 		// model is built. Lets check to see if any triangles are actually hit.
 		// first up, translate the ray to model space
@@ -1934,7 +2162,19 @@ void G2API_CollisionDetect(CCollisionRecord *collRecMap, CGhoul2Info_v &ghoul2, 
 #else
 		G2_TraceModels(ghoul2, transRayStart, transRayEnd, collRecMap, entNum, eG2TraceType, useLod, fRadius);
 #endif
+		JKCD_ADD(2);
+#ifdef __3DS__
+		jkG2CollCalls++;
+		{	/* how often the same body is re-posed again in the same game time */
+			static const void *lastG2 = NULL; static int lastFrame = -1, lastLod = -99;
+			if ((const void *)&ghoul2 == lastG2 && frameNumber == lastFrame && useLod == lastLod) jkG2CollRepeats++;
+			lastG2 = (const void *)&ghoul2; lastFrame = frameNumber; lastLod = useLod;
+		}
+#endif
 
+#ifdef __3DS__
+		if (!jkPose.valid)	/* M5B60: a kept pose stays in the heap until the next fresh pose */
+#endif
 		ri.GetG2VertSpaceServer()->ResetHeap();
 		// now sort the resulting array of collision records so they are distance ordered
 		qsort( collRecMap, MAX_G2_COLLISIONS,
@@ -2190,6 +2430,9 @@ void G2API_AddSkinGore(CGhoul2Info_v &ghoul2,SSkinGoreData &gore)
 	for(lod=lodbias;lod<maxLod;lod++)
 	{
 		// now having done that, time to build the model
+#ifdef __3DS__
+		jkPoseHeapGen++;	/* M5B60 POSECACHE: the kept pose is gone */
+#endif
 		ri.GetG2VertSpaceServer()->ResetHeap();
 
 		G2_TransformModel(ghoul2, gore.currentTime, gore.scale,ri.GetG2VertSpaceServer(),lod,true,&gore);

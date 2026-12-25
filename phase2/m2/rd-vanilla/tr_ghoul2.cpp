@@ -1921,8 +1921,14 @@ void G2_TransformBone (int child,CBoneCache &BC)
 #define		GHOUL2_RAG_STARTED						0x0010
 
 // start the recursive hirearchial bone transform and lerp process for this model
+/* JK M5B60 NPCSPLIT: time spent evaluating skeletons, read by NPC.cpp to
+ * show how much of an NPC's frame is bone work. */
+extern "C" { volatile unsigned long long jkG2BoneTicks = 0; volatile unsigned int jkG2BoneCalls = 0;
+             volatile unsigned long long jkG2BoltTicks = 0; volatile unsigned int jkG2BoltCalls = 0; }
+struct JkG2BoneTimer { unsigned long long t; JkG2BoneTimer() : t(svcGetSystemTick()) {} ~JkG2BoneTimer() { jkG2BoneTicks += svcGetSystemTick() - t; jkG2BoneCalls++; } };
 void G2_TransformGhoulBones(boneInfo_v &rootBoneList,mdxaBone_t &rootMatrix, CGhoul2Info &ghoul2, int time,bool smooth=true)
 {
+	JkG2BoneTimer jkBoneTimer;
 #ifdef G2_PERFORMANCE_ANALYSIS
 	G2PerformanceCounter_G2_TransformGhoulBones++;
 #endif
