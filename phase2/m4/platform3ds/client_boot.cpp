@@ -106,6 +106,30 @@ static unsigned long long s_logicClSnap = 0, s_logicScrSnap = 0, s_logicSndSnap 
 static unsigned long long s_cgSnap[8]; /* M5B57 CGSPLIT */
 static unsigned long long s_beginWaitSnap = 0; /* M5B57 BEGINWAIT */
 static unsigned int s_frameHist[4] = { 0, 0, 0, 0 }; /* <=16.7 / <=33.3 / <=50 / >50 ms */
+/* JK M5B60 SLOWFRAME: one line for each long single frame in play, with
+ * where its time went, so a hitch's cause can be read off the console
+ * log (the 10 s windows only give averages). */
+extern u64 g_jkLogSyncTicks;	/* harness_log.cpp: card writes a logging thread waited on */
+extern volatile unsigned long long jkSaveWriteTicks;	/* sv_savegame.cpp */
+extern volatile unsigned int jkSaveWrites;
+extern "C" volatile unsigned long long jkaFrameSleepTicks, jkaFrameInputTicks;	/* common.cpp */
+struct JkSlowSnap {
+	unsigned long long sv, game, cl, scr, snd, bw, logsync, save, sleep, input;
+	unsigned long long prof[16];
+	unsigned int profN[16];
+	unsigned long long ft[JKA_FT_N];
+	unsigned int saves;
+};
+static void JK_SlowSnap(JkSlowSnap &z)
+{
+	z.sv = jkaLogicSvTicks; z.game = jkaLogicGameTicks; z.cl = jkaLogicClTicks; z.scr = jkaLogicScrTicks;
+	z.snd = jkaLogicSndTicks; z.bw = jkaGlBeginWaitTicks; z.logsync = g_jkLogSyncTicks;
+	z.save = jkSaveWriteTicks; z.saves = jkSaveWrites; z.sleep = jkaFrameSleepTicks; z.input = jkaFrameInputTicks;
+	for (int i = 0; i < 16; i++) { z.prof[i] = jkProfTicks[i]; z.profN[i] = jkProfCount[i]; }
+	for (int i = 0; i < JKA_FT_N; i++) z.ft[i] = jkaFtTicks[i];
+}
+static double s_slowAvgMs = 0.0;	/* running average frame time in play */
+static unsigned s_slowLogged = 0, s_slowSkipped = 0, s_slowLastFrame = 0;
 static double s_frameWorstMs = 0.0;
 static unsigned s_bundleWin = 0;
 static unsigned s_lastBundleFrame = 0;
@@ -385,10 +409,55 @@ void M4_RunClient(void) {
 	u64 loopT0 = osGetTime();
 	u64 lastReport = loopT0;
 	while (!g_m4ExitRequested) {
-		const u64 jkaFrameT0 = osGetTime(); /* M5B14 FRAMEHIST */
+		const u64 jkaFrameT0 = svcGetSystemTick(); /* M5B14 FRAMEHIST */
+		JkSlowSnap jkSlow0 = {};
+		if (mapLogged) JK_SlowSnap(jkSlow0);
 		Com_Frame();
 		if (mapLogged) {
-			const double jkaFrameMs = (double)(osGetTime() - jkaFrameT0) / 1000.0;
+			/* M5B60: in ms. Up to M5B59 this divided osGetTime's milliseconds
+			 * by 1000, so every frame landed in the <=16.7 bucket and "worst"
+			 * was in seconds. */
+			const double jkaFrameMs = (double)(svcGetSystemTick() - jkaFrameT0) / 268111.856;
+			/* M5B60 SLOWFRAME: a frame at least 1.8x the running average and
+			 * over 70 ms; at most one line every 30 frames, and the line says
+			 * how many slow frames it left out since the last one. */
+			if (M4_CLSState() == CA_ACTIVE && s_slowAvgMs > 0.0 && jkaFrameMs > 70.0 &&
+				jkaFrameMs > s_slowAvgMs * 1.8) {
+				if (frames - s_slowLastFrame >= 30) {
+					JkSlowSnap z; JK_SlowSnap(z);
+					const double tpm = 268111.856;
+					#define JKD(f) ((double)(z.f - jkSlow0.f) / tpm)
+					#define JKP(i) ((double)(z.prof[i] - jkSlow0.prof[i]) / tpm)
+					#define JKF(i) ((double)(z.ft[i] - jkSlow0.ft[i]) / tpm)
+					HLog("M5B60 SLOWFRAME f=%u ms=%.0f avg=%.0f | game=%.1f server-rest=%.1f client=%.1f (scene=%.1f sound=%.1f) gpuwait=%.1f capsleep=%.1f input+cmds=%.1f untimed=%.1f | "
+						 "renderer front=%.1f world=%.1f ghoul2=%.1f other=%.1f present=%.1f | "
+						 "fileread=%.1f (%u) imgdecode=%.1f (%u) upload=%.1f etc1=%.1f texpack=%.1f shaderparse=%.1f (%u) sndreg=%.1f (%u) modelreg=%.1f (%u) | logwait=%.1f save=%.1f (%u) skipped=%u",
+						 frames, jkaFrameMs, s_slowAvgMs,
+						 JKD(game), JKD(sv) - JKD(game), JKD(cl), JKD(scr), JKD(snd), JKD(bw), JKD(sleep), JKD(input),
+						 jkaFrameMs - JKD(sv) - JKD(cl) - JKD(sleep) - JKD(input),
+						 JKF(JKA_FT_FRONT), JKF(JKA_FT_WORLD), JKF(JKA_FT_GHOUL2), JKF(JKA_FT_OTHER), JKF(JKA_FT_PRESENT),
+						 JKP(JKP_FSREAD), z.profN[JKP_FSREAD] - jkSlow0.profN[JKP_FSREAD],
+						 JKP(JKP_IMGDECODE), z.profN[JKP_IMGDECODE] - jkSlow0.profN[JKP_IMGDECODE],
+						 JKP(JKP_IMGUPLOAD), JKP(JKP_ETC1), JKP(JKP_PNGDECODE),
+						 JKP(JKP_SHADERPARSE), z.profN[JKP_SHADERPARSE] - jkSlow0.profN[JKP_SHADERPARSE],
+						 JKP(JKP_SNDREG), z.profN[JKP_SNDREG] - jkSlow0.profN[JKP_SNDREG],
+						 JKP(JKP_MODELREG), z.profN[JKP_MODELREG] - jkSlow0.profN[JKP_MODELREG],
+						 JKD(logsync), JKD(save), z.saves - jkSlow0.saves, s_slowSkipped);
+					#undef JKD
+					#undef JKP
+					#undef JKF
+					s_slowLastFrame = frames; s_slowLogged++; s_slowSkipped = 0;
+				} else {
+					s_slowSkipped++;
+				}
+			}
+			if (M4_CLSState() == CA_ACTIVE) {
+				/* average over ~30 frames; one hitch moves it only a little */
+				const double capped = jkaFrameMs > 250.0 ? 250.0 : jkaFrameMs;
+				s_slowAvgMs = (s_slowAvgMs == 0.0) ? capped : s_slowAvgMs + (capped - s_slowAvgMs) / 30.0;
+			} else {
+				s_slowAvgMs = 0.0;	/* loading or a cutscene: start afresh */
+			}
 			if (jkaFrameMs > s_frameWorstMs) s_frameWorstMs = jkaFrameMs;
 			s_frameHist[jkaFrameMs <= 16.7 ? 0 : jkaFrameMs <= 33.3 ? 1 : jkaFrameMs <= 50.0 ? 2 : 3]++;
 		}
@@ -757,6 +826,17 @@ void M4_RunClient(void) {
 					BundleSnapReset();
 					s_lastBundleFrame = frames;
 					s_bundleWin++;
+					/* JK M5B60 KICKAB: M5B59's early GPU start has not run on a
+					 * console yet, so three 10 s windows in a session run without
+					 * it (the 3rd, 9th and 15th in play) and the FRAMET, CLSPLIT
+					 * and RE lines of those windows can be set against the ones
+					 * either side. After that it stays on. */
+					{
+						const int kickOff = (s_bundleWin == 3 || s_bundleWin == 9 || s_bundleWin == 15);
+						Cvar_Set("r_jkEarlyKick", kickOff ? "0" : "1");
+						if (s_bundleWin <= 16)
+							HLog("M5B60 KICKAB win=%u r_jkEarlyKick=%d for the next window", s_bundleWin, kickOff ? 0 : 1);
+					}
 					/* Optimisation #1(a): alternate the async
 					 * FrameBegin A/B per window (window 0 = shipped
 					 * SYNCDRAW control). #2(a): cycle the four

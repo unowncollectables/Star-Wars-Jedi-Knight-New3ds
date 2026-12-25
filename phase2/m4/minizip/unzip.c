@@ -820,6 +820,39 @@ extern unzFile ZEXPORT unzOpen2_64 (const void *path,
         return unzOpenInternal(path, NULL, 1);
 }
 
+/* JK M5B60 UNZDUP: a second handle on a zip that is already open, for a
+ * file that needs its own read position (FS_FOpenFileRead "unique": music
+ * streams, cinematics, the UI's file checks). unzOpen finds the central
+ * directory again by reading the end of the pk3 backwards in 1 KB steps,
+ * twice (zip64, then plain); that cost ~110 ms per open in the emulator and
+ * more on the SD card. The central directory is the same, so copy what the
+ * open handle already read and open only a new file stream. The copy owns
+ * its stream; unzClose closes it and frees the copy, as for unzOpen. */
+extern unzFile ZEXPORT unzDupOpen (unzFile src, const char *path)
+{
+    unz64_s *from = (unz64_s*)src;
+    unz64_s *s;
+    voidpf stream;
+    if (from == NULL || path == NULL)
+        return NULL;
+    stream = ZOPEN64(from->z_filefunc, path, ZLIB_FILEFUNC_MODE_READ | ZLIB_FILEFUNC_MODE_EXISTING);
+    if (stream == NULL)
+        return NULL;
+    s = (unz64_s*)ALLOC(sizeof(unz64_s));
+    if (s == NULL)
+    {
+        ZCLOSE64(from->z_filefunc, stream);
+        return NULL;
+    }
+    *s = *from;
+    s->filestream = stream;
+    s->pfile_in_zip_read = NULL;
+    s->encrypted = 0;
+    /* no unzGoToFirstFile: the caller positions the copy with unzSetOffset,
+     * and the copied current-file fields are valid for the shared zip */
+    return (unzFile)s;
+}
+
 extern unzFile ZEXPORT unzOpen (const char *path)
 {
     return unzOpenInternal(path, NULL, 0);

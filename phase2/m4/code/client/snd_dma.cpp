@@ -1121,6 +1121,12 @@ void S_memoryLoad(sfx_t	*sfx)
 	unsigned long long jkT0 = jkProfNow(); /* M5B37 LOADPROF */
 	qboolean jkLoaded = S_LoadSound( sfx );
 	jkProfTicks[JKP_SNDREG] += jkProfNow() - jkT0;
+	{	/* M5B60 SNDSLOW: a sound that took long to load while playing */
+		const double jkMs = (jkProfNow() - jkT0) / 268111.856;
+		static int jkSlowLines = 0;
+		if (jkMs > 40.0 && cls.state == CA_ACTIVE && jkSlowLines++ < 64)
+			Com_Printf("M5B60 SNDSLOW %s %.0f ms (%d bytes)\n", sfx->sSoundName, jkMs, sfx->iSoundLengthInSamples * 2);
+	}
 	jkProfCount[JKP_SNDREG]++;
 	if ( !jkLoaded )
 #else
@@ -4129,6 +4135,13 @@ int S_FindWavChunk( fileHandle_t f, const char *chunk ) {
 //
 qboolean S_FileExists( const char *psFilename )
 {
+#ifdef __3DS__
+	/* JK M5B60: found the way FS_FOpenFileRead finds it, without opening it
+	 * (an open of a pk3 file "unique" reopened the pk3: ~130 ms in the
+	 * emulator at every music loop). */
+	extern qboolean JK_FS_FileExistsQuick( const char *filename );
+	return JK_FS_FileExistsQuick( psFilename );
+#endif
 	fileHandle_t fhTemp;
 
 	FS_FOpenFileRead (psFilename, &fhTemp, qtrue);	// qtrue so I can fclose the handle without closing a PAK
@@ -4221,6 +4234,12 @@ void S_UnCacheDynamicMusic( void )
 	}
 }
 
+#ifdef __3DS__
+static unsigned long long jkMusLoopT[5];	/* M5B60 MUSICLOOP test timers: open read valid init stop */
+#define JKML(i, x) do { const unsigned long long jkMl0 = JK_LogicTick(); x; jkMusLoopT[i] = JK_LogicTick() - jkMl0; } while (0)
+#else
+#define JKML(i, x) x
+#endif
 static qboolean S_StartBackgroundTrack_Actual( MusicInfo_t *pMusicInfo, qboolean qbDynamic, const char *intro, const char *loop )
 {
 	int		len;
@@ -4235,9 +4254,22 @@ static qboolean S_StartBackgroundTrack_Actual( MusicInfo_t *pMusicInfo, qboolean
 													//	if COM_DefaultExtension didn't have room to add it on.
 	COM_DefaultExtension( name, sizeof( name ), ".mp3" );
 
+#ifdef __3DS__
+	/* JK M5B60 MUSICREWIND: a streamed track looping onto itself keeps its
+	 * open file and goes back to its start, instead of closing the file and
+	 * opening it again (15-20 ms each in the emulator, more on the SD card).
+	 * Everything after the open (first read, header check, decoder init)
+	 * runs as before. */
+	const qboolean jkRewind = (qboolean)( !qbDynamic && !pMusicInfo->pLoadedData && pMusicInfo->bIsMP3 &&
+		pMusicInfo->s_backgroundFile > 0 && pMusicInfo->iLoadedDataLen > 0 &&
+		!Q_stricmp( name, pMusicInfo->sfxMP3_Bgrnd.sSoundName ) && !Q_stricmpn( name + strlen( name ) - 4, ".mp3", 4 ) &&
+		FS_Seek( pMusicInfo->s_backgroundFile, 0, FS_SEEK_SET ) == 0 );
+	jkMusLoopT[0] = jkMusLoopT[4] = 0;
+	if (!jkRewind)
+#endif
 	// close the background track, but DON'T reset s_rawend (or remaining music bits that haven't been output yet will be cut off)
 	//
-	S_StopBackgroundTrack_Actual( pMusicInfo );
+	JKML(4, S_StopBackgroundTrack_Actual( pMusicInfo ));
 
 	pMusicInfo->bIsMP3 = qfalse;
 
@@ -4258,9 +4290,15 @@ static qboolean S_StartBackgroundTrack_Actual( MusicInfo_t *pMusicInfo, qboolean
 		{
 			pMusicInfo->s_backgroundFile = -1;
 		}
+#ifdef __3DS__
+		else if (jkRewind)
+		{
+			/* M5B60 MUSICREWIND: same file, already at its start */
+		}
+#endif
 		else
 		{
-			pMusicInfo->iLoadedDataLen = FS_FOpenFileRead( name, &pMusicInfo->s_backgroundFile, qtrue );
+			JKML(0, pMusicInfo->iLoadedDataLen = FS_FOpenFileRead( name, &pMusicInfo->s_backgroundFile, qtrue ));
 		}
 
 		if (!pMusicInfo->s_backgroundFile)
@@ -4310,19 +4348,22 @@ static qboolean S_StartBackgroundTrack_Actual( MusicInfo_t *pMusicInfo, qboolean
 		}
 		else
 		{
-			pbMP3DataSegment = MP3MusicStream_ReadFromDisk(pMusicInfo, 0, iInitialMP3ReadSize);
+			JKML(1, pbMP3DataSegment = MP3MusicStream_ReadFromDisk(pMusicInfo, 0, iInitialMP3ReadSize));
 		}
 
-		if (MP3_IsValid(name, pbMP3DataSegment, iInitialMP3ReadSize, qtrue /*bStereoDesired*/))
+		qboolean jkValid;
+		JKML(2, jkValid = MP3_IsValid(name, pbMP3DataSegment, iInitialMP3ReadSize, qtrue /*bStereoDesired*/));
+		if (jkValid)
 		{
 			// init stream struct...
 			//
 			memset(&pMusicInfo->streamMP3_Bgrnd,0,sizeof(pMusicInfo->streamMP3_Bgrnd));
-			char *psError = C_MP3Stream_DecodeInit( &pMusicInfo->streamMP3_Bgrnd, pbMP3DataSegment, pMusicInfo->iLoadedDataLen,
+			char *psError;
+			JKML(3, psError = C_MP3Stream_DecodeInit( &pMusicInfo->streamMP3_Bgrnd, pbMP3DataSegment, pMusicInfo->iLoadedDataLen,
 													dma.speed,
 													16,		// sfx->width * 8,
 													qtrue	// bStereoDesired
-													);
+													));
 
 
 			if (psError == NULL)
@@ -5020,10 +5061,24 @@ static qboolean S_UpdateBackgroundTrack_Actual( MusicInfo_t *pMusicInfo, qboolea
 				Q_strncpyz( sTestName, sMusic_BackgroundLoop, sizeof(sTestName));
 				COM_DefaultExtension(sTestName, sizeof(sTestName), ".mp3");
 
+#ifdef __3DS__
+				const unsigned long long jkLp0 = JK_LogicTick();
+				const qboolean jkLoopExists = S_FileExists( sTestName );
+				const unsigned long long jkLp1 = JK_LogicTick();
+				if (jkLoopExists)
+				{
+					S_StartBackgroundTrack_Actual( pMusicInfo, qfalse, sMusic_BackgroundLoop, sMusic_BackgroundLoop );
+					const unsigned long long jkLp2 = JK_LogicTick();
+					Com_Printf("M5B60 MUSICLOOP %s exists=%.1f restart=%.1f ms (open=%.1f read=%.1f valid=%.1f init=%.1f stop=%.1f)\n", sTestName,
+							   (jkLp1 - jkLp0) / 268111.856, (jkLp2 - jkLp1) / 268111.856,
+							   jkMusLoopT[0] / 268111.856, jkMusLoopT[1] / 268111.856, jkMusLoopT[2] / 268111.856, jkMusLoopT[3] / 268111.856, jkMusLoopT[4] / 268111.856);
+				}
+#else
 				if (S_FileExists( sTestName ))
 				{
 					S_StartBackgroundTrack_Actual( pMusicInfo, qfalse, sMusic_BackgroundLoop, sMusic_BackgroundLoop );
 				}
+#endif
 				else
 				{
 					// proposed file doesn't exist, but this may be a dynamic track we're wanting to loop,

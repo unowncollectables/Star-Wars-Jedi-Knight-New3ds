@@ -4,6 +4,19 @@
 #     low-priority worker (skinning always comes first there); the main core
 #     finds the samples ready. s_jkMusicAhead 0 decodes on the main core.
 #   - SNDSPLIT: the sound frame by part in the log (music, mixing, MP3 voices).
+#   - POSECACHE: saber hit checks reuse a posed body whose bones did not move.
+#   - STICKTURN: the C-stick turns at a set speed (in_stickTurnRate 180 deg/s at
+#     full push, Mouse Sensitivity 5) whatever the frame rate; the game's own
+#     Mouse Sensitivity slider scales it.
+#   - LOGWRITER: the SD log is written by its own thread, not the game's.
+#   - UNZDUP: a pk3 file opened with its own handle copies the open pk3's
+#     directory instead of reading it again; music loop checks open nothing.
+#   - MUSICREWIND: a track looping onto itself rewinds its open file.
+#   - MKDIRCACHE: folders already seen are not created again before each write.
+#   - SLOWFRAME: each long frame in play gets a log line with its causes;
+#     FRAMEHIST is in ms now. KICKAB: three 10 s windows run without EARLYKICK.
+#   - Log lines: NPCSPLIT, CGDRAW, SPAWNPROF, UIMENUSPLIT, UIPARSEPROF,
+#     MUSICLOOP, SAVESPLIT, SAVECREATE, SNDSLOW.
 # M5B59 (63.0.0, same version number as M5B58) = M5B58 (below) + (Dec 25):
 #   - EARLYKICK: the frame goes to the GPU in pieces while it is built.
 #   - TEXPACK: finished textures saved to one SD file; later loads skip decoding.
@@ -194,6 +207,14 @@ grep -q 'M5B56 STATICLEAN' m2/rd-vanilla/tr_surface.cpp || { echo "tr_surface.cp
 grep -q 'M5B55 CLSPLIT' $M4/code/client/cl_main.cpp && grep -q 'M5B55 CLSPLIT' $M4/platform3ds/client_boot.cpp || { echo "m4 lacks the M5B55 CLSPLIT timers"; exit 1; }
 grep -q 'M5B55 TEXUNIT' gl-layer/src/gl_core.c && grep -q 'jkaTexUploadGen++' gl-layer/src/gl_texture.c || { echo "gl-layer lacks the M5B55 TEXUNIT"; exit 1; }
 grep -q 'JK_NoteUsedFile' $M4/code/qcommon/files.cpp && grep -q 'JK_SaveUsedFiles' $M4/platform3ds/client_boot.cpp || { echo "m4 lacks the M5B55 FILESUSED list"; exit 1; }
+grep -q 'M5B60 LOGWRITER' $M4/source/harness_log.cpp || { echo "harness_log.cpp lacks the M5B60 LOGWRITER"; exit 1; }
+grep -q 'M5B60 STICKTURN' $M4/platform3ds/sys_3ds_input.cpp || { echo "sys_3ds_input.cpp lacks the M5B60 STICKTURN"; exit 1; }
+grep -q 'unzDupOpen' $M4/minizip/unzip.c && grep -q 'M5B60 UNZDUP' $M4/code/qcommon/files.cpp || { echo "m4 lacks the M5B60 UNZDUP"; exit 1; }
+grep -q 'M5B60 MUSICREWIND' $M4/code/client/snd_dma.cpp || { echo "snd_dma.cpp lacks the M5B60 MUSICREWIND"; exit 1; }
+grep -q 'M5B60 SLOWFRAME' $M4/platform3ds/client_boot.cpp && grep -q 'M5B60 KICKAB' $M4/platform3ds/client_boot.cpp || { echo "client_boot.cpp lacks the M5B60 SLOWFRAME/KICKAB"; exit 1; }
+grep -q 'M5B60 MKDIRCACHE' $M4/platform3ds/sys_3ds.cpp || { echo "sys_3ds.cpp lacks the M5B60 MKDIRCACHE"; exit 1; }
+[ -f $M4/code/server/sv_savegame.cpp ] && [ ! -L $M4/code/server/sv_savegame.cpp ] && grep -q 'M5B60 SLOWFRAME' $M4/code/server/sv_savegame.cpp || { echo "sv_savegame.cpp must be the vendored M5B60 copy"; exit 1; }
+[ -f $M4/code/ui/ui_shared.cpp ] && [ ! -L $M4/code/ui/ui_shared.cpp ] && grep -q 'M5B60 UIPARSEPROF' $M4/code/ui/ui_shared.cpp || { echo "ui_shared.cpp must be the vendored M5B60 copy"; exit 1; }
 if [ -L $M4/rd-vanilla ]; then rm $M4/rd-vanilla; fi
 mkdir -p $M4/rd-vanilla
 for f in $PWD/m2/rd-vanilla/*; do b=$(basename $f); case "$b" in tr_image.cpp|tr_model.cpp|tr_bsp.cpp) : ;; *) link $f $M4/rd-vanilla/$b;; esac; done

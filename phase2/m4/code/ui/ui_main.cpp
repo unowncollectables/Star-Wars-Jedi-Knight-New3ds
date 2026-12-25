@@ -3149,6 +3149,9 @@ void UI_LoadMenus(const char *menuFile, qboolean reset)
 
 	Com_Printf("UI menu load time = %d milli seconds\n", Sys_Milliseconds() - start);
 #ifdef __3DS__
+	{ extern void JK_UiParseProfPrint(const char *); JK_UiParseProfPrint(menuFile); }	/* M5B60 UIPARSEPROF */
+#endif
+#ifdef __3DS__
 	{	/* JK M5B50: measure the UI pools (4 MB + 2 MB of static memory) before any trim */
 		static int jkPoolReports = 0;
 		if (jkPoolReports++ < 8) String_Report();

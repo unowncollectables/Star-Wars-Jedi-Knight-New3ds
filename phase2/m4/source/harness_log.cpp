@@ -26,19 +26,88 @@ static FILE *g_logFile = NULL;
  * The SD write below is byte-identical to what it always was —
  * only the screen mirror went quiet. The bottom screen now
  * belongs to HStatus (one line) and the loadscreen's LOAD line. */
-static std::mutex g_logMutex;
+static std::mutex g_logMutex;	/* the front buffer below, and HStatus */
+static std::mutex g_fileMutex;	/* the FILE and the back buffer; taken before g_logMutex */
 
-/* JK M5B37 LOGQUIET: a 64 KiB stdio buffer behind the log, so a
- * flush is one big SD write rather than many small ones. */
-static char g_logBuf[64 * 1024];
+/* JK M5B37 LOGQUIET kept the log in a 64 KiB stdio buffer and wrote it
+ * to the card at most every 2 s, but the write ran on whichever thread
+ * logged: in play that was the game thread, and on the console a write
+ * costs ~51 ms (M5B58: 4415 ms in 87 flushes), so play paused every
+ * couple of seconds whenever a line (a button change is one) had been
+ * logged.
+ *
+ * JK M5B60 LOGWRITER: lines now go into a 64 KiB front buffer in memory;
+ * a writer thread on the same core, one priority step below the game,
+ * swaps it out and writes it to the card at most every 2 s. The card
+ * write is a wait on the file system, so the game runs during it.
+ * Urgent lines (errors, exits, the load profile) still write at once
+ * on the thread that logged them, as before, and a full front buffer
+ * is written by its logger too, so nothing is ever dropped. */
+static char g_logFront[64 * 1024];
+static char g_logBack[64 * 1024];
+static size_t g_logFrontLen = 0;
 static u64 g_lastFlushTick = 0;
-u64 g_jkLogFlushTicks = 0; /* M5B37 LOADPROF: ticks spent in log flushes */
+u64 g_jkLogFlushTicks = 0;	/* M5B37 LOADPROF: ticks spent in card writes (any thread) */
 unsigned g_jkLogFlushes = 0;
+u64 g_jkLogSyncTicks = 0;	/* M5B60: of those, ticks a logging thread waited itself */
+unsigned g_jkLogSyncFlushes = 0;
+static Thread g_logThread = NULL;
+static LightEvent g_logWake;
+static volatile bool g_logThreadQuit = false;
+
+/* Write out whatever is in the front buffer. Caller holds g_fileMutex
+ * and not g_logMutex. */
+static void HLogDrainFileLocked(bool sync) {
+  size_t n;
+  {
+    std::lock_guard<std::mutex> lock(g_logMutex);
+    n = g_logFrontLen;
+    if (n) memcpy(g_logBack, g_logFront, n);
+    g_logFrontLen = 0;
+    g_lastFlushTick = svcGetSystemTick();
+  }
+  if (!n || !g_logFile) return;
+  u64 t0 = svcGetSystemTick();
+  fwrite(g_logBack, 1, n, g_logFile);
+  fflush(g_logFile);
+  u64 t1 = svcGetSystemTick();
+  g_jkLogFlushTicks += t1 - t0;
+  g_jkLogFlushes++;
+  if (sync) { g_jkLogSyncTicks += t1 - t0; g_jkLogSyncFlushes++; }
+}
+
+static void HLogDrainSync(void) {
+  std::lock_guard<std::mutex> lock(g_fileMutex);
+  HLogDrainFileLocked(true);
+}
+
+static void HLogWriterMain(void *) {
+  while (!g_logThreadQuit) {
+    LightEvent_WaitTimeout(&g_logWake, 2000000000LL);
+    if (g_logThreadQuit) break;
+    bool due;
+    {
+      std::lock_guard<std::mutex> lock(g_logMutex);
+      due = g_logFrontLen && (svcGetSystemTick() - g_lastFlushTick >= (u64)SYSCLOCK_ARM11 * 2);
+    }
+    if (due) {
+      std::lock_guard<std::mutex> lock(g_fileMutex);
+      HLogDrainFileLocked(false);
+    }
+  }
+}
 
 void HLogOpen(const char *path) {
   g_logFile = fopen(path, "w");
-  if (g_logFile) setvbuf(g_logFile, g_logBuf, _IOFBF, sizeof(g_logBuf));
+  if (g_logFile) setvbuf(g_logFile, NULL, _IONBF, 0);	/* the front buffer is the batching now */
   g_lastFlushTick = svcGetSystemTick();
+  if (g_logFile && !g_logThread) {
+    LightEvent_Init(&g_logWake, RESET_ONESHOT);
+    s32 prio = 0x30;
+    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+    if (prio > 0x3e) prio = 0x3e;
+    g_logThread = threadCreate(HLogWriterMain, NULL, 16 * 1024, (int)prio + 1, -2, false);
+  }
 }
 
 /* M5B37: lines that must reach the card at once, because they may
@@ -50,67 +119,72 @@ static int HLogIsUrgent(const char *b) {
          strstr(b, "MAP REACHED") || strstr(b, "crash");
 }
 
-static void HLogFlushLocked(void) {
-  u64 t0 = svcGetSystemTick();
-  fflush(g_logFile);
-  u64 t1 = svcGetSystemTick();
-  g_jkLogFlushTicks += t1 - t0;
-  g_jkLogFlushes++;
-  g_lastFlushTick = t1;
-}
-
 void HLogFlush(void) {
-  std::lock_guard<std::mutex> lock(g_logMutex);
-  if (g_logFile) HLogFlushLocked();
+  if (g_logFile) HLogDrainSync();
 }
 
 void HLog(const char *fmt, ...) {
   char buf[1024];
   va_list ap;
   va_start(ap, fmt);
-  vsnprintf(buf, sizeof(buf), fmt, ap);
+  int len = vsnprintf(buf, sizeof(buf) - 1, fmt, ap);
   va_end(ap);
-  std::lock_guard<std::mutex> lock(g_logMutex);
-  if (g_logFile) {
-    fprintf(g_logFile, "%s\n", buf);
-    /* JK M5B37 LOGQUIET: M5B35's load still flushed ~690 non-GL
-     * lines one by one (each Com_Printf is two lines: stamp +
-     * text), at ~50-100 ms per SD flush. Now every line waits in
-     * the 64 KiB buffer and the card is written at most every
-     * 2 s, except urgent lines (errors, exits, the load profile),
-     * which flush at once and take the buffer with them. A hard
-     * crash can lose up to the last 2 s of ordinary lines. */
-    if (HLogIsUrgent(buf) ||
-        svcGetSystemTick() - g_lastFlushTick >= (u64)SYSCLOCK_ARM11 * 2) {
-      HLogFlushLocked();
+  if (len < 0) return;
+  if (len > (int)sizeof(buf) - 2) len = (int)sizeof(buf) - 2;
+  buf[len] = 0;
+  if (!g_logFile) return;
+  const bool urgent = HLogIsUrgent(buf) != 0;
+  buf[len++] = '\n';
+  buf[len] = 0;
+  for (int tries = 0; tries < 2; tries++) {
+    bool wake = false, appended = false;
+    {
+      std::lock_guard<std::mutex> lock(g_logMutex);
+      if (g_logFrontLen + (size_t)len <= sizeof(g_logFront)) {
+        memcpy(g_logFront + g_logFrontLen, buf, (size_t)len);
+        g_logFrontLen += (size_t)len;
+        appended = true;
+        wake = !urgent && (svcGetSystemTick() - g_lastFlushTick >= (u64)SYSCLOCK_ARM11 * 2);
+      }
     }
-    return;
-    /* JK M5B29 LOGBATCH: every line used to fflush to the SD card
-     * (~50-100 ms each on hardware). The M5B27 load emitted ~7000
-     * lines, mostly per-texture "GL jkaGL:" chatter, i.e. several
-     * minutes of the load were SD writes. GL-layer lines are now
-     * flushed every 128th line; any non-GL line (engine, receipts,
-     * deaths) still flushes immediately and takes the buffered GL
-     * lines with it, so crash diagnosis keeps its tail. */
-    static unsigned s_glPending = 0;
-    if (buf[0] == 'G' && buf[1] == 'L' && buf[2] == ' ') {
-      if (++s_glPending < 128) return;
+    if (appended) {
+      if (urgent || !g_logThread) {
+        if (urgent || wake) HLogDrainSync();
+      } else if (wake) {
+        LightEvent_Signal(&g_logWake);
+      }
+      return;
     }
-    s_glPending = 0;
-    fflush(g_logFile);
+    HLogDrainSync();	/* front buffer full: write it here, then add the line */
   }
 }
 
 /* JK M5B49 LASTWORDS: a final line written from an abort, terminate or
  * exit path. It must never wait forever: if the dying thread itself holds
- * the log lock (it died inside HLog), the line is dropped rather than
+ * a log lock (it died inside HLog), the line is dropped rather than
  * freezing the console. */
 void HLogLastWords(const char *line) {
   for (int i = 0; i < 50; i++) {
-    if (g_logMutex.try_lock()) {
-      if (g_logFile) { fprintf(g_logFile, "%s\n", line); HLogFlushLocked(); }
-      g_logMutex.unlock();
-      return;
+    if (g_fileMutex.try_lock()) {
+      if (g_logMutex.try_lock()) {
+        size_t n = strlen(line);
+        if (n > sizeof(g_logFront) - 1) n = sizeof(g_logFront) - 1;
+        const bool fits = g_logFrontLen + n + 1 <= sizeof(g_logFront);
+        g_logMutex.unlock();
+        if (!fits) HLogDrainFileLocked(true);	/* write what is waiting first */
+        {
+          std::lock_guard<std::mutex> lock(g_logMutex);
+          if (g_logFrontLen + n + 1 <= sizeof(g_logFront)) {
+            memcpy(g_logFront + g_logFrontLen, line, n);
+            g_logFrontLen += n;
+            g_logFront[g_logFrontLen++] = '\n';
+          }
+        }
+        HLogDrainFileLocked(true);
+        g_fileMutex.unlock();
+        return;
+      }
+      g_fileMutex.unlock();
     }
     svcSleepThread(2000000LL); /* 2 ms */
   }
@@ -133,8 +207,9 @@ static unsigned JKProfMs(unsigned long long t) { return (unsigned)(t / (SYSCLOCK
 extern "C" void jkProfReport(const char *why) {
   static const char *names[] = { "fsread", "loosemiss", "imgdecode", "imgupload", "etc1", "btmpump", "sndreg", "modelreg", "refinit", "sndinit", "uiinit", "cgameinit", "shaderparse", "texcachehit", "texcachewrite", "" };
   unsigned long long now = svcGetSystemTick();
-  HLog("M5B37 LOADPROF %s load=%u ms logflush=%u ms in %u flushes", why,
-       jkProfLoadStart ? JKProfMs(now - jkProfLoadStart) : 0, JKProfMs(g_jkLogFlushTicks), g_jkLogFlushes);
+  HLog("M5B37 LOADPROF %s load=%u ms logflush=%u ms in %u flushes (M5B60 LOGWRITER: %u ms in %u of them waited on by the logging thread)", why,
+       jkProfLoadStart ? JKProfMs(now - jkProfLoadStart) : 0, JKProfMs(g_jkLogFlushTicks), g_jkLogFlushes,
+       JKProfMs(g_jkLogSyncTicks), g_jkLogSyncFlushes);
   for (int i = 0; i < 16; i++) {
     if (!names[i][0]) continue;
     HLog("M5B37 LOADPROF %s %s=%u ms calls=%u", why, names[i], JKProfMs(jkProfTicks[i]), jkProfCount[i]);

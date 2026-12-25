@@ -120,20 +120,35 @@ bool SavedGame::open(
 	return is_succeed;
 }
 
+#ifdef __3DS__
+extern "C" unsigned long long JK_LogicTick( void );
+#endif
 bool SavedGame::create(
 	const std::string& base_file_name)
 {
+#ifdef __3DS__
+	const unsigned long long jkC0 = JK_LogicTick();	/* M5B60 SAVESPLIT test timers */
+#endif
 	close();
+#ifdef __3DS__
+	const unsigned long long jkC1 = JK_LogicTick();
+#endif
 
 
 	remove(
 		base_file_name);
+#ifdef __3DS__
+	const unsigned long long jkC2 = JK_LogicTick();
+#endif
 
 	const std::string file_path = generate_path(
 		base_file_name);
 
 	file_handle_ = ::FS_FOpenFileWrite(
 		file_path.c_str());
+#ifdef __3DS__
+	::Com_Printf("M5B60 SAVECREATE close=%.0f remove=%.0f open=%.0f ms\n", (jkC1 - jkC0) / 268111.856, (jkC2 - jkC1) / 268111.856, (JK_LogicTick() - jkC2) / 268111.856);
+#endif
 
 	if (file_handle_ == 0)
 	{

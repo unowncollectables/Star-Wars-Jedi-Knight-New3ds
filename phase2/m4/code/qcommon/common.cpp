@@ -52,6 +52,7 @@ volatile unsigned long long jkaLogicGameTicks = 0;
  * the renderer sections FRAMET already times), and S_Update (mixing and
  * music decode). Printed on the LOGICT line (client_boot.cpp). */
 volatile unsigned long long jkaLogicClTicks = 0;
+volatile unsigned long long jkaFrameSleepTicks = 0, jkaFrameInputTicks = 0;	/* M5B60 SLOWFRAME: frame-rate cap sleep; input + events + commands */
 volatile unsigned long long jkaLogicScrTicks = 0;
 volatile unsigned long long jkaLogicSndTicks = 0;
 volatile unsigned long long jkaCgTicks[8] = { 0 }; /* M5B57 CGSPLIT: cg_view.cpp sections, [7] = whole cgame frame */
@@ -1495,6 +1496,9 @@ void Com_Frame( void ) {
 		// that framerate is stable at the requested value.
 		minMsec -= bias;
 
+#ifdef __3DS__
+		const u64 jkaSleepT0 = svcGetSystemTick();
+#endif
 		timeVal = Com_TimeVal(minMsec);
 		do {
 			// Busy sleep the last millisecond for better timeout precision
@@ -1503,6 +1507,10 @@ void Com_Frame( void ) {
 			else
 				Sys_Sleep(timeVal - 1);
 		} while( (timeVal = Com_TimeVal(minMsec)) != 0 );
+#ifdef __3DS__
+		const u64 jkaInT0 = svcGetSystemTick();
+		jkaFrameSleepTicks += jkaInT0 - jkaSleepT0;
+#endif
 		IN_Frame();
 
 		lastTime = com_frameTime;
@@ -1511,6 +1519,9 @@ void Com_Frame( void ) {
 		msec = com_frameTime - lastTime;
 
 		Cbuf_Execute ();
+#ifdef __3DS__
+		jkaFrameInputTicks += svcGetSystemTick() - jkaInT0;
+#endif
 
 		// mess with msec if needed
 		float fractionMsec=0.0f;

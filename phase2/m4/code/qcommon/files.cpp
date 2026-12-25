@@ -900,6 +900,9 @@ void FS_Rmdir( const char *osPath, qboolean recursive ) {
 	}
 
 	rmdir( osPath );
+#ifdef __3DS__
+	{ extern void Sys_MkdirForget( void ); Sys_MkdirForget(); }	/* M5B60 MKDIRCACHE */
+#endif
 }
 
 /*
@@ -1491,6 +1494,7 @@ extern qboolean		com_fullyInitialized;
  * pk3 file "unique" (as the UI does) reopens the whole pk3 on the SD
  * card; the character-creation scan checked hundreds of icons that way
  * (UI_playermodels: 40.5 s in Nate's M5B52 console log). */
+extern "C" unzFile unzDupOpen( unzFile src, const char *path );	/* JK M5B60 UNZDUP (minizip/unzip.c) */
 qboolean JK_FS_FileExistsQuick( const char *filename )
 {
 	if ( !filename || !fs_searchpaths ) return qfalse;
@@ -1597,6 +1601,11 @@ long FS_FOpenFileRead( const char *filename, fileHandle_t *file, qboolean unique
 
 						if ( uniqueFILE ) {
 							// open a new file on the pakfile
+#ifdef __3DS__
+							/* JK M5B60 UNZDUP: no second central-directory scan */
+							fsh[*file].handleFiles.file.z = pak->handle ? unzDupOpen( pak->handle, pak->pakFilename ) : NULL;
+							if (fsh[*file].handleFiles.file.z == NULL)
+#endif
 							fsh[*file].handleFiles.file.z = unzOpen (pak->pakFilename);
 							if (fsh[*file].handleFiles.file.z == NULL) {
 								Com_Error (ERR_FATAL, "Couldn't open %s", pak->pakFilename);

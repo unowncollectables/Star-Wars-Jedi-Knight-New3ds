@@ -212,6 +212,15 @@ static cvar_t *in_padMenuScale = NULL;
 static cvar_t *in_stickLookScale = NULL;
 static cvar_t *in_stickLookDz = NULL;
 static cvar_t *in_stickLookCurve = NULL;
+/* JK M5B60 STICKTURN: in game the C-stick turns at a set speed in degrees
+ * a second, so turning no longer slows down when the frame rate drops
+ * (M5B13-B59 added a fixed step per frame: about 67 deg/s at 17 fps).
+ * in_stickTurnRate is the full-push rate at the game's own Mouse
+ * Sensitivity of 5 (Options > Controls > Mouse/Joystick, cvar
+ * "sensitivity", 2-30); that slider scales it, since the stick's
+ * motion goes through the same mouse path as before. */
+static cvar_t *in_stickTurnRate = NULL;
+#define IN_CSTICK_FULL	136	/* C-stick reading taken as a full push (nub tops out ~146-156) */
 
 /* Bottom-UI state as reported by the bottom-UI lane through
  * IN_SetBottomState (design §5.1). Values mirror the bottom
@@ -569,6 +578,7 @@ void IN_Init(void *windowData) {
 	in_stickLookScale = Cvar_Get("in_stickLookScale", "0.125", CVAR_ARCHIVE);
 	in_stickLookDz = Cvar_Get("in_stickLookDz", "24", CVAR_ARCHIVE);
 	in_stickLookCurve = Cvar_Get("in_stickLookCurve", "1", CVAR_ARCHIVE);
+	in_stickTurnRate = Cvar_Get("in_stickTurnRate", "180", CVAR_ARCHIVE);
 	HLog("M5B19 IN sensitivity: in_padMenuScale=%s in_stickLookScale=%s in_stickLookDz=%s in_stickLookCurve=%s (IN_TAP_MS=%d IN_LONG_MS=%d)",
 		in_padMenuScale->string, in_stickLookScale->string,
 		in_stickLookDz->string, in_stickLookCurve->string,
@@ -788,11 +798,33 @@ void IN_Frame(void) {
 		const int curve = in_stickLookCurve ? in_stickLookCurve->integer : 1;
 		int cdx = 0, cdy = 0;
 		const int raw[2] = { cs.dx, cs.dy };
+		/* M5B60 STICKTURN (in game, curve 1): rate x time since the last
+		 * read, fractions carried to the next frame so slow aim is not
+		 * lost to rounding. The gap is capped at 100 ms so a long frame
+		 * cannot fling the view. */
+		static unsigned long s_stickLastMs = 0;
+		static float s_stickAcc[2] = { 0.0f, 0.0f };
+		const unsigned long stickGap = s_stickLastMs ? (nowMs - s_stickLastMs) : 0;
+		s_stickLastMs = nowMs;
+		const bool timeBased = bInGame && curve != 0;
 		int out[2] = { 0, 0 };
 		for (int a = 0; a < 2; a++) {
 			const int v = raw[a];
 			const int av = v < 0 ? -v : v;
-			if (av <= cdz) continue;
+			if (av <= cdz) { s_stickAcc[a] = 0.0f; continue; }
+			if (timeBased) {
+				float t = (float)(av - cdz) / (float)(IN_CSTICK_FULL - cdz);
+				if (t > 1.0f) t = 1.0f;
+				/* mouse units a second: deg/s / (m_yaw 0.022 x sensitivity 5) */
+				const float rate = (in_stickTurnRate ? in_stickTurnRate->value : 180.0f) / (0.022f * 5.0f);
+				const float gap = (float)(stickGap > 100 ? 100 : stickGap) * 0.001f;
+				float step = t * t * rate * (csc / 0.125f) * gap;
+				s_stickAcc[a] += (v < 0) ? -step : step;
+				const int whole = (int)s_stickAcc[a];
+				s_stickAcc[a] -= (float)whole;
+				out[a] = whole;
+				continue;
+			}
 			if (curve == 0) {
 				out[a] = (int)(v * csc);
 			} else {

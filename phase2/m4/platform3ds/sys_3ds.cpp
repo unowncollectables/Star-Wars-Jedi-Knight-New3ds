@@ -283,10 +283,26 @@ bool Sys_PathCmp(const char *path1, const char *path2) {
 	return *path1 == *path2;
 }
 
+/* JK M5B60 MKDIRCACHE: every file the game writes (saves, the config, the
+ * texture and sound packs) first "creates" each folder on its path, and a
+ * folder that is already there costs a failed mkdir plus a stat on the SD
+ * card: part of the ~184 ms a save file took to open in the emulator. A
+ * folder seen to exist, or made, is remembered for the session. */
+static char s_jkDirsKnown[24][160];
+static int s_jkDirsKnownN = 0;
+void Sys_MkdirForget(void) { s_jkDirsKnownN = 0; }	/* a folder was removed */
 qboolean Sys_Mkdir(const char *path) {
-	if (mkdir(path, 0777) == 0) return qtrue;
-	struct stat st;
-	return (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) ? qtrue : qfalse;
+	for (int i = 0; i < s_jkDirsKnownN; i++)
+		if (strcmp(s_jkDirsKnown[i], path) == 0) return qtrue;
+	qboolean ok;
+	if (mkdir(path, 0777) == 0) ok = qtrue;
+	else {
+		struct stat st;
+		ok = (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) ? qtrue : qfalse;
+	}
+	if (ok && s_jkDirsKnownN < 24 && strlen(path) < sizeof(s_jkDirsKnown[0]))
+		strcpy(s_jkDirsKnown[s_jkDirsKnownN++], path);
+	return ok;
 }
 
 time_t Sys_FileTime(const char *path) {
