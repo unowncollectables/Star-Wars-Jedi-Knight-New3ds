@@ -369,12 +369,21 @@ If running in stereo, RE_BeginFrame will be called twice
 for each RE_EndFrame
 ====================
 */
+#ifdef __3DS__
+extern cvar_t *r_jkEarlyKick;				/* JK M5B59 (tr_init.cpp) */
+extern "C" void jkaGLSetEarlyKick( int on );	/* JK M5B59 (gl-layer gl_core.c) */
+#endif
 void RE_BeginFrame( stereoFrame_t stereoFrame ) {
 	drawBufferCommand_t	*cmd = NULL;
 
 	if ( !tr.registered ) {
 		return;
 	}
+#ifdef __3DS__
+	{	/* JK M5B59 EARLYKICK switch, read each frame (a cvar lookup is cheap) */
+		if ( r_jkEarlyKick ) jkaGLSetEarlyKick( r_jkEarlyKick->integer );
+	}
+#endif
 	glState.finishCalled = qfalse;
 
 	tr.frameCount++;

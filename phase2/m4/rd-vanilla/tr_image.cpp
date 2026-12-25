@@ -932,10 +932,16 @@ void RE_RegisterImages_Info_f( void )
 #ifdef __3DS__
 static void JK_TcStats(const char *why);
 #endif
+#ifdef __3DS__
+static void JK_TpSave(const char *why);
+static void JK_TpStats(const char *why);
+#endif
 qboolean RE_RegisterImages_LevelLoadEnd(void)
 {
 #ifdef __3DS__
 	JK_TcStats("levelloadend");
+	JK_TpSave("levelloadend");	/* M5B59 TEXPACK: before the purge below frees last level's images */
+	JK_TpStats("levelloadend");
 #endif
 	//ri.Printf( PRINT_DEVELOPER, "RE_RegisterImages_LevelLoadEnd():\n");
 
@@ -1127,6 +1133,9 @@ typedef struct
 void jkaGLTexCaptureArm(void);
 int  jkaGLTexCaptureTake(JkaTexCacheRec *rec, void **bytes);
 int  jkaGLTexImageCached(const JkaTexCacheRec *rec, const void *bytes);
+int  jkaGLTexCacheInfo(unsigned name, JkaTexCacheRec *rec, const void **data);	/* M5B59 TEXPACK */
+int  jkaGLTexImageCachedRead(const JkaTexCacheRec *rec, int (*readFn)(void *dst, unsigned n, void *ctx), void *ctx, unsigned expectFnv);
+unsigned jkaGLTexHash(const void *p, unsigned n);
 void jkaGLTexReleaseCpuCopy(void);
 void jkaGLSetStaticArtHint(int on);	/* M5B51 ETCART */
 }
@@ -1363,6 +1372,345 @@ static image_t *JK_TcCreateImage(const char *name, const jkTexCacheHdr_t *hdr, c
 	AllocatedImages[ image->imgName ] = image;
 	return image;
 }
+
+/* ===== JK M5B59 TEXPACK ======================================
+ * M5B58's console log: about 70 of the 110 s yavin1 load went to
+ * texture work that gives the same bytes every run (pk3 inflate,
+ * JPEG/TGA/PNG decode, picmip shrink, light scale, ETC1 encode or
+ * 16-bit pack and swizzle). M5B43's per-texture cache files cost ~150
+ * ms each to create on the SD card (FAT directory work), so saving ran
+ * at ~55 KB/s. Now every finished texture goes into ONE data file,
+ * sdmc:/jka/cache/tex.jtd, appended in one go when a level finishes
+ * loading, with a small index, tex.jti. Later loads read each texture
+ * straight into its GPU memory and check it against the hash saved
+ * with it; anything missing, unreadable or changed loads from the pk3
+ * as before. The cache is built on the player's own 3DS from their own
+ * game files. r_texpack 0 turns it off; deleting sdmc:/jka/cache
+ * rebuilds it.
+ *
+ * Key: the image name, its load flags, and a hash of every setting the
+ * upload reads (picmip, texture bits, size limit, compression, the
+ * gamma and intensity tables). Only textures already built when the
+ * level finishes loading are saved (a texture is built at its first
+ * draw); the rest are saved after a later load. */
+#define JK_TP_MAGIC		0x50544B4Au	/* "JKTP" */
+#define JK_TP_VERSION	1
+#define JK_TP_PROC		1			/* bump when the GL layer's encoders change their output */
+#define JK_TP_INDEX		JK_TC_ROOT "/tex.jti"
+#define JK_TP_DATA		JK_TC_ROOT "/tex.jtd"
+#define JK_TP_MAXDATA	0x30000000u	/* 768 MB: stop appending past this */
+#define JK_TP_TMPEXT	".tmp"
+
+typedef struct { unsigned magic, version, count, dataBytes, reserved[4]; } jkTpIdxHdr_t;
+typedef struct { unsigned keyHash, offset, size, blobFnv, settings; } jkTpIdxEnt_t;
+typedef struct { char name[MAX_QPATH]; jkTexCacheHdr_t hdr; unsigned settings; } jkTpPending_t;
+
+extern "C" int JK_SdSize(const char *path, unsigned *sizeOut);	/* jk_sdfile.cpp (M5B59) */
+extern "C" int JK_SdReplace(const char *from, const char *to);	/* jk_sdfile.cpp (M5B59) */
+
+static cvar_t		*r_texpack = NULL;
+static int			jkTpLoaded = 0;			/* index read this session (or found absent) */
+static jkTpIdxEnt_t	*jkTpIdx = NULL;
+static unsigned		jkTpCount = 0, jkTpCap = 0, jkTpDataBytes = 0;
+static int			*jkTpTable = NULL;		/* open addressing on keyHash -> index entry, -1 empty */
+static unsigned		jkTpTableSize = 0;
+static unsigned		jkTpReadHandle = 0;
+static int			jkTpReadOpen = 0;
+static jkTpPending_t *jkTpPend = NULL;
+static unsigned		jkTpPendCount = 0, jkTpPendCap = 0;
+static unsigned		jkTpHits = 0, jkTpMisses = 0, jkTpBad = 0, jkTpSaved = 0, jkTpSavedBytes = 0, jkTpUnbuilt = 0;
+static unsigned long long jkTpHitTicks = 0, jkTpSaveTicks = 0;
+static int			jkTpBroken = 0;			/* a save failed: stop saving this session */
+
+static int JK_TpEnabled(void)
+{
+	if (!r_texpack) r_texpack = ri.Cvar_Get("r_texpack", "1", 0);
+	return r_texpack && r_texpack->integer;
+}
+
+static unsigned JK_TpSettings(void)
+{
+	unsigned h = 2166136261u;
+	const int vals[6] = { JK_TP_PROC, r_picmip ? r_picmip->integer : 0, r_texturebits ? r_texturebits->integer : 0,
+		glConfig.maxTextureSize, (int)glConfig.textureCompression, r_colorMipLevels ? r_colorMipLevels->integer : 0 };
+	const unsigned char *p = (const unsigned char *)vals;
+	for (unsigned i = 0; i < sizeof(vals); i++) { h ^= p[i]; h *= 16777619u; }
+	for (int i = 0; i < 256; i++) { h ^= s_gammatable[i]; h *= 16777619u; h ^= s_intensitytable[i]; h *= 16777619u; }
+	h ^= (unsigned)glConfig.deviceSupportsGamma; h *= 16777619u;
+	return h ? h : 1;
+}
+
+static void JK_TpTableBuild(void)
+{
+	unsigned want = 64;
+	while (want < jkTpCount * 2 + 16) want <<= 1;
+	if (want != jkTpTableSize)
+	{
+		int *nt = (int *)realloc(jkTpTable, want * sizeof(int));
+		if (!nt) { free(jkTpTable); jkTpTable = NULL; jkTpTableSize = 0; return; }
+		jkTpTable = nt; jkTpTableSize = want;
+	}
+	for (unsigned i = 0; i < jkTpTableSize; i++) jkTpTable[i] = -1;
+	for (unsigned e = 0; e < jkTpCount; e++)
+	{
+		unsigned slot = jkTpIdx[e].keyHash & (jkTpTableSize - 1);
+		while (jkTpTable[slot] >= 0) slot = (slot + 1) & (jkTpTableSize - 1);
+		jkTpTable[slot] = (int)e;
+	}
+}
+
+static int JK_TpIdxGrow(unsigned need)
+{
+	if (need <= jkTpCap) return 1;
+	unsigned nc = jkTpCap ? jkTpCap : 256;
+	while (nc < need) nc <<= 1;
+	jkTpIdxEnt_t *ni = (jkTpIdxEnt_t *)realloc(jkTpIdx, nc * sizeof(jkTpIdxEnt_t));
+	if (!ni) return 0;
+	jkTpIdx = ni; jkTpCap = nc;
+	return 1;
+}
+
+/* Reads tex.jti once a session. A bad or mismatched index removes both
+ * files so the next save starts a clean pack. */
+static void JK_TpLoadIndex(void)
+{
+	if (jkTpLoaded) return;
+	jkTpLoaded = 1;
+	jkTpCount = 0; jkTpDataBytes = 0;
+	unsigned fh = 0, dataSize = 0;
+	if (!JK_SdOpenRead(JK_TP_INDEX, &fh)) { JK_TpTableBuild(); return; }
+	jkTpIdxHdr_t ih;
+	int ok = JK_SdRead(fh, 0, &ih, sizeof(ih)) && ih.magic == JK_TP_MAGIC && ih.version == JK_TP_VERSION
+		&& ih.count < 200000 && JK_TpIdxGrow(ih.count)
+		&& (ih.count == 0 || JK_SdRead(fh, sizeof(ih), jkTpIdx, ih.count * sizeof(jkTpIdxEnt_t)));
+	JK_SdClose(fh);
+	if (ok) ok = JK_SdSize(JK_TP_DATA, &dataSize) && dataSize >= ih.dataBytes;
+	if (ok)
+		for (unsigned e = 0; e < ih.count && ok; e++)
+			ok = jkTpIdx[e].size >= sizeof(jkTexCacheHdr_t) && jkTpIdx[e].offset <= ih.dataBytes
+				&& jkTpIdx[e].size <= ih.dataBytes - jkTpIdx[e].offset;
+	if (!ok)
+	{
+		HLog("M5B59 TEXPACK LOADPROF index unreadable or does not match the data file; starting a new pack");
+		JK_SdDelete(JK_TP_INDEX);
+		JK_SdDelete(JK_TP_DATA);
+		JK_TpTableBuild();
+		return;
+	}
+	jkTpCount = ih.count;
+	jkTpDataBytes = ih.dataBytes;
+	JK_TpTableBuild();
+	HLog("M5B59 TEXPACK LOADPROF index %u textures, %u KB", jkTpCount, jkTpDataBytes >> 10);
+}
+
+typedef struct { unsigned handle, offset; } jkTpReadCtx_t;
+static int JK_TpReadFn(void *dst, unsigned n, void *ctx)
+{
+	const jkTpReadCtx_t *c = (const jkTpReadCtx_t *)ctx;
+	return JK_SdRead(c->handle, c->offset, dst, n);
+}
+
+/* A hit makes the image from the pack; NULL means load the file. */
+static image_t *JK_TpLookup(const char *name, const jkTexCacheHdr_t *key, unsigned settings, int glWrapClampMode)
+{
+	JK_TpLoadIndex();
+	if (!jkTpCount || !jkTpTable) return NULL;
+	const unsigned kh = key->keyHash ^ settings;
+	for (unsigned slot = kh & (jkTpTableSize - 1); jkTpTable[slot] >= 0; slot = (slot + 1) & (jkTpTableSize - 1))
+	{
+		const jkTpIdxEnt_t *e = &jkTpIdx[jkTpTable[slot]];
+		if (e->keyHash != kh || e->settings != settings) continue;
+		if (!jkTpReadOpen)
+		{
+			if (!JK_SdOpenRead(JK_TP_DATA, &jkTpReadHandle)) return NULL;
+			jkTpReadOpen = 1;
+		}
+		jkTexCacheHdr_t hdr;
+		char nameBuf[MAX_QPATH];
+		if (!JK_SdRead(jkTpReadHandle, e->offset, &hdr, sizeof(hdr))) { jkTpBad++; return NULL; }
+		if (hdr.magic != JK_TC_MAGIC || hdr.nameLen <= 0 || hdr.nameLen >= MAX_QPATH) { jkTpBad++; continue; }
+		if (hdr.mipmap != key->mipmap || hdr.allowPicmip != key->allowPicmip || hdr.allowTC != key->allowTC || hdr.picmip != key->picmip) continue;
+		if (!JK_SdRead(jkTpReadHandle, e->offset + sizeof(hdr), nameBuf, hdr.nameLen)) { jkTpBad++; return NULL; }
+		nameBuf[hdr.nameLen] = 0;
+		if (Q_stricmp(nameBuf, name)) continue;	/* hash collision: another texture */
+		const unsigned blobOfs = e->offset + ((sizeof(hdr) + hdr.nameLen + 3u) & ~3u);
+		if (hdr.rec.bytes == 0 || blobOfs + hdr.rec.bytes > e->offset + e->size) { jkTpBad++; return NULL; }
+		jkTpReadCtx_t ctx = { jkTpReadHandle, blobOfs };
+		image_t *image = (image_t*) R_Malloc( sizeof( image_t ), TAG_IMAGE_T, qtrue );
+		image->texnum = 1024 + giTextureBindNum++;
+		image->iLastLevelUsedOn = RE_RegisterMedia_GetLevel();
+		image->mipmap = !!hdr.mipmap;
+		image->allowPicmip = !!hdr.allowPicmip;
+		Q_strncpyz(image->imgName, name, sizeof(image->imgName));
+		image->width = hdr.uploadW;
+		image->height = hdr.uploadH;
+		image->wrapClampMode = glWrapClampMode;
+		image->internalFormat = hdr.internalFormat;
+		if ( qglActiveTextureARB ) GL_SelectTexture( 0 );
+		GL_Bind(image);
+		if (!jkaGLTexImageCachedRead(&hdr.rec, JK_TpReadFn, &ctx, e->blobFnv))
+		{
+			qglBindTexture( GL_TEXTURE_2D, 0 );
+			glState.currenttextures[glState.currenttmu] = 0;
+			qglDeleteTextures( 1, &image->texnum );
+			R_Free(image);
+			jkTpBad++;
+			return NULL;
+		}
+		/* the same parameters JK_TcCreateImage (Upload32 + R_CreateImage) sets */
+		if (hdr.mipmap)
+		{
+			qglTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, gl_filter_min);
+			qglTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, gl_filter_max);
+			if( r_ext_texture_filter_anisotropic->integer > 1 && glConfig.maxTextureFilterAnisotropy > 0 )
+				qglTexParameterf( GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, r_ext_texture_filter_anisotropic->value );
+		}
+		else
+		{
+			qglTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR );
+			qglTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR );
+		}
+		qglTexParameterf( GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, glWrapClampMode );
+		qglTexParameterf( GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, glWrapClampMode );
+		qglBindTexture( GL_TEXTURE_2D, 0 );
+		glState.currenttextures[glState.currenttmu] = 0;
+		const char *psNewName = GenerateImageMappingName(name);
+		Q_strncpyz(image->imgName, psNewName, sizeof(image->imgName));
+		AllocatedImages[ image->imgName ] = image;
+		return image;
+	}
+	return NULL;
+}
+
+static void JK_TpNoteMiss(const char *name, const jkTexCacheHdr_t *key, unsigned settings)
+{
+	if (jkTpBroken) return;
+	if (jkTpPendCount == jkTpPendCap)
+	{
+		const unsigned nc = jkTpPendCap ? jkTpPendCap * 2 : 128;
+		jkTpPending_t *np = (jkTpPending_t *)realloc(jkTpPend, nc * sizeof(jkTpPending_t));
+		if (!np) return;	/* not saved this time; loads from the file again next time */
+		jkTpPend = np; jkTpPendCap = nc;
+	}
+	jkTpPending_t *p = &jkTpPend[jkTpPendCount++];
+	Q_strncpyz(p->name, name, sizeof(p->name));
+	p->hdr = *key;
+	p->settings = settings;
+}
+
+/* Appends every noted texture that is still loaded and built to tex.jtd
+ * in one write, then rewrites tex.jti. Called before the level-end purge,
+ * so textures loaded earlier (menus) are still here. */
+static void JK_TpSave(const char *why)
+{
+	if (!jkTpPendCount) return;
+	const unsigned long long t0 = jkProfNow();
+	JK_TpLoadIndex();
+	const unsigned oldData = jkTpDataBytes;
+	if (jkTpReadOpen) { JK_SdClose(jkTpReadHandle); jkTpReadOpen = 0; }
+	unsigned n = 0, hdrBytes = 0, unbuilt = 0;
+	for (unsigned i = 0; i < jkTpPendCount; i++) hdrBytes += (sizeof(jkTexCacheHdr_t) + strlen(jkTpPend[i].name) + 3u) & ~3u;
+	unsigned char *hbuf = (unsigned char *)malloc(hdrBytes ? hdrBytes : 4);
+	const void **parts = (const void **)malloc(jkTpPendCount * 2 * sizeof(void *));
+	unsigned *sizes = (unsigned *)malloc(jkTpPendCount * 2 * sizeof(unsigned));
+	unsigned *offs = (unsigned *)malloc(jkTpPendCount * 2 * sizeof(unsigned));
+	jkTpIdxEnt_t *ents = (jkTpIdxEnt_t *)malloc(jkTpPendCount * sizeof(jkTpIdxEnt_t));
+	if (!hbuf || !parts || !sizes || !offs || !ents || !JK_TpIdxGrow(jkTpCount + jkTpPendCount))
+	{
+		free(hbuf); free(parts); free(sizes); free(offs); free(ents);
+		HLog("M5B59 TEXPACK LOADPROF %s: no memory to save %u textures; they load from the files next time", why, jkTpPendCount);
+		jkTpPendCount = 0;
+		return;
+	}
+	unsigned hofs = 0, fofs = jkTpDataBytes, np = 0, keep = 0;
+	for (unsigned i = 0; i < jkTpPendCount; i++)
+	{
+		jkTpPending_t *p = &jkTpPend[i];
+		AllocatedImages_t::iterator it = AllocatedImages.find(GenerateImageMappingName(p->name));
+		if (it == AllocatedImages.end()) continue;	/* already purged */
+		image_t *img = it->second;
+		JkaTexCacheRec rec;
+		const void *data = NULL;
+		if (!jkaGLTexCacheInfo(img->texnum, &rec, &data))
+		{	/* not drawn yet, so not built: kept for the next save (the next level's load end) */
+			unbuilt++;
+			if (keep != i) jkTpPend[keep] = *p;
+			keep++;
+			continue;
+		}
+		/* the same name may have been noted twice (loaded, purged, loaded again) */
+		const unsigned kh = p->hdr.keyHash ^ p->settings;
+		int dup = 0;
+		for (unsigned k = 0; k < n && !dup; k++) dup = ents[k].keyHash == kh && ents[k].settings == p->settings;
+		if (!dup && jkTpTable)	/* or saved by an earlier save */
+			for (unsigned slot = kh & (jkTpTableSize - 1); jkTpTable[slot] >= 0 && !dup; slot = (slot + 1) & (jkTpTableSize - 1))
+				dup = jkTpIdx[jkTpTable[slot]].keyHash == kh && jkTpIdx[jkTpTable[slot]].settings == p->settings;
+		if (dup) continue;
+		jkTexCacheHdr_t hdr = p->hdr;
+		hdr.rec = rec;
+		hdr.internalFormat = img->internalFormat;
+		hdr.uploadW = img->width;
+		hdr.uploadH = img->height;
+		hdr.nameLen = (int)strlen(p->name);
+		const unsigned hlen = (sizeof(hdr) + hdr.nameLen + 3u) & ~3u;
+		if (fofs + hlen + rec.bytes > JK_TP_MAXDATA) break;
+		memset(hbuf + hofs, 0, hlen);
+		memcpy(hbuf + hofs, &hdr, sizeof(hdr));
+		memcpy(hbuf + hofs + sizeof(hdr), p->name, hdr.nameLen);
+		parts[np] = hbuf + hofs; sizes[np] = hlen; offs[np] = fofs; np++;
+		parts[np] = data; sizes[np] = rec.bytes; offs[np] = fofs + hlen; np++;
+		ents[n].keyHash = kh;
+		ents[n].offset = fofs;
+		ents[n].size = hlen + rec.bytes;
+		ents[n].blobFnv = jkaGLTexHash(data, rec.bytes);
+		ents[n].settings = p->settings;
+		n++;
+		hofs += hlen;
+		fofs += hlen + rec.bytes;
+	}
+	jkTpUnbuilt += unbuilt;
+	jkTpPendCount = keep;	/* the unbuilt ones, packed at the front (written slots are all behind them) */
+	int ok = 1;
+	if (n)
+	{
+		JK_SdMkdir("/jka");
+		JK_SdMkdir(JK_TC_ROOT);
+		ok = JK_SdWriteParts(JK_TP_DATA, parts, sizes, offs, (int)np);
+		if (ok)
+		{
+			/* the index goes last: a save cut short leaves the old index, which never points past its own data */
+			memcpy(jkTpIdx + jkTpCount, ents, n * sizeof(jkTpIdxEnt_t));
+			jkTpIdxHdr_t ih;
+			memset(&ih, 0, sizeof(ih));
+			ih.magic = JK_TP_MAGIC; ih.version = JK_TP_VERSION;
+			ih.count = jkTpCount + n; ih.dataBytes = fofs;
+			const void *ip[2] = { &ih, jkTpIdx };
+			const unsigned is[2] = { sizeof(ih), ih.count * (unsigned)sizeof(jkTpIdxEnt_t) };
+			const unsigned io[2] = { 0, sizeof(ih) };
+			JK_SdDelete(JK_TP_INDEX JK_TP_TMPEXT);
+			ok = JK_SdWriteParts(JK_TP_INDEX JK_TP_TMPEXT, ip, is, io, 2) && JK_SdReplace(JK_TP_INDEX JK_TP_TMPEXT, JK_TP_INDEX);
+			if (ok) { jkTpCount = ih.count; jkTpDataBytes = fofs; JK_TpTableBuild(); }
+		}
+		if (!ok)
+		{
+			jkTpBroken = 1;
+			HLog("M5B59 TEXPACK LOADPROF %s: saving failed; the pack keeps what it had and saving stops this session", why);
+		}
+	}
+	free(hbuf); free(parts); free(sizes); free(offs); free(ents);
+	const unsigned long long dt = jkProfNow() - t0;
+	jkTpSaveTicks += dt;
+	const unsigned savedBytes = (ok && n) ? fofs - oldData : 0;
+	if (ok && n) { jkTpSaved += n; jkTpSavedBytes += savedBytes; }
+	HLog("M5B59 TEXPACK LOADPROF %s saved=%u (%u KB) unbuilt=%u in %u ms; pack now %u textures %u KB",
+		why, ok ? n : 0, savedBytes >> 10, unbuilt, JK_TcMs(dt), jkTpCount, jkTpDataBytes >> 10);
+}
+
+static void JK_TpStats(const char *why)
+{
+	HLog("M5B59 TEXPACK LOADPROF %s hits=%u in %u ms misses=%u bad=%u saved=%u unbuilt=%u save=%u ms",
+		why, jkTpHits, JK_TcMs(jkTpHitTicks), jkTpMisses, jkTpBad, jkTpSaved, jkTpUnbuilt, JK_TcMs(jkTpSaveTicks));
+}
 #endif /* __3DS__ TEXCACHE */
 
 /*
@@ -1395,6 +1743,26 @@ image_t	*R_FindImageFile( const char *name, qboolean mipmap, qboolean allowPicmi
 	}
 
 #ifdef __3DS__
+	/* JK M5B59 TEXPACK */
+	const int jkTpOn = JK_TpEnabled() && name[0] != '*' && name[0] != '$' && strlen(name) < MAX_QPATH;
+	jkTexCacheHdr_t jkTpKey;
+	unsigned jkTpSet = 0;
+	if (jkTpOn)
+	{
+		const unsigned long long jkTpT0 = jkProfNow();
+		JK_TcKey(name, mipmap, allowPicmip, allowTC, &jkTpKey);
+		jkTpSet = JK_TpSettings();
+		image = JK_TpLookup(name, &jkTpKey, jkTpSet, glWrapClampMode);
+		jkTpHitTicks += jkProfNow() - jkTpT0;
+		if (image)
+		{
+			jkTpHits++;
+			jkProfTicks[JKP_PNGDECODE] += jkProfNow() - jkTpT0;	/* texcachehit */
+			jkProfCount[JKP_PNGDECODE]++;
+			return image;
+		}
+		jkTpMisses++;
+	}
 	jkTexCacheHdr_t jkTcKey;
 	int jkTcMayWrite = 0;
 	const int jkTcOn = JK_TcEnabled() && name[0] != '*' && name[0] != '$' && strlen(name) < MAX_QPATH;
@@ -1462,6 +1830,7 @@ image_t	*R_FindImageFile( const char *name, qboolean mipmap, qboolean allowPicmi
 #endif
 	image = R_CreateImage( ( char * ) name, pic, width, height, GL_RGBA, mipmap, allowPicmip, allowTC, glWrapClampMode );
 #ifdef __3DS__
+	if (jkTpOn && image) JK_TpNoteMiss(name, &jkTpKey, jkTpSet);	/* M5B59 TEXPACK: saved at level end once built */
 	jkaGLSetStaticArtHint(0);
 	jkPicmipCredit = 0;	/* not consumed if the name was already loaded */
 	{

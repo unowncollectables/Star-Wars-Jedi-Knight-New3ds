@@ -133,6 +133,8 @@ void   jkaTexFloorLog(int unit, const char *when);  /* Build 15 FLOORLOG/TEXLIVE
 int      jkaBackend_Init(void);
 void     jkaBackend_Shutdown(void);
 void     jkaBackend_BeginFrame(void);
+int      jkaBackend_TexMaybeInFlight(const void *c3dTex); /* M5B59 EARLYKICK: a queued draw may read this texture */
+void     jkaBackend_KickSync(void); /* M5B59 EARLYKICK: wait for the work already handed to the GPU this frame */
 void     jkaBackend_EnsureFrame(void); /* M5B54 LATEBEGIN: open a deferred frame now (texture changes, draws) */
 extern volatile unsigned jkaTexUploadGen; /* JK M5B55 TEXUNIT: bumped by every GPU texture write (gl_texture.c) */
 void     jkaBackend_Present(int eye);

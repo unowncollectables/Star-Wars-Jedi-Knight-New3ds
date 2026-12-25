@@ -83,6 +83,28 @@ void JK_SdClose(unsigned handle)
 	FSFILE_Close((Handle)handle);
 }
 
+/* M5B59 TEXPACK: a file's size; 1 when it exists */
+int JK_SdSize(const char *path, unsigned *sizeOut)
+{
+	if (!JK_SdArch()) return 0;
+	Handle h = 0;
+	if (R_FAILED(FSUSER_OpenFile(&h, jkSdArch, fsMakePath(PATH_ASCII, path), FS_OPEN_READ, 0))) return 0;
+	u64 sz = 0;
+	Result rc = FSFILE_GetSize(h, &sz);
+	FSFILE_Close(h);
+	if (R_FAILED(rc) || sz > 0xFFFFFFFFull) return 0;
+	*sizeOut = (unsigned)sz;
+	return 1;
+}
+
+/* M5B59 TEXPACK: renames `from` over `to` (removing `to` first) */
+int JK_SdReplace(const char *from, const char *to)
+{
+	if (!JK_SdArch()) return 0;
+	FSUSER_DeleteFile(jkSdArch, fsMakePath(PATH_ASCII, to));
+	return R_SUCCEEDED(FSUSER_RenameFile(jkSdArch, fsMakePath(PATH_ASCII, from), jkSdArch, fsMakePath(PATH_ASCII, to)));
+}
+
 void JK_SdDelete(const char *path)
 {
 	if (!JK_SdArch()) return;

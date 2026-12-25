@@ -1957,6 +1957,7 @@ void jkaGLTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei w
     t = texFind(jkaTexBound[jkaState.activeUnit], 0);
     if (!t)
     { jkaSetError(GL_INVALID_OPERATION); jkaGL_Log("jkaGL: TexImage2D with no texture bound on unit %d", jkaState.activeUnit); return; }
+    if (t->c3dTex && jkaBackend_TexMaybeInFlight(t->c3dTex)) jkaBackend_KickSync(); /* M5B59 EARLYKICK */
 
     if (level > 0)
     {
@@ -2416,6 +2417,9 @@ void jkaGLTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset
         return;
     }
     t = texFind(jkaTexBound[jkaState.activeUnit], 0);
+    /* M5B59 EARLYKICK: the GPU may be drawing this frame's start already;
+     * wait for it before writing over memory a queued draw may read. */
+    if (t && t->c3dTex && jkaBackend_TexMaybeInFlight(t->c3dTex)) jkaBackend_KickSync();
     /* M5 rung 3: a TexSub target is a dynamic texture by
      * definition — build a pending one single-level uncompressed
      * (never ETC), then merge as usual. */
@@ -2565,6 +2569,7 @@ void jkaGLDeleteTextures(GLsizei n, const GLuint *textures)
     {
         JkaTex *t = texFind(textures[i], 0);
         if (!t) continue;
+        if (t->c3dTex && jkaBackend_TexMaybeInFlight(t->c3dTex)) jkaBackend_KickSync(); /* M5B59 EARLYKICK: freed below */
         texAccountSub(t); /* JK M5B31 T1: the books follow the object */
         for (u = 0; u < JKA_MAX_UNITS; u++)
             if (jkaTexBound[u] == textures[i]) jkaTexBound[u] = 0;
@@ -2623,11 +2628,58 @@ void jkaGLTexReleaseCpuCopy(void)
     t->cpuCopyBytes = 0;
 }
 
+/* JK M5B59 TEXPACK: what the renderer's texture pack needs of a built
+ * file texture: its record (same fields M5B43's capture recorded) and
+ * its level-0 bytes in GPU memory, valid while the texture lives.
+ * Returns 0 for a texture that is not built yet (it builds at its first
+ * draw), has more than one level, or whose size does not match. */
+int jkaGLTexCacheInfo(unsigned name, JkaTexCacheRec *rec, const void **data)
+{
+    JkaTex *t = texFind(name, 0);
+    if (!t || !rec || !data || !t->hasImage || t->pendingBuild || !t->c3dTex) return 0;
+#ifdef JKA_HAVE_C3D
+    {
+        const C3D_Tex *tex = (const C3D_Tex*)t->c3dTex;
+        if (t->allocLevels != 1 || !tex->data || t->w < 8 || t->h < 8 || (unsigned)tex->size != (unsigned)t->gpuSize0) return 0;
+        memset(rec, 0, sizeof(*rec));
+        rec->gpuFmt = t->gpuFmt;
+        rec->w = t->w; rec->h = t->h;
+        rec->srcW = t->srcW; rec->srcH = t->srcH;
+        rec->bpp = t->bpp;
+        rec->etc = t->etc; rec->etcAlpha = t->etcAlpha;
+        rec->fmt565 = t->gpuFmt565; rec->fmtRgba4 = t->gpuFmtRgba4; rec->fmt5551 = t->gpuFmt5551;
+        rec->packed16 = t->packed16; rec->mipmapped = t->mipmapped;
+        rec->ladderHalf = t->ladderHalf;
+        rec->bytes = (unsigned)tex->size;
+        *data = tex->data;
+        return 1;
+    }
+#else
+    return 0;
+#endif
+}
+unsigned jkaGLTexHash(const void *p, unsigned n) { return texFnv1a((const unsigned char*)p, n); }
+
+static int jkaTexImageCachedCommon(const JkaTexCacheRec *rec, const void *bytes,
+                                   int (*readFn)(void *dst, unsigned n, void *ctx), void *ctx, unsigned expectFnv);
 int jkaGLTexImageCached(const JkaTexCacheRec *rec, const void *bytes)
+{
+    return jkaTexImageCachedCommon(rec, bytes, NULL, NULL, 0);
+}
+/* JK M5B59 TEXPACK: as jkaGLTexImageCached, but the level-0 bytes are
+ * read straight into the new texture's GPU memory by readFn (no main
+ * heap copy) and must hash to expectFnv; any failure deletes the new
+ * texture and returns 0, and the renderer loads the file instead. */
+int jkaGLTexImageCachedRead(const JkaTexCacheRec *rec, int (*readFn)(void *dst, unsigned n, void *ctx), void *ctx, unsigned expectFnv)
+{
+    return readFn ? jkaTexImageCachedCommon(rec, NULL, readFn, ctx, expectFnv) : 0;
+}
+static int jkaTexImageCachedCommon(const JkaTexCacheRec *rec, const void *bytes,
+                                   int (*readFn)(void *dst, unsigned n, void *ctx), void *ctx, unsigned expectFnv)
 {
     jkaBackend_EnsureFrame(); /* M5B54 LATEBEGIN: GPU done with the last frame before texture memory changes */
     JkaTex *t = texFind(jkaTexBound[jkaState.activeUnit], 0);
-    if (!t || !rec || !bytes || rec->w < 8 || rec->h < 8 || rec->w > 1024 || rec->h > 1024) return 0;
+    if (!t || !rec || (!bytes && !readFn) || rec->w < 8 || rec->h < 8 || rec->w > 1024 || rec->h > 1024) return 0;
 #ifdef JKA_HAVE_C3D
     {
         C3D_Tex *tex;
@@ -2651,6 +2703,19 @@ int jkaGLTexImageCached(const JkaTexCacheRec *rec, const void *bytes)
             jkaGL_Log("jkaGL M5B43 TEXCACHE tex=%u size mismatch %u != %u", t->name, got, rec->bytes);
             return 0;
         }
+        if (readFn)
+        {   /* M5B59 TEXPACK: read straight into the texture's linear memory, then check it */
+            const u64 jkaRdT0 = svcGetSystemTick();
+            const int rdOk = readFn(tex->data, rec->bytes, ctx)
+                && texFnv1a((const unsigned char*)tex->data, rec->bytes) == expectFnv;
+            texFrameNoteUpload(rec->bytes, svcGetSystemTick() - jkaRdT0);
+            if (!rdOk)
+            {
+                C3D_TexDelete(tex); free(tex);
+                jkaGL_Log("jkaGL M5B59 TEXPACK tex=%u %dx%d: pack bytes unreadable or changed; loading the file instead", t->name, rec->w, rec->h);
+                return 0;
+            }
+        }
         t->c3dTex = tex;
         t->w = rec->w; t->h = rec->h; t->srcW = rec->srcW; t->srcH = rec->srcH;
         t->bpp = rec->bpp;
@@ -2665,8 +2730,9 @@ int jkaGLTexImageCached(const JkaTexCacheRec *rec, const void *bytes)
         t->dataPtr = tex->data;
         memset(t->lvlFnv, 0, sizeof(t->lvlFnv));
         memset(t->lvlBytes, 0, sizeof(t->lvlBytes));
-        t->lvlFnv[0] = texFnv1a((const unsigned char*)bytes, rec->bytes);
+        t->lvlFnv[0] = readFn ? expectFnv : texFnv1a((const unsigned char*)bytes, rec->bytes);
         t->lvlBytes[0] = rec->bytes;
+        if (!readFn)
         { const u64 jkaUpT0 = svcGetSystemTick();
           C3D_TexLoadImage(tex, bytes, GPU_TEXFACE_2D, 0);
           texFrameNoteUpload(rec->bytes, svcGetSystemTick() - jkaUpT0); }
