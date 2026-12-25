@@ -328,7 +328,7 @@ static int jkaSubmitsSinceKick = 0;
 static unsigned jkaKicksThisFrame = 0;
 static unsigned jkaKickCount = 0, jkaKickSyncs = 0, jkaKickFrames = 0;
 static unsigned long long jkaKickTicks = 0; /* CPU time the pieces cost (cache write-back + split) */
-static unsigned jkaKickBloom[32];  /* textures bound for a draw since the GPU was last idle (1024-bit filter) */
+static unsigned jkaKickBloom[128]; /* textures bound for a draw since the GPU was last idle (4096-bit filter: ~150 textures a frame leave a few % false waits) */
 
 static void jkaKickInit(void)
 {
@@ -350,7 +350,7 @@ static void jkaKickReset(void)
     jkaKicksThisFrame = 0;
     memset(jkaKickBloom, 0, sizeof(jkaKickBloom));
 }
-static inline unsigned jkaKickHash(const void *p) { const unsigned x = (unsigned)(size_t)p; return ((x >> 4) ^ (x >> 14)) & 1023u; }
+static inline unsigned jkaKickHash(const void *p) { const unsigned x = (unsigned)(size_t)p; return ((x >> 4) ^ (x >> 16)) & 4095u; }
 static inline void jkaKickNoteTex(const void *tex) { if (tex) { const unsigned h = jkaKickHash(tex); jkaKickBloom[h >> 5] |= 1u << (h & 31); } }
 /* before a queue add: once the queue runs, the add starts at once */
 static void jkaPreQueueAdd(void) { if (jkaKickActive) jkaLinearFlushAll(); }
