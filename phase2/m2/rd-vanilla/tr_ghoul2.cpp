@@ -3237,6 +3237,14 @@ static void JKA_SkinPumpRecords(void)
 	}
 }
 
+/* M5B60 MUSICAHEAD: the music worker (core 2, one step above this one)
+ * counts the passes it made while skin jobs were queued, so a log shows
+ * whether the two ever share core 2. */
+extern "C" int JKA_SkinPending(void)
+{
+	return jkaSkinTail != jkaSkinHead;
+}
+
 extern "C" void JKA_SkinDrain(void)
 {
 	if (jkaSkinWorkerState == 1)
