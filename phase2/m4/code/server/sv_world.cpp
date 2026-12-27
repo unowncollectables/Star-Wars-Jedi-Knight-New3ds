@@ -841,14 +841,54 @@ Ghoul2 Insert Start
 #include <3ds.h> /* svcGetSystemTick (as sv_main.cpp) */
 extern volatile unsigned int jkaLogicCollideEvents;
 extern volatile unsigned long long jkaLogicCollideTicks;
+/* JK M5B61 TRACEBY: who asks for the traces (they were ~21 ms of a slow
+ * yavin1b frame on the console in M5B58): calls and time by the caller's
+ * return address, top callers printed every 600 calls of SV_TraceByReport.
+ * The addresses map to functions with addr2line on the build's elf. */
+struct JkTraceBy { unsigned pc; unsigned n; u64 t; };
+static u64 jkTraceWorldTicks = 0;
+static JkTraceBy jkTraceBy[128];
+static unsigned jkTraceByOther = 0;
+static void JK_TraceByAdd(unsigned pc, u64 dt)
+{
+	unsigned h = (pc >> 2) * 2654435761u >> 25;	/* 0..127 */
+	for (int k = 0; k < 8; k++) {
+		JkTraceBy &e = jkTraceBy[(h + k) & 127];
+		if (e.pc == pc) { e.n++; e.t += dt; return; }
+		if (e.pc == 0) { e.pc = pc; e.n = 1; e.t = dt; return; }
+	}
+	jkTraceByOther++;
+}
+void SV_TraceByReport(unsigned frames)
+{
+	if (!frames) return;
+	char line[700]; int o = snprintf(line, sizeof(line), "M5B61 TRACEBY %uf (calls/frame ms/frame by caller):", frames);
+	for (int r = 0; r < 10; r++) {
+		int best = -1;
+		for (int i = 0; i < 128; i++) if (jkTraceBy[i].n && (best < 0 || jkTraceBy[i].t > jkTraceBy[best].t)) best = i;
+		if (best < 0) break;
+		o += snprintf(line + o, sizeof(line) - o, " %08x=%.1f/%.2f", jkTraceBy[best].pc, (double)jkTraceBy[best].n / frames,
+					  (double)jkTraceBy[best].t / 268111.856 / frames);
+		jkTraceBy[best].n = 0;
+		if (o > (int)sizeof(line) - 40) break;
+	}
+	extern unsigned jkSurfBoxTested, jkSurfBoxSkipped, jkSurfBoxVerifyHits;	/* M5B61 SURFBOX (G2_misc.cpp) */
+	extern unsigned jkPatchTested, jkPatchSkipped, jkPatchVerifyDiffs;	/* M5B61 PATCHBOX (cm_trace.cpp) */
+	Com_Printf("%s other=%u | world part=%.2f ms/frame (patches: %u tested, %u skipped, verifydiffs=%u) | surfbox surfaces=%u skipped=%u verifyhits=%u\n", line, jkTraceByOther,
+			   (double)jkTraceWorldTicks / 268111.856 / frames,
+			   jkPatchTested, jkPatchSkipped, jkPatchVerifyDiffs, jkSurfBoxTested, jkSurfBoxSkipped, jkSurfBoxVerifyHits);
+	jkTraceWorldTicks = 0; jkPatchTested = jkPatchSkipped = 0;
+	jkSurfBoxTested = jkSurfBoxSkipped = 0;
+	memset(jkTraceBy, 0, sizeof(jkTraceBy)); jkTraceByOther = 0;
+}
 struct JKLogicCollideGuard {
-	u64 t0;
-	JKLogicCollideGuard() { t0 = svcGetSystemTick(); jkaLogicCollideEvents++; }
-	~JKLogicCollideGuard() { jkaLogicCollideTicks += svcGetSystemTick() - t0; }
+	u64 t0; unsigned pc;
+	JKLogicCollideGuard(unsigned callerPc) { t0 = svcGetSystemTick(); pc = callerPc; jkaLogicCollideEvents++; }
+	~JKLogicCollideGuard() { const u64 dt = svcGetSystemTick() - t0; jkaLogicCollideTicks += dt; JK_TraceByAdd(pc, dt); }
 };
 
 void SV_Trace( trace_t *results, const vec3_t start, const vec3_t mins, const vec3_t maxs, const vec3_t end, const int passEntityNum, const int contentmask, const EG2_Collision eG2TraceType, const int useLod ) {
-	JKLogicCollideGuard jkaCollideGuard; /* M5B14 LOGICT collide leg */
+	JKLogicCollideGuard jkaCollideGuard((unsigned)(uintptr_t)__builtin_return_address(0)); /* M5B14 LOGICT collide leg; M5B61 TRACEBY */
 /*
 Ghoul2 Insert End
 */
@@ -879,7 +919,9 @@ Ghoul2 Insert End
 	//doors, etc.  This prevents us from being able to shorten the trace so that we can
 	//ignore all ents past this endpoint... perhaps need to check the entityNum in this
 	//BoxTrace or have it not clip against entity brushes here.
+	{ const u64 jkW0 = svcGetSystemTick();	/* M5B61 TRACEBY: world part */
 	CM_BoxTrace( &clip.trace, start, end, mins, maxs, 0, contentmask );
+	jkTraceWorldTicks += svcGetSystemTick() - jkW0; }
 	clip.trace.entityNum = clip.trace.fraction != 1.0 ? ENTITYNUM_WORLD : ENTITYNUM_NONE;
 	if ( clip.trace.fraction == 0 )
 	{// blocked immediately by the world

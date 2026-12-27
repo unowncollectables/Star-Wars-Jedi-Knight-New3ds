@@ -1399,6 +1399,11 @@ static image_t *JK_TcCreateImage(const char *name, const jkTexCacheHdr_t *hdr, c
 #define JK_TP_INDEX		JK_TC_ROOT "/tex.jti"
 #define JK_TP_DATA		JK_TC_ROOT "/tex.jtd"
 #define JK_TP_MAXDATA	0x30000000u	/* 768 MB: stop appending past this */
+/* JK M5B61 TPSPREAD: at most this much is added to the pack at one save
+ * point; the rest stays noted and goes in at the next one (the next map
+ * load's start, then its end). M5B60's first console load wrote all
+ * 25.7 MB at once and took 41 s. */
+#define JK_TP_SAVECAP	(10u * 1024u * 1024u)
 #define JK_TP_TMPEXT	".tmp"
 
 typedef struct { unsigned magic, version, count, dataBytes, reserved[4]; } jkTpIdxHdr_t;
@@ -1601,6 +1606,7 @@ static void JK_TpNoteMiss(const char *name, const jkTexCacheHdr_t *key, unsigned
 /* Appends every noted texture that is still loaded and built to tex.jtd
  * in one write, then rewrites tex.jti. Called before the level-end purge,
  * so textures loaded earlier (menus) are still here. */
+static unsigned jkTpDeferred = 0;	/* M5B61 TPSPREAD: entries left for a later save point */
 static void JK_TpSave(const char *why)
 {
 	if (!jkTpPendCount) return;
@@ -1646,6 +1652,13 @@ static void JK_TpSave(const char *why)
 			for (unsigned slot = kh & (jkTpTableSize - 1); jkTpTable[slot] >= 0 && !dup; slot = (slot + 1) & (jkTpTableSize - 1))
 				dup = jkTpIdx[jkTpTable[slot]].keyHash == kh && jkTpIdx[jkTpTable[slot]].settings == p->settings;
 		if (dup) continue;
+		if (n && (fofs - oldData) + ((sizeof(jkTexCacheHdr_t) + strlen(p->name) + 3u) & ~3u) + rec.bytes > JK_TP_SAVECAP)
+		{	/* M5B61 TPSPREAD: saved at the next save point if still loaded */
+			jkTpDeferred++;
+			if (keep != i) jkTpPend[keep] = *p;
+			keep++;
+			continue;
+		}
 		jkTexCacheHdr_t hdr = p->hdr;
 		hdr.rec = rec;
 		hdr.internalFormat = img->internalFormat;
@@ -1702,8 +1715,8 @@ static void JK_TpSave(const char *why)
 	jkTpSaveTicks += dt;
 	const unsigned savedBytes = (ok && n) ? fofs - oldData : 0;
 	if (ok && n) { jkTpSaved += n; jkTpSavedBytes += savedBytes; }
-	HLog("M5B59 TEXPACK LOADPROF %s saved=%u (%u KB) unbuilt=%u in %u ms; pack now %u textures %u KB",
-		why, ok ? n : 0, savedBytes >> 10, unbuilt, JK_TcMs(dt), jkTpCount, jkTpDataBytes >> 10);
+	HLog("M5B59 TEXPACK LOADPROF %s saved=%u (%u KB) unbuilt=%u in %u ms; pack now %u textures %u KB; M5B61 left for the next save point=%u",
+		why, ok ? n : 0, savedBytes >> 10, unbuilt, JK_TcMs(dt), jkTpCount, jkTpDataBytes >> 10, keep - unbuilt);
 }
 
 static void JK_TpStats(const char *why)

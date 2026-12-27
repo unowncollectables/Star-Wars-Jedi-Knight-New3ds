@@ -1469,6 +1469,47 @@ static bool G2_RadiusTracePolys(
 
 
 // look at a surface and then do the trace on each poly
+#ifdef __3DS__
+/* JK M5B61 SURFBOX: a saber trace against a character tested every triangle
+ * of every surface (one caller was ~0.4 ms a trace, 40 traces a frame in a
+ * 10-character emulator fight). A surface whose posed vertices' box, grown
+ * by a margin, the trace segment does not touch cannot have a triangle the
+ * segment hits (the hit point lies inside the triangle, so inside the box),
+ * so its triangle test is skipped. Point traces only; the gore and radius
+ * paths are unchanged. r_jkSurfBox 0 turns it off; r_jkSurfBoxVerify 1
+ * (test only) runs the triangle test on every skipped surface anyway and
+ * counts any hit it finds there. */
+unsigned jkSurfBoxTested = 0, jkSurfBoxSkipped = 0, jkSurfBoxVerifyHits = 0;
+static cvar_t *r_jkSurfBox = NULL, *r_jkSurfBoxVerify = NULL;
+static bool JK_SegMayHitSurface(const float *verts, int numVerts, const float *a, const float *b)
+{
+	if (numVerts <= 0) return false;
+	float mn[3] = { verts[0], verts[1], verts[2] }, mx[3] = { verts[0], verts[1], verts[2] };
+	for (int j = 1; j < numVerts; j++) {
+		const float *v = verts + j * 5;
+		if (v[0] < mn[0]) mn[0] = v[0]; else if (v[0] > mx[0]) mx[0] = v[0];
+		if (v[1] < mn[1]) mn[1] = v[1]; else if (v[1] > mx[1]) mx[1] = v[1];
+		if (v[2] < mn[2]) mn[2] = v[2]; else if (v[2] > mx[2]) mx[2] = v[2];
+	}
+	float t0 = 0.0f, t1 = 1.0f;
+	for (int k = 0; k < 3; k++) {
+		const float big = Q_fabs(mn[k]) > Q_fabs(mx[k]) ? Q_fabs(mn[k]) : Q_fabs(mx[k]);
+		const float pad = 0.25f + big * 1e-5f;	/* far above float rounding at map coordinates */
+		const float lo = mn[k] - pad, hi = mx[k] + pad;
+		const float d = b[k] - a[k];
+		if (Q_fabs(d) < 1e-6f) {
+			if (a[k] < lo || a[k] > hi) return false;
+			continue;
+		}
+		float ta = (lo - a[k]) / d, tb = (hi - a[k]) / d;
+		if (ta > tb) { const float tmp = ta; ta = tb; tb = tmp; }
+		if (ta > t0) t0 = ta;
+		if (tb < t1) t1 = tb;
+		if (t0 > t1 + 1e-4f) return false;
+	}
+	return true;
+}
+#endif
 static void G2_TraceSurfaces(CTraceSurface &TS)
 {
 	int	i;
@@ -1520,6 +1561,24 @@ static void G2_TraceSurfaces(CTraceSurface &TS)
 			}
 			else
 			{
+#ifdef __3DS__
+				if (!r_jkSurfBox) { r_jkSurfBox = ri.Cvar_Get("r_jkSurfBox", "1", 0); r_jkSurfBoxVerify = ri.Cvar_Get("r_jkSurfBoxVerify", "0", 0); }
+				jkSurfBoxTested++;
+				bool jkSkip = r_jkSurfBox->integer &&
+					!JK_SegMayHitSurface((const float *)TS.TransformedVertsArray[surface->thisSurfaceIndex], surface->numVerts, TS.rayStart, TS.rayEnd);
+				if (jkSkip) {
+					jkSurfBoxSkipped++;
+					if (r_jkSurfBoxVerify->integer) {
+						int before = 0, after = 0;
+						for (int c = 0; c < MAX_G2_COLLISIONS; c++) if (TS.collRecMap[c].mEntityNum != -1) before++;
+						const bool hit = G2_TracePolys(surface, surfInfo, TS);
+						for (int c = 0; c < MAX_G2_COLLISIONS; c++) if (TS.collRecMap[c].mEntityNum != -1) after++;
+						if (hit || after != before) jkSurfBoxVerifyHits++;
+						if (hit && TS.eG2TraceType == G2_RETURNONHIT) { TS.hitOne = true; return; }
+					}
+				}
+				else
+#endif
 				// go away and trace the polys in this surface
 				if (G2_TracePolys(surface, surfInfo, TS)
 					&& (TS.eG2TraceType == G2_RETURNONHIT)

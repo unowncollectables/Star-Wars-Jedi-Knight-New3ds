@@ -315,6 +315,14 @@ static unsigned jkaCmdPeakPct = 0;
  * TexImage over one, a delete) first waits for the queued work.
  * gxQueue is the first field of citro3d's context; jkaKickInit checks
  * it (32 entries, an entry array) and leaves kicks off otherwise. */
+/* JK M5B61 HANGWATCH: every GPU wait marks what the game thread waits on,
+ * so the watchdog (main.cpp) can name it if a wait never returns. */
+extern void JK_Stage(const char *what);
+static inline bool jkaWFrameBegin(u8 flags) { JK_Stage("gpu frame-begin wait"); const bool r = C3D_FrameBegin(flags); JK_Stage("gpu after frame-begin"); return r; }
+static inline void jkaWFrameEnd(u8 flags) { JK_Stage("gpu frame-end"); C3D_FrameEnd(flags); JK_Stage("gpu after frame-end"); }
+static inline void jkaWFrameSync(void) { JK_Stage("gpu frame-sync wait"); C3D_FrameSync(); JK_Stage("gpu after frame-sync"); }
+static inline void jkaWFrameSplit(u8 flags) { JK_Stage("gpu frame-split"); C3D_FrameSplit(flags); JK_Stage("gpu after frame-split"); }
+static inline bool jkaWQueueWait(gxCmdQueue_s *q, s64 t) { JK_Stage("gpu queue wait (texture in use)"); const bool r = gxCmdQueueWait(q, t); JK_Stage("gpu after queue wait"); return r; }
 #define JKA_KICK_FIRST   6   /* submits before the first piece: the GPU starts early */
 #define JKA_KICK_EVERY  40   /* submits per later piece */
 #define JKA_KICK_MAXADDS 18  /* queue entries per frame the kicks may bring it to (32 max; clears, frame end, transfers need room) */
@@ -357,8 +365,8 @@ static void jkaPreQueueAdd(void) { if (jkaKickActive) jkaLinearFlushAll(); }
 /* C3D_FrameEnd with the data written back before its command list goes in */
 static void jkaFrameEnd(void)
 {
-    if (jkaKickActive) { jkaLinearFlushAll(); C3D_FrameEnd(GX_CMDLIST_FLUSH); }
-    else C3D_FrameEnd(0);
+    if (jkaKickActive) { jkaLinearFlushAll(); jkaWFrameEnd(GX_CMDLIST_FLUSH); }
+    else jkaWFrameEnd(0);
 }
 static void jkaKickMaybe(void)
 {
@@ -367,7 +375,7 @@ static void jkaKickMaybe(void)
     if (jkaGxQueueAdds >= JKA_KICK_MAXADDS || !jkaDrawnSinceSplit) return;
     const u64 jkaKt0 = svcGetSystemTick();
     jkaLinearFlushAll();
-    C3D_FrameSplit(GX_CMDLIST_FLUSH);
+    jkaWFrameSplit(GX_CMDLIST_FLUSH);
     jkaKickTicks += svcGetSystemTick() - jkaKt0;
     jkaGxQueueAdds++;
     jkaDrawnSinceSplit = 0;
@@ -384,7 +392,7 @@ int jkaBackend_TexMaybeInFlight(const void *c3dTex)
 void jkaBackend_KickSync(void)
 {
     if (!jkaKickActive) return;
-    gxCmdQueueWait((gxCmdQueue_s *)__C3D_Context, -1);
+    jkaWQueueWait((gxCmdQueue_s *)__C3D_Context, -1);
     /* the filter is kept until the frame's end: later draws that reuse
      * the emitted state bind nothing new, so they would not be noted */
     jkaKickSyncs++;
@@ -576,7 +584,7 @@ static int jkaBeginFrameRaw(void)
 {
     if (jkaFrameBeginAsync)
     {
-        if (C3D_FrameBegin(C3D_FRAME_NONBLOCK)) return 1;
+        if (jkaWFrameBegin(C3D_FRAME_NONBLOCK)) return 1;
         jkaFrameBeginAsyncMisses++;
         /* fall through to the shipped SYNCDRAW begin */
     }
@@ -590,7 +598,7 @@ static int jkaBeginFrameRaw(void)
         const u64 now = osGetTime();
         const int fast = (now - lastBeginMs) < 20; /* 20 ms: VBlank-paced gaps read 16-17 ms */
         lastBeginMs = now;
-        return C3D_FrameBegin(fast ? C3D_FRAME_SYNCDRAW : 0) ? 1 : 0;
+        return jkaWFrameBegin(fast ? C3D_FRAME_SYNCDRAW : 0) ? 1 : 0;
     }
 }
 
@@ -759,7 +767,7 @@ int jkaGL_PumpBottomOnly(void)
         jkaBackend_BeginFrame();
         return 1;
     }
-    if (!C3D_FrameBegin(C3D_FRAME_SYNCDRAW)) return 0;
+    if (!jkaWFrameBegin(C3D_FRAME_SYNCDRAW)) return 0;
     jkaKickReset(); /* M5B59 */
     /* SYNCDRAW fenced the previous frame: rings restart, as in BeginFrame */
     jkaVCursor = 0;
@@ -771,7 +779,7 @@ int jkaGL_PumpBottomOnly(void)
     jkaBottomHook();
     jkaBottomDrawing = 0;
     jkaEmittedValid = GL_FALSE; jkaUnitCacheValid = 0; /* borrowed state: re-emit next submit */
-    C3D_FrameEnd(0);
+    jkaWFrameEnd(0);
     jkaInFrame = 0;
     return 1;
 }
@@ -784,7 +792,7 @@ void jkaBackend_Finish(void)
     if (jkaInFrame || jkaBeginPending) /* M5B54: a pending frame counts as open */
         JKA_LOG_ONCE("jkaGL: Finish inside a frame: citro3d has no mid-frame fence; commands flush at FrameEnd (frame-granularity Finish)");
     else if (jkaTarget)
-        C3D_FrameSync();
+        jkaWFrameSync();
 }
 
 void jkaBackend_Clear(GLbitfield mask)
@@ -815,7 +823,7 @@ void jkaBackend_Clear(GLbitfield mask)
     else if (jkaDrawnSinceSplit)
     {
         jkaPreQueueAdd(); /* M5B59 EARLYKICK: the queue may already run */
-        C3D_FrameSplit(0);
+        jkaWFrameSplit(0);
         jkaGxQueueAdds++;
         jkaDrawnSinceSplit = 0;
         jkaClearSplits++;
@@ -2023,7 +2031,7 @@ static void ringFlush(const char *why)
         jkaFrameEnd(); /* M5B59 EARLYKICK */
         jkaGxQueueAdds = 0;     /* M5B53: FrameBegin waits for and clears the queue */
         jkaDrawnSinceSplit = 0;
-        if (!C3D_FrameBegin(0))
+        if (!jkaWFrameBegin(0))
             JKA_LOG_ONCE("jkaGL: ring flush: C3D_FrameBegin returned FALSE after FrameEnd (frame-state desync shape, class 13); continuing on citro3d's open frame");
         jkaKickReset(); /* M5B59: the begin waited for the GPU; kicks restart in this frame */
         C3D_FrameDrawOn(bound);
@@ -2046,7 +2054,7 @@ static void ringFlush(const char *why)
         /* No frame open (a fetch reserved ring space outside one):
          * a bare FrameSync fences the last submitted frame before
          * the caller's writes can be read by any future draw. */
-        if (jkaTarget) C3D_FrameSync();
+        if (jkaTarget) jkaWFrameSync();
         jkaGL_Log("jkaGL RING FLUSH #%u (%s, outside a frame): bare FrameSync fence (M5B4)",
                   jkaRingFlushes, why);
     }

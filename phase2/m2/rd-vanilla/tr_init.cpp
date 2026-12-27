@@ -1633,7 +1633,7 @@ void R_Register( void )
 	r_surfaceSprites = ri.Cvar_Get ("r_surfaceSprites", "1", CVAR_ARCHIVE_ND);
 #ifdef __3DS__
 	r_jkStaticMerge = ri.Cvar_Get ("r_jkStaticMerge", "1", 0);	/* JK M5B55 STATICMERGE (not archived) */
-	r_jkEarlyKick = ri.Cvar_Get ("r_jkEarlyKick", "1", 0);	/* JK M5B59 EARLYKICK: hand the frame to the GPU in pieces (not archived) */
+	r_jkEarlyKick = ri.Cvar_Get ("r_jkEarlyKick", "0", 0);	/* JK M5B59 EARLYKICK: hand the frame to the GPU in pieces (not archived). M5B61: off by default (see s_jkMusicAhead in snd_dma.cpp) */
 #endif
 	r_surfaceWeather = ri.Cvar_Get ("r_surfaceWeather", "0", CVAR_TEMP);
 

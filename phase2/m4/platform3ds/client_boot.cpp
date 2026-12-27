@@ -105,6 +105,7 @@ static unsigned long long s_logicSvSnap = 0, s_logicGameSnap = 0;
 static unsigned long long s_logicClSnap = 0, s_logicScrSnap = 0, s_logicSndSnap = 0; /* M5B55 CLSPLIT */
 static unsigned long long s_cgSnap[8]; /* M5B57 CGSPLIT */
 static unsigned long long s_beginWaitSnap = 0; /* M5B57 BEGINWAIT */
+static unsigned s_collideEvSnap = 0; static unsigned long long s_collideTkSnap = 0; /* M5B61 LOGICT per window */
 static unsigned int s_frameHist[4] = { 0, 0, 0, 0 }; /* <=16.7 / <=33.3 / <=50 / >50 ms */
 /* JK M5B60 SLOWFRAME: one line for each long single frame in play, with
  * where its time went, so a hitch's cause can be read off the console
@@ -358,6 +359,15 @@ void M4_RunClient(void) {
 
 	StackMark("before Com_Init");
 	Com_Init(cmdline);
+	/* M5B61 HANGWATCH test only: "jk_teststall" keeps the game thread busy
+	 * for 9 s without passing a stage mark, so the watchdog can be checked.
+	 * Nothing in the game calls it. */
+	Cmd_AddCommand("jk_teststall", [](void) {
+		HLog("M5B61 HANGWATCH test: game thread busy for 9 s");
+		const u64 end = svcGetSystemTick() + 9ULL * 268111856ULL;
+		volatile unsigned spin = 0;
+		while (svcGetSystemTick() < end) spin++;
+	});
 	/* JK M5B52 LOWSPEC: confirm the lowered settings took (an archived
 	 * config or a latch could otherwise leave the PC defaults). */
 	HLog("M5B52 LOWSPEC r_subdivisions=%d r_detailtextures=%d r_dynamiclight=%d r_surfaceSprites=%d r_flares=%d cg_marks=%d r_picmip=%d",
@@ -413,6 +423,8 @@ void M4_RunClient(void) {
 		JkSlowSnap jkSlow0 = {};
 		if (mapLogged) JK_SlowSnap(jkSlow0);
 		Com_Frame();
+		JK_FrameDone();	/* M5B61 HANGWATCH */
+		if (JK_InLoad() && M4_CLSState() == CA_ACTIVE) JK_SetInLoad(0);
 		if (mapLogged) {
 			/* M5B60: in ms. Up to M5B59 this divided osGetTime's milliseconds
 			 * by 1000, so every frame landed in the <=16.7 bucket and "worst"
@@ -799,7 +811,12 @@ void M4_RunClient(void) {
 					HLog("M5B19 LOGICT sv=%.2f game=%.2f collide_events=%u collide_ms=%.2f",
 						 (double)(jkaLogicSvTicks - s_logicSvSnap) / 268123.480 / (double)wf,
 						 (double)(jkaLogicGameTicks - s_logicGameSnap) / 268123.480 / (double)wf,
-						 (unsigned)jkaLogicCollideEvents, (double)jkaLogicCollideTicks / 268123.480 / (double)wf);
+						 (unsigned)(jkaLogicCollideEvents - s_collideEvSnap), (double)(jkaLogicCollideTicks - s_collideTkSnap) / 268123.480 / (double)wf);
+					/* M5B61: per window now. Up to M5B60 collide_events and
+					 * collide_ms were counted from boot, so collide_ms was the
+					 * whole session's trace time over this window's frames. */
+					s_collideEvSnap = jkaLogicCollideEvents; s_collideTkSnap = jkaLogicCollideTicks;
+					{ extern void SV_TraceByReport(unsigned frames); SV_TraceByReport(wf); }	/* M5B61 TRACEBY */
 					/* M5B55 CLSPLIT: client side, ms per frame. cgame (scene
 					 * building, effects) is scr minus FRAMET's renderer sections. */
 					HLog("M5B55 CLSPLIT cl=%.2f scr=%.2f snd=%.2f (ms/frame; cgame+client draw = scr - front-world-ghoul2-other-present)",
@@ -826,17 +843,8 @@ void M4_RunClient(void) {
 					BundleSnapReset();
 					s_lastBundleFrame = frames;
 					s_bundleWin++;
-					/* JK M5B60 KICKAB: M5B59's early GPU start has not run on a
-					 * console yet, so three 10 s windows in a session run without
-					 * it (the 3rd, 9th and 15th in play) and the FRAMET, CLSPLIT
-					 * and RE lines of those windows can be set against the ones
-					 * either side. After that it stays on. */
-					{
-						const int kickOff = (s_bundleWin == 3 || s_bundleWin == 9 || s_bundleWin == 15);
-						Cvar_Set("r_jkEarlyKick", kickOff ? "0" : "1");
-						if (s_bundleWin <= 16)
-							HLog("M5B60 KICKAB win=%u r_jkEarlyKick=%d for the next window", s_bundleWin, kickOff ? 0 : 1);
-					}
+					/* M5B60 KICKAB removed in M5B61: the early GPU start is off by
+					 * default until a console run proves it (r_jkEarlyKick). */
 					/* Optimisation #1(a): alternate the async
 					 * FrameBegin A/B per window (window 0 = shipped
 					 * SYNCDRAW control). #2(a): cycle the four

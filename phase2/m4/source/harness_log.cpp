@@ -51,6 +51,7 @@ u64 g_jkLogFlushTicks = 0;	/* M5B37 LOADPROF: ticks spent in card writes (any th
 unsigned g_jkLogFlushes = 0;
 u64 g_jkLogSyncTicks = 0;	/* M5B60: of those, ticks a logging thread waited itself */
 unsigned g_jkLogSyncFlushes = 0;
+static volatile unsigned g_jkLogLines = 0;	/* M5B61 HANGWATCH: lines logged, any thread */
 static Thread g_logThread = NULL;
 static LightEvent g_logWake;
 static volatile bool g_logThreadQuit = false;
@@ -141,6 +142,7 @@ void HLog(const char *fmt, ...) {
     {
       std::lock_guard<std::mutex> lock(g_logMutex);
       if (g_logFrontLen + (size_t)len <= sizeof(g_logFront)) {
+        g_jkLogLines = g_jkLogLines + 1;
         memcpy(g_logFront + g_logFrontLen, buf, (size_t)len);
         g_logFrontLen += (size_t)len;
         appended = true;
@@ -164,7 +166,9 @@ void HLog(const char *fmt, ...) {
  * a log lock (it died inside HLog), the line is dropped rather than
  * freezing the console. */
 void HLogLastWords(const char *line) {
-  for (int i = 0; i < 50; i++) {
+  /* M5B61: up to 300 ms (was 100), since the writer thread may be in the
+   * middle of an SD write (~50 ms on the console) when the last words come */
+  for (int i = 0; i < 150; i++) {
     if (g_fileMutex.try_lock()) {
       if (g_logMutex.try_lock()) {
         size_t n = strlen(line);
@@ -191,6 +195,63 @@ void HLogLastWords(const char *line) {
 }
 
 void HLogLayer(const char *line) { HLog("GL %s", line); }
+
+/* JK M5B61 HANGWATCH: what the game thread is doing, for the watchdog in
+ * main.cpp. Each mark is two stores; the sequence number moves on every
+ * mark, so a watchdog that sees the same number for seconds knows the
+ * game thread has not passed a mark since. */
+static const char *volatile g_jkStage = "boot";
+static volatile unsigned g_jkStageSeq = 0;
+static volatile u64 g_jkStageTick = 0;
+extern "C" void JK_Stage(const char *what) {
+  g_jkStage = what;
+  g_jkStageTick = svcGetSystemTick();
+  g_jkStageSeq = g_jkStageSeq + 1;
+}
+extern "C" const char *JK_StageGet(unsigned *seq, unsigned long long *tick) {
+  if (seq) *seq = g_jkStageSeq;
+  if (tick) *tick = g_jkStageTick;
+  return g_jkStage;
+}
+/* Writes one line and everything waiting, now, from a thread other than
+ * the logging ones; gives up (returns 0) if a log lock stays held, as the
+ * line may be about a thread stuck holding it. */
+extern "C" int HLogTryWriteNow(const char *line) {
+  for (int i = 0; i < 25; i++) {
+    if (g_fileMutex.try_lock()) {
+      if (g_logMutex.try_lock()) {
+        size_t n = strlen(line);
+        if (n > 900) n = 900;
+        const bool fits = g_logFrontLen + n + 1 <= sizeof(g_logFront);
+        g_logMutex.unlock();
+        if (!fits) HLogDrainFileLocked(true);
+        {
+          std::lock_guard<std::mutex> lock(g_logMutex);
+          if (g_logFrontLen + n + 1 <= sizeof(g_logFront)) {
+            memcpy(g_logFront + g_logFrontLen, line, n);
+            g_logFrontLen += n;
+            g_logFront[g_logFrontLen++] = '\n';
+          }
+        }
+        HLogDrainFileLocked(true);
+        g_fileMutex.unlock();
+        return 1;
+      }
+      g_fileMutex.unlock();
+    }
+    svcSleepThread(2000000LL);
+  }
+  return 0;
+}
+extern "C" unsigned HLogPendingBytes(void) { return (unsigned)g_logFrontLen; }
+extern "C" unsigned HLogLineCount(void) { return g_jkLogLines; }
+static volatile int g_jkInLoad = 0, g_jkPlayedOnce = 0;
+static volatile unsigned g_jkFramesDone = 0;
+extern "C" void JK_SetInLoad(int on) { g_jkInLoad = on; if (!on) g_jkPlayedOnce = 1; }
+extern "C" int JK_InLoad(void) { return g_jkInLoad; }
+extern "C" int JK_PlayedOnce(void) { return g_jkPlayedOnce; }
+extern "C" void JK_FrameDone(void) { g_jkFramesDone = g_jkFramesDone + 1; }
+extern "C" unsigned JK_FramesDone(void) { return g_jkFramesDone; }
 
 /* JK M5B37 LOADPROF: where a level load's time goes. Each slot is
  * ticks (268 MHz system ticks) and a call count, added by the code

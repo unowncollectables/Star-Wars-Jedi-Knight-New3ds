@@ -49,12 +49,51 @@ int JK_SdWriteParts(const char *path, const void *const *parts, const unsigned *
 	                            FS_OPEN_WRITE | FS_OPEN_CREATE, 0);
 	if (R_FAILED(rc)) return 0;
 	int ok = 1;
+	/* JK M5B61 SDBATCH: each FSFILE_Write is one SD request, and requests
+	 * cost far more than their bytes (M5B60's first texture pack save on
+	 * the console: 1,292 writes, 25.7 MB in 41 s, 0.62 MB/s, while the
+	 * 128 KB probe writes 1.4-2.8 MB/s). Parts that follow each other in
+	 * the file go out together through a 512 KB buffer; if there is no
+	 * memory for it, each part is written on its own as before. */
+	const unsigned kBatch = 512 * 1024;
+	unsigned char *batch = (count > 1) ? (unsigned char *)malloc(kBatch) : NULL;
+	unsigned bLen = 0, bOfs = 0;
 	for (int i = 0; i < count && ok; i++)
 	{
+		if (batch && sizes[i] < kBatch)
+		{
+			if (bLen && (offsets[i] != bOfs + bLen || bLen + sizes[i] > kBatch))
+			{
+				u32 done = 0;
+				rc = FSFILE_Write(h, &done, bOfs, batch, bLen, 0);
+				ok = R_SUCCEEDED(rc) && done == bLen;
+				bLen = 0;
+				if (!ok) break;
+			}
+			if (!bLen) bOfs = offsets[i];
+			memcpy(batch + bLen, parts[i], sizes[i]);
+			bLen += sizes[i];
+			continue;
+		}
+		if (batch && bLen)
+		{
+			u32 done = 0;
+			rc = FSFILE_Write(h, &done, bOfs, batch, bLen, 0);
+			ok = R_SUCCEEDED(rc) && done == bLen;
+			bLen = 0;
+			if (!ok) break;
+		}
 		u32 done = 0;
 		rc = FSFILE_Write(h, &done, offsets[i], parts[i], sizes[i], 0);
 		ok = R_SUCCEEDED(rc) && done == sizes[i];
 	}
+	if (ok && batch && bLen)
+	{
+		u32 done = 0;
+		rc = FSFILE_Write(h, &done, bOfs, batch, bLen, 0);
+		ok = R_SUCCEEDED(rc) && done == bLen;
+	}
+	free(batch);
 	if (R_FAILED(FSFILE_Close(h))) ok = 0;
 	return ok;
 }

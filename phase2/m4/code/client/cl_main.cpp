@@ -24,6 +24,7 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 
 // cl_main.c  -- client main loop
 
+#include "../../source/harness_log.h" /* M5B61 HANGWATCH */
 #include "../../source/jk_loadprof.h" /* M5B38 LOADSTEP */
 #include "../server/exe_headers.h"
 
@@ -207,6 +208,9 @@ void CL_MapLoading( void ) {
 	if ( !com_cl_running->integer ) {
 		return;
 	}
+#ifdef __3DS__
+	JK_SetInLoad( 1 );	/* M5B61 HANGWATCH: quiet through the load */
+#endif
 
 	/* M5B14 class-81: the synchronous world load's true
 	 * entry — SV_SpawnServer calls this as the load
@@ -920,6 +924,7 @@ void CL_Frame ( int msec,float fractionMsec ) {
 		// update the screen
 #ifdef __3DS__
 		{ const unsigned long long jkaScrT0 = JK_LogicTick();
+		  JK_Stage("client screen (cgame + renderer)");
 		  SCR_UpdateScreen();
 		  jkaLogicScrTicks += JK_LogicTick() - jkaScrT0; } /* M5B55 CLSPLIT */
 #else
@@ -929,6 +934,7 @@ void CL_Frame ( int msec,float fractionMsec ) {
 	// update audio
 #ifdef __3DS__
 	{ const unsigned long long jkaSndT0 = JK_LogicTick();
+	  JK_Stage("client sound");
 	  S_Update();
 	  jkaLogicSndTicks += JK_LogicTick() - jkaSndT0; } /* M5B55 CLSPLIT */
 #else

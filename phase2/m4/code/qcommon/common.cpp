@@ -31,6 +31,7 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 #include "game_version.h"
 #include "../shared/sys/sys_local.h"
 #include "../../platform3ds/error_bridge.h" /* M4 PATCH EB: renderer error bridge pads (night-shift-m4-errorbridge.md) */
+#include "../../source/harness_log.h" /* M5B61 HANGWATCH: JK_Stage */
 #include "jka_witness.h" /* M5B12: THE WITNESS engine stamps (wp 1-3) */
 /* M5B14 Lane G LOGICT (ingame-perf-plan §3.4): game-logic tick
  * accumulators, read+reset per FRAMET window by the client host
@@ -1511,6 +1512,7 @@ void Com_Frame( void ) {
 		const u64 jkaInT0 = svcGetSystemTick();
 		jkaFrameSleepTicks += jkaInT0 - jkaSleepT0;
 #endif
+		JK_Stage("frame input");
 		IN_Frame();
 
 		lastTime = com_frameTime;
@@ -1537,9 +1539,11 @@ void Com_Frame( void ) {
 #ifdef __3DS__
 		const u64 jkaLogicT0 = svcGetSystemTick();
 #endif
+		JK_Stage("frame server (game logic)");
 		SV_Frame (msec, fractionMsec);
 #ifdef __3DS__
 		jkaLogicSvTicks += svcGetSystemTick() - jkaLogicT0; /* M5B14 LOGICT */
+		JK_Stage("frame after server");
 #endif
 
 
@@ -1571,7 +1575,9 @@ void Com_Frame( void ) {
 			JKWitnessStamp(JK_WP_RENDER_START); /* M5B12 witness wp 2 */
 #ifdef __3DS__
 			{ const u64 jkaClT0 = svcGetSystemTick();
+			  JK_Stage("frame client");
 			  CL_Frame (msec, fractionMsec);
+			  JK_Stage("frame after client");
 			  jkaLogicClTicks += svcGetSystemTick() - jkaClT0; } /* M5B55 CLSPLIT */
 #else
 			CL_Frame (msec, fractionMsec);

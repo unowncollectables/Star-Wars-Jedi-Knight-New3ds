@@ -28,6 +28,18 @@ void HLogLayer(const char *line);
 void HLogFlush(void);
 /* M5B49: one last line from an exit path; never blocks for long. */
 void HLogLastWords(const char *line);
+/* M5B61 HANGWATCH: mark what the game thread is doing; read it back;
+ * write a line now from another thread (0 if a log lock stays held). */
+void JK_Stage(const char *what);
+const char *JK_StageGet(unsigned *seq, unsigned long long *tick);
+int HLogTryWriteNow(const char *line);
+unsigned HLogPendingBytes(void);
+void JK_SetInLoad(int on);	/* a level load runs (1) / play resumed (0) */
+int JK_InLoad(void);
+int JK_PlayedOnce(void);
+unsigned HLogLineCount(void);	/* M5B61 HANGWATCH */
+void JK_FrameDone(void);
+unsigned JK_FramesDone(void);
 /* The bottom screen's ONE live status line (current stage /
  * activity, e.g. "Loading...", "Main menu", "In game"). Redraws
  * only when the text changes; never writes the SD log. M5B14: the

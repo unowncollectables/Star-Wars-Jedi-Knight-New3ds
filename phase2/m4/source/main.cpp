@@ -240,6 +240,54 @@ extern "C" void JKLogThreadCensus(const char *when) {
 
 extern "C" void JK_LastWords_Install(void);		/* M5B49 (jk_lastwords.cpp) */
 extern "C" void JK_LastWords_MarkClientThread(void);	/* M5B49 */
+/* JK M5B61 HANGWATCH: M5B60's first console run stopped seconds into
+ * yavin1b and its log said nothing more: the log writer runs below the
+ * game thread, and a game thread that never gives up its core keeps both
+ * it and this main thread from running (a HOME close then logged nothing
+ * either). This watchdog runs one priority step ABOVE the game, on the
+ * same core, wakes once a second, and when the game thread has passed no
+ * stage mark and finished no frame for 4 s in play (45 s, with no log
+ * line from anyone either, during a level load or before the first
+ * frame of play, since one load step can run that long), it
+ * writes what the game thread is doing (its last mark and for how long),
+ * into the log and into <tag>-watch.txt beside it, every 5 s, up to 12
+ * times a stall. It only reads and writes; it never stops anything. */
+extern "C" int JK_MusAheadUp( void );
+static volatile bool g_jkWatchQuit = false;
+static void JK_WatchMain(void *arg) {
+	(void)arg;
+	unsigned lastSeq = 0, lastFrames = 0, lastLines = 0, reports = 0;
+	u64 still = 0, nextReport = 0;
+	while (!g_jkWatchQuit) {
+		svcSleepThread(1000000000ULL);
+		unsigned seq = 0; unsigned long long tick = 0;
+		const char *stage = JK_StageGet(&seq, &tick);
+		const unsigned frames = JK_FramesDone();
+		const u64 now = osGetTime();
+		const bool loading = JK_InLoad() || !JK_PlayedOnce();
+		const unsigned lines = HLogLineCount();
+		if (seq != lastSeq || frames != lastFrames || (loading && lines != lastLines) || g_m4ExitRequested) {
+			if (reports) HLog("M5B61 HANGWATCH the game thread moved on after the stall (stage now \"%s\")", stage);
+			lastSeq = seq; lastFrames = frames; lastLines = HLogLineCount(); still = now;
+			nextReport = now + (loading ? 45000 : 4000); reports = 0;
+			continue;
+		}
+		if (loading && reports == 0 && now - still < 45000) continue;	/* went into a load mid-count */
+		if (now < nextReport || reports >= 12) continue;
+		char line[320];
+		snprintf(line, sizeof(line), "M5B61 HANGWATCH game thread stalled %llu s%s: last mark \"%s\" %.1f s ago, frames=%u, music worker %s, log waiting %u bytes",
+				 (unsigned long long)((now - still) / 1000), loading ? " in a level load" : "", stage ? stage : "?",
+				 (double)(svcGetSystemTick() - tick) / 268111856.0, frames, JK_MusAheadUp() ? "up" : "off", HLogPendingBytes());
+		const int wrote = HLogTryWriteNow(line);
+		char path[64];
+		snprintf(path, sizeof(path), "sdmc:/jka/%s-watch.txt", BUILD_TAG);
+		FILE *f = fopen(path, "a");
+		if (f) { fprintf(f, "%s (main log %s)\n", line, wrote ? "written" : "locked"); fclose(f); }
+		reports++;
+		nextReport = now + 5000;
+	}
+}
+
 static void WorkerMain(void *arg) {
 	(void)arg;
 	JK_LastWords_MarkClientThread();
@@ -391,6 +439,10 @@ int main(int argc, char **argv) {
 	svcGetThreadPriority(&mainPrio, CUR_THREAD_HANDLE);
 	g_jkMainPrio = mainPrio;
 	Thread worker = threadCreate(WorkerMain, NULL, 1024 * 1024, mainPrio, -2, false);
+	{	/* M5B61 HANGWATCH: one step above the game thread, same core */
+		Thread watch = threadCreate(JK_WatchMain, NULL, 32 * 1024, mainPrio - 1, -2, true);
+		HLog("M5B61 HANGWATCH %s (prio 0x%x, core of the game thread)", watch ? "up" : "could not start", (unsigned)(mainPrio - 1));
+	}
 	if (!worker) {
 		HLog("FATAL: threadCreate(1 MiB stack) failed — running on the main thread as a last resort (client stack depth may overflow)");
 		WorkerMain(NULL);

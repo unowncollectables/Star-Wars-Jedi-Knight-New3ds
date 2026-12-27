@@ -71,13 +71,16 @@ static void JK_Mp3LockInitOnce( void )
 	}
 }
 
+extern "C" void JK_Stage(const char *what);	/* M5B61 HANGWATCH */
 extern "C" void JK_Mp3Lock( void )
 {
 	JK_Mp3LockInitOnce();
 	if (RecursiveLock_TryLock(&jkMp3Lock) != 0)
 	{
 		unsigned long long t0 = JK_LogicTick();
+		JK_Stage("mp3 lock wait (music worker holds it)");
 		RecursiveLock_Lock(&jkMp3Lock);
+		JK_Stage("mp3 after lock wait");
 		jkMp3LockWaitTicks += JK_LogicTick() - t0;
 		jkMp3LockWaits++;
 	}

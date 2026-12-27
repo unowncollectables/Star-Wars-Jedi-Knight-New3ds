@@ -28,6 +28,7 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
  *
  *
  *****************************************************************************/
+#include "../../source/harness_log.h" /* M5B61 HANGWATCH */
 #include "../server/exe_headers.h"
 
 #include "sdl/sdl_sound.h"
@@ -506,7 +507,12 @@ void S_Init( void ) {
 #endif
 	s_debugdynamic      = Cvar_Get( "s_debugdynamic",      "0",       0 );
 #ifdef __3DS__
-	s_jkMusicAhead      = Cvar_Get( "s_jkMusicAhead",      "1",       0 );	/* M5B60 MUSICAHEAD: 0 = decode music on the main core */
+	/* M5B60 MUSICAHEAD: 0 = decode music on the main core. M5B61: off by
+	 * default. Its first decode on a console (M5B60, Nate's Dec 26 run)
+	 * came seconds before that run stopped, with the early GPU start
+	 * also running in a level for the first time; neither could be
+	 * ruled out, so both wait until a console run proves them. */
+	s_jkMusicAhead      = Cvar_Get( "s_jkMusicAhead",      "0",       0 );
 #endif
 	s_initsound         = Cvar_Get( "s_initsound",         "1",       CVAR_ARCHIVE | CVAR_LATCH );
 	s_khz               = Cvar_Get( "s_khz",               "44",      CVAR_ARCHIVE | CVAR_LATCH );
@@ -5259,7 +5265,9 @@ static void S_UpdateBackgroundTrack( void )
 		JK_MUS_GUARD;
 		jkMusSeqCur = (jkMusSeqCur >= 0x7FFFFFF0) ? 1 : (jkMusSeqCur + 1);
 		jkMusUpdateDepth++;
+		JK_Stage("music update (decode, disk read)");
 		S_UpdateBackgroundTrack_Body();
+		JK_Stage("music after update");
 		jkMusUpdateDepth--;
 	}
 	/* the worker is woken at the end of S_Update, after the mixing (which

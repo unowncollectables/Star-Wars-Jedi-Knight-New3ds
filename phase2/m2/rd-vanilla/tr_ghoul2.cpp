@@ -3251,14 +3251,17 @@ extern "C" int JKA_SkinPending(void)
 	return jkaSkinTail != jkaSkinHead;
 }
 
+extern "C" void JK_Stage(const char *what);	/* M5B61 HANGWATCH (harness_log.cpp) */
 extern "C" void JKA_SkinDrain(void)
 {
 	if (jkaSkinWorkerState == 1)
 	{
+		JK_Stage("ghoul2 skin wait (core 2)");
 		while (jkaSkinDone < jkaSkinEnqueued)
 		{
 			svcSleepThread(1000ULL);
 		}
+		JK_Stage("ghoul2 after skin wait");
 		__sync_synchronize();
 	}
 	JKA_SkinPumpRecords();
