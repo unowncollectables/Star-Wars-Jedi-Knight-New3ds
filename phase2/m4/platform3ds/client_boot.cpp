@@ -359,6 +359,7 @@ void M4_RunClient(void) {
 
 	StackMark("before Com_Init");
 	Com_Init(cmdline);
+	Cvar_Get("r_jkVramTex", "1", 0);	/* M5B62 VRAMTEX: not archived, so the default reaches every run */
 	/* M5B61 HANGWATCH test only: "jk_teststall" keeps the game thread busy
 	 * for 9 s without passing a stage mark, so the watchdog can be checked.
 	 * Nothing in the game calls it. */
@@ -424,7 +425,12 @@ void M4_RunClient(void) {
 		if (mapLogged) JK_SlowSnap(jkSlow0);
 		Com_Frame();
 		JK_FrameDone();	/* M5B61 HANGWATCH */
-		if (JK_InLoad() && M4_CLSState() == CA_ACTIVE) JK_SetInLoad(0);
+		if (JK_InLoad() && M4_CLSState() == CA_ACTIVE) {
+			JK_SetInLoad(0);
+			/* M5B62 VRAMTEX: count which textures this level draws most,
+			 * then move them into VRAM (gl_texture.c); r_jkVramTex 0 = off */
+			jkaGLVramArm(Cvar_VariableIntegerValue("r_jkVramTex"));
+		}
 		if (mapLogged) {
 			/* M5B60: in ms. Up to M5B59 this divided osGetTime's milliseconds
 			 * by 1000, so every frame landed in the <=16.7 bucket and "worst"

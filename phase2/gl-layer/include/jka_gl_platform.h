@@ -211,6 +211,7 @@ void jkaGLTexCaptureArm(void);
 int  jkaGLTexCaptureTake(JkaTexCacheRec *rec, void **bytes);
 int  jkaGLTexImageCached(const JkaTexCacheRec *rec, const void *bytes);
 int  jkaGLTexCacheInfo(unsigned name, JkaTexCacheRec *rec, const void **data); /* M5B59 TEXPACK */
+void jkaGLVramArm(int enabled); /* M5B62 VRAMTEX: start counting after a level load (enabled 0 = keep all linear) */
 int  jkaGLTexImageCachedRead(const JkaTexCacheRec *rec, int (*readFn)(void *dst, unsigned n, void *ctx), void *ctx, unsigned expectFnv); /* M5B59 */
 unsigned jkaGLTexHash(const void *p, unsigned n); /* M5B59 */
 void jkaGLTexReleaseCpuCopy(void);

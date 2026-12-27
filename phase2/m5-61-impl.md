@@ -32,3 +32,18 @@ HANGWATCH names the stage the game thread is stuck in if it ever stalls again
   select, short tap on QUICKLOAD does nothing, a 0.7 s hold loads.
 - The emulator shows the bottom panel 16 rows higher than the console
   (M5B27 photo); the in-game panel keeps its content between rows 16 and 216.
+
+# M5B62 record (Dec 27, 2026)
+Build jka3ds-M5B62.cia, title 63.0.2 (64514), HOME menu "Jedi Academy 3DS M5B62". M5B61 + VRAMTEX:
+- After each level load the GL layer counts, over 90 frames, which textures are drawn in at least half
+  of them; then, between two frames, those never sub-updated and holding no CPU copy are copied into
+  VRAM, biggest first, while VRAM lasts (256 KB kept). Textures from an earlier level drawn in under a
+  quarter of the frames are copied back to linear first (GPU copy engine; CPU never reads VRAM).
+  The texture pack skips VRAM textures; a sub-update to one is refused. r_jkVramTex 0 = off.
+- Bottom render target has no depth buffer now (+300 KB VRAM).
+- Emulator: yavin1b moved 54 textures, 4.6 MB, in 8 ms; linear free in play 9.9 -> 14.6 MB; yavin1
+  then yavin1b swapped 25/15 out and 68/24 in. Same picture before/after. Fight: clean exit.
+  The emulator can't time the GPU: the console log's FRAMET gpudraw before vs after the
+  "VRAMTEX moved" line is the measure.
+- Watch: libc in-use grew 0.6-2 MB over three 90 s fights with VRAMTEX on (flat in two runs without);
+  zone grew 0.27 MB in the measured stretch, no failures. Unproven either way; console MEM lines will show.

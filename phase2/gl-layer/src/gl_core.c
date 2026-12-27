@@ -499,7 +499,9 @@ int jkaBackend_Init(void)
      * (height, width) order, matching the top call). Depth/stencil
      * mirrors the top format though the UI never uses it. Failure
      * is logged once and the UI stays inert; init still succeeds. */
-    jkaBottomTarget = C3D_RenderTargetCreate(JKA_SCREEN_H, 320, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
+    /* M5B62 VRAMTEX: no depth buffer for the bottom panel (it draws one
+     * flat quad with depth testing off); its 300 KB of VRAM go to textures */
+    jkaBottomTarget = C3D_RenderTargetCreate(JKA_SCREEN_H, 320, GPU_RB_RGBA8, -1);
     if (!jkaBottomTarget)
         jkaGL_Log("jkaGL: bottom target create failed - bottom UI disabled");
     else
@@ -647,6 +649,7 @@ static void jkaBeginFrameNow(void)
      * work; since M5B54 it runs inside the frame's first draw, so its
      * wait is timed apart from that draw's vertex copy. */
     const u64 jkaBwT0 = svcGetSystemTick();
+    if (jkaTexVramDue()) jkaTexVramPromote();	/* M5B62 VRAMTEX: between frames, nothing open */
     const int jkaBwOk = jkaBeginFrameRaw();
     jkaGlBeginWaitTicks += svcGetSystemTick() - jkaBwT0;
     if (!jkaBwOk)

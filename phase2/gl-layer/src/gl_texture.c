@@ -222,6 +222,11 @@ typedef struct
      * them — TEXSUM never read either back, which is the blind spot
      * Builds 13/14 hunted around. */
     void          *dataPtr;
+    /* JK M5B62 VRAMTEX: how many frames of the counting window drew with
+     * this texture, whether it now lives in VRAM, and whether it was ever
+     * sub-updated (those never move). */
+    unsigned       hotLastFrame, hotFrames;
+    int            inVram, subbed;
     unsigned       lvlFnv[9];
     size_t         lvlBytes[9];
     /* M4-7: the M4-5 DEMOTECHK readback fields and the M4-6
@@ -351,6 +356,8 @@ typedef struct
 } JkaRetire;
 
 static JkaRetire *jkaRetireList = NULL;
+static unsigned jkaVramDbgUploads = 0, jkaVramDbgRebuilds = 0;	/* M5B62 VRAMTEX diagnostics */
+extern unsigned jkaVramMoved;
 static size_t     jkaRetireCount = 0, jkaRetireCap = 0;
 static unsigned   jkaFrameCounter = 0;
 
@@ -410,6 +417,8 @@ void jkaTexFrameTick(void)
 {
     size_t i = 0;
     jkaFrameCounter++;
+    if (jkaVramMoved && (jkaFrameCounter % 300) == 0)
+        jkaGL_Log("jkaGL M5B62 VRAMTEX stats: uploads into VRAM=%u rebuilds of VRAM textures=%u retire list=%u", jkaVramDbgUploads, jkaVramDbgRebuilds, (unsigned)jkaRetireCount);
     while (i < jkaRetireCount)
     {
         if (jkaFrameCounter - jkaRetireList[i].frame >= JKA_RETIRE_AGE)
@@ -508,12 +517,18 @@ void jkaTexReset(void)
     jkaNextGenName = 1;
 }
 
+static int jkaVramCounting = 0;	/* M5B62 VRAMTEX: the counting window is open */
 void *jkaTexBoundC3D(int unit)
 {
     JkaTex *t;
     if (unit < 0 || unit >= JKA_MAX_UNITS) return NULL;
     t = texFind(jkaTexBound[unit], 0);
     if (!t || !t->hasImage) return NULL;
+    if (jkaVramCounting && t->hotLastFrame != jkaFrameCounter)
+    {
+        t->hotLastFrame = jkaFrameCounter;
+        t->hotFrames++;
+    }
     return t->c3dTex;
 }
 
@@ -984,7 +999,7 @@ static int uploadStagedLevel(JkaTex *t, int level, const unsigned char *src, int
      * guarantees a VRAM destination never holds pool memory, so
      * the retire branch always owns a malloc'd buffer; a pooled
      * stage is simply kept for the next level (stageRelease). */
-    if (jkaPtrIsVRAM(tex->data)) jkaRetirePush(NULL, stage);
+    if (jkaPtrIsVRAM(tex->data)) { jkaRetirePush(NULL, stage); jkaVramDbgUploads++; }
     else stageRelease(stage, stageFromPool);
     return 1;
 #else
@@ -1442,6 +1457,7 @@ static void texAccountFailDump(JkaTex *t)
 
 static int texBuild(JkaTex *t, int wantMips)
 {
+    if (t->inVram) { jkaVramDbgRebuilds++; t->inVram = 0; }	/* M5B62: a rebuild makes a new linear object */
 #ifdef JKA_HAVE_C3D
     C3D_Tex *tex;
     int levels = 1, lvl;
@@ -2417,6 +2433,13 @@ void jkaGLTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset
         return;
     }
     t = texFind(jkaTexBound[jkaState.activeUnit], 0);
+    if (t) t->subbed = 1;	/* M5B62 VRAMTEX: sub-updated textures never move to VRAM */
+    if (t && t->inVram)
+    {	/* never expected (only never-updated textures move); refuse rather than DMA into VRAM mid-frame */
+        jkaGlTexSubDropped++;
+        JKA_LOG_ONCE("jkaGL M5B62 VRAMTEX: TexSubImage2D on a VRAM texture dropped");
+        return;
+    }
     /* M5B59 EARLYKICK: the GPU may be drawing this frame's start already;
      * wait for it before writing over memory a queued draw may read. */
     if (t && t->c3dTex && jkaBackend_TexMaybeInFlight(t->c3dTex)) jkaBackend_KickSync();
@@ -2641,6 +2664,7 @@ int jkaGLTexCacheInfo(unsigned name, JkaTexCacheRec *rec, const void **data)
     {
         const C3D_Tex *tex = (const C3D_Tex*)t->c3dTex;
         if (t->allocLevels != 1 || !tex->data || t->w < 8 || t->h < 8 || (unsigned)tex->size != (unsigned)t->gpuSize0) return 0;
+        if (t->inVram || jkaPtrIsVRAM(tex->data)) return 0;	/* M5B62 VRAMTEX: the CPU may not read VRAM */
         memset(rec, 0, sizeof(*rec));
         rec->gpuFmt = t->gpuFmt;
         rec->w = t->w; rec->h = t->h;
@@ -2745,5 +2769,160 @@ static int jkaTexImageCachedCommon(const JkaTexCacheRec *rec, const void *bytes,
 #else
     (void)t;
     return 0;
+#endif
+}
+
+
+/* ================================================================== */
+/* JK M5B62 VRAMTEX: the textures a level draws most move from linear  */
+/* (FCRAM) memory into the GPU's own VRAM, ~4.5 MB of which is free     */
+/* beside the render targets. The GPU reads VRAM faster, and the linear */
+/* memory they leave is freed. After each level load the layer counts,  */
+/* over JKA_VRAM_WINDOW frames, how many frames drew with each texture; */
+/* then, between two frames (no frame open, so citro3d copies           */
+/* synchronously), every texture drawn in at least half of them that    */
+/* was never sub-updated and keeps no CPU copy is copied into VRAM,     */
+/* biggest first, while VRAM lasts. The texture keeps its name, format, */
+/* size and sampler state; the old object is retired (destroyed two     */
+/* frames on, when the GPU is done with it). The CPU never reads VRAM:  */
+/* the texture pack skips these textures, and sub-updates to them are   */
+/* refused. r_jkVramTex 0 (read at arm time) keeps everything linear.   */
+/* ================================================================== */
+#define JKA_VRAM_WINDOW   90
+#define JKA_VRAM_RESERVE  (256u * 1024u)
+static int jkaVramEnabled = 1;
+static unsigned jkaVramWindowEnd = 0;
+static int jkaVramPending = 0;	/* 1 = swap the cold ones out now, 2 = move the hot ones in now */
+static unsigned jkaVramPromoteAt = 0;
+unsigned jkaVramMoved = 0, jkaVramMovedBytes = 0, jkaVramFails = 0;
+
+void jkaGLVramArm(int enabled)
+{
+    size_t i;
+    jkaVramEnabled = enabled;
+    jkaVramPending = 0;
+    jkaVramCounting = 0;
+    if (!enabled) return;
+    for (i = 0; i < JKA_TEX_SLOTS; i++) { jkaTexTable[i].hotFrames = 0; jkaTexTable[i].hotLastFrame = 0; }
+    jkaVramCounting = 1;
+    jkaVramWindowEnd = jkaFrameCounter + JKA_VRAM_WINDOW;
+    jkaGL_Log("jkaGL M5B62 VRAMTEX armed: counting %d frames, vram free=%u", JKA_VRAM_WINDOW, (unsigned)vramSpaceFree());
+}
+
+/* gl_core.c, before a frame begins: 1 when a promotion should run now */
+int jkaTexVramDue(void)
+{
+    if (jkaVramCounting && (int)(jkaFrameCounter - jkaVramWindowEnd) >= 0) { jkaVramCounting = 0; jkaVramPending = 1; }
+    if (jkaVramPending == 2 && (int)(jkaFrameCounter - jkaVramPromoteAt) < 0) return 0;
+    return jkaVramPending;
+}
+
+/* Phase 1, at the window's end: textures in VRAM that this level drew in
+ * fewer than a quarter of the counted frames (an earlier level's) are
+ * copied back into linear memory by the GPU's copy engine (the CPU still
+ * never reads VRAM), so the hot ones can have their place. Their VRAM is
+ * freed with the retired objects two frames on, so phase 2 runs then. */
+static void jkaTexVramDemoteCold(void)
+{
+#ifdef JKA_HAVE_C3D
+    size_t i;
+    unsigned out = 0, outBytes = 0, fails = 0;
+    const u64 t0 = svcGetSystemTick();
+    for (i = 0; i < JKA_TEX_SLOTS; i++)
+    {
+        JkaTex *t = &jkaTexTable[i];
+        C3D_Tex *old = (C3D_Tex *)t->c3dTex, *lt;
+        void *ldata;
+        unsigned sz;
+        if (!t->used || !t->inVram || !old || t->hotFrames * 4 >= JKA_VRAM_WINDOW) continue;
+        sz = (unsigned)old->size;
+        lt = (C3D_Tex *)malloc(sizeof(C3D_Tex));
+        if (!lt) break;
+        if (!C3D_TexInit(lt, old->width, old->height, old->fmt) || (unsigned)lt->size != sz || jkaPtrIsVRAM(lt->data))
+        { if (lt->data) C3D_TexDelete(lt); free(lt); fails++; continue; }
+        ldata = lt->data;
+        *lt = *old;
+        lt->data = ldata;
+        C3D_SyncTextureCopy((u32 *)old->data, 0, (u32 *)ldata, 0, sz, 8);	/* no frame open: synchronous */
+        GSPGPU_InvalidateDataCache(ldata, sz);
+        t->c3dTex = lt;
+        t->dataPtr = ldata;
+        t->inVram = 0;
+        jkaRetirePush(old, NULL);
+        texAccountAdd(t, sz);
+        out++; outBytes += sz;
+    }
+    if (out || fails)
+        jkaGL_Log("jkaGL M5B62 VRAMTEX swapped %u little-drawn textures (%u KB) back to linear (%u failed) in %.1f ms",
+                  out, outBytes >> 10, fails, (double)(svcGetSystemTick() - t0) / 268111.856);
+#endif
+}
+
+void jkaTexVramPromote(void)
+{
+#ifdef JKA_HAVE_C3D
+    size_t i, n = 0;
+    JkaTex **cand;
+    unsigned budget, moved = 0, movedBytes = 0, skipped = 0;
+    const unsigned linBefore = (unsigned)linearSpaceFree();
+    const u64 t0 = svcGetSystemTick();
+    if (!jkaVramEnabled) { jkaVramPending = 0; return; }
+    if (jkaVramPending == 1)
+    {	/* phase 1; phase 2 waits until the swapped-out VRAM is free */
+        jkaTexVramDemoteCold();
+        jkaVramPending = 2;
+        jkaVramPromoteAt = jkaFrameCounter + JKA_RETIRE_AGE + 1;
+        return;
+    }
+    jkaVramPending = 0;
+    cand = (JkaTex **)malloc(JKA_TEX_SLOTS * sizeof(JkaTex *));
+    if (!cand) return;
+    for (i = 0; i < JKA_TEX_SLOTS; i++)
+    {
+        JkaTex *t = &jkaTexTable[i];
+        const C3D_Tex *tex = (const C3D_Tex *)t->c3dTex;
+        if (!t->used || !t->hasImage || !tex || t->pendingBuild || t->cpuCopy || t->subbed || t->inVram) continue;
+        if (t->allocLevels != 1 || !tex->data || jkaPtrIsVRAM(tex->data) || t->dataPtr != tex->data) continue;
+        if (t->hotFrames * 2 < JKA_VRAM_WINDOW) continue;
+        cand[n++] = t;
+    }
+    /* biggest first (simple insertion sort; a level has a few hundred) */
+    for (i = 1; i < n; i++)
+    {
+        JkaTex *k = cand[i]; size_t j = i;
+        while (j > 0 && ((const C3D_Tex *)cand[j - 1]->c3dTex)->size < ((const C3D_Tex *)k->c3dTex)->size) { cand[j] = cand[j - 1]; j--; }
+        cand[j] = k;
+    }
+    budget = (unsigned)vramSpaceFree();
+    budget = budget > JKA_VRAM_RESERVE ? budget - JKA_VRAM_RESERVE : 0;
+    for (i = 0; i < n; i++)
+    {
+        JkaTex *t = cand[i];
+        C3D_Tex *old = (C3D_Tex *)t->c3dTex;
+        C3D_Tex *nt;
+        void *vdata;
+        const unsigned sz = (unsigned)old->size;
+        if (sz > budget) { skipped++; continue; }
+        nt = (C3D_Tex *)malloc(sizeof(C3D_Tex));
+        if (!nt) break;
+        if (!C3D_TexInitVRAM(nt, old->width, old->height, old->fmt)) { free(nt); jkaVramFails++; skipped++; continue; }
+        vdata = nt->data;
+        if ((unsigned)nt->size != sz || !jkaPtrIsVRAM(vdata)) { C3D_TexDelete(nt); free(nt); jkaVramFails++; skipped++; continue; }
+        *nt = *old;		/* same format, size, dims and sampler state */
+        nt->data = vdata;
+        C3D_TexLoadImage(nt, old->data, GPU_TEXFACE_2D, 0);	/* no frame open: a synchronous copy */
+        t->c3dTex = nt;
+        t->dataPtr = vdata;
+        t->inVram = 1;
+        jkaRetirePush(old, NULL);	/* the linear copy goes once the GPU is done with it */
+        if (t->residentBytes) texAccountSub(t);	/* the layer's linear books */
+        budget -= sz;
+        moved++; movedBytes += sz;
+    }
+    free(cand);
+    jkaVramMoved += moved; jkaVramMovedBytes += movedBytes;
+    jkaGL_Log("jkaGL M5B62 VRAMTEX moved %u textures (%u KB) into VRAM of %u drawn in half the frames or more (%u did not fit) in %.1f ms; vram free=%u, linear free=%u -> frees %u KB in 2 frames",
+              moved, movedBytes >> 10, (unsigned)n, skipped, (double)(svcGetSystemTick() - t0) / 268111.856,
+              (unsigned)vramSpaceFree(), linBefore, movedBytes >> 10);
 #endif
 }
