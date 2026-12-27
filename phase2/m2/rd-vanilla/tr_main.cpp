@@ -1398,8 +1398,23 @@ Ghoul2 Insert End
 R_GenerateDrawSurfs
 ====================
 */
+#ifdef __3DS__
+/* JK M5B63 FRONTSPLIT: the renderer front end (what cgame's "draw" share
+ * mostly is: RE_RenderScene runs it) split into its parts, per view, in
+ * the log every 600 views. */
+#include <3ds.h>
+static unsigned long long jkFrontT[4];
+static unsigned jkFrontViews, jkFrontSurfs;
+#define JKF_T() svcGetSystemTick()
+#endif
 void R_GenerateDrawSurfs( void ) {
+#ifdef __3DS__
+	const unsigned long long t0 = JKF_T();
+#endif
 	R_AddWorldSurfaces ();
+#ifdef __3DS__
+	const unsigned long long t1 = JKF_T();
+#endif
 
 	R_AddPolygonSurfaces();
 
@@ -1409,8 +1424,15 @@ void R_GenerateDrawSurfs( void ) {
 	// added, because they use the projection
 	// matrix for lod calculation
 	R_SetupProjection ();
+#ifdef __3DS__
+	const unsigned long long t2 = JKF_T();
+#endif
 
 	R_AddEntitySurfaces ();
+#ifdef __3DS__
+	const unsigned long long t3 = JKF_T();
+	jkFrontT[0] += t1 - t0; jkFrontT[1] += t2 - t1; jkFrontT[2] += t3 - t2;
+#endif
 }
 
 /*
@@ -1565,7 +1587,23 @@ void R_RenderView (viewParms_t *parms) {
 
 	R_GenerateDrawSurfs();
 
+#ifdef __3DS__
+	const unsigned long long jkSort0 = JKF_T();
+#endif
 	R_SortDrawSurfs( tr.refdef.drawSurfs + firstDrawSurf, tr.refdef.numDrawSurfs - firstDrawSurf );
+#ifdef __3DS__
+	jkFrontT[3] += JKF_T() - jkSort0;
+	jkFrontSurfs += (unsigned)( tr.refdef.numDrawSurfs - firstDrawSurf );
+	if ( ++jkFrontViews >= 600 )
+	{
+		const double k = 1.0 / 268111.856 / (double)jkFrontViews;
+		ri.Printf( PRINT_ALL, "M5B63 FRONTSPLIT %u views: world=%.2f polys=%.2f entities=%.2f sort=%.2f ms/view, %.0f surfaces/view\n",
+				   jkFrontViews, (double)jkFrontT[0] * k, (double)jkFrontT[1] * k, (double)jkFrontT[2] * k, (double)jkFrontT[3] * k,
+				   (double)jkFrontSurfs / (double)jkFrontViews );
+		jkFrontT[0] = jkFrontT[1] = jkFrontT[2] = jkFrontT[3] = 0;
+		jkFrontViews = jkFrontSurfs = 0;
+	}
+#endif
 
 	// draw main system development information (surface outlines, etc)
 	R_DebugGraphics();
