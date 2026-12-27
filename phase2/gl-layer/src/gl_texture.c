@@ -2926,3 +2926,24 @@ void jkaTexVramPromote(void)
               (unsigned)vramSpaceFree(), linBefore, movedBytes >> 10);
 #endif
 }
+
+
+/* JK M5B63 G2TEX: one line describing a texture as the GPU holds it, for
+ * the character-surface log (tr_ghoul2.cpp). */
+void jkaGLTexDescribe(unsigned name, char *out, unsigned cap)
+{
+    JkaTex *t = texFind(name, 0);
+    if (!out || !cap) return;
+    if (!t) { snprintf(out, cap, "tex=%u unknown", name); return; }
+#ifdef JKA_HAVE_C3D
+    {
+        const C3D_Tex *tex = (const C3D_Tex *)t->c3dTex;
+        snprintf(out, cap, "tex=%u %dx%d (asked %dx%d) %s%s%s img=%d built=%d pending=%d etc=%d rmse=%.1f half=%d vram=%d cpucopy=%d data=%s",
+                 name, t->w, t->h, t->srcW, t->srcH, texFmtName(t->gpuFmt), t->etcAlpha ? "(alpha)" : "", t->subbed ? " sub" : "",
+                 t->hasImage, tex ? 1 : 0, t->pendingBuild, t->etc, (double)t->etcRmse, t->ladderHalf, t->inVram, t->cpuCopy ? 1 : 0,
+                 (tex && tex->data) ? "yes" : "NONE");
+    }
+#else
+    snprintf(out, cap, "tex=%u", name);
+#endif
+}
