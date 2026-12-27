@@ -650,6 +650,7 @@ static void jkaBeginFrameNow(void)
      * wait is timed apart from that draw's vertex copy. */
     const u64 jkaBwT0 = svcGetSystemTick();
     if (jkaTexVramDue()) jkaTexVramPromote();	/* M5B62 VRAMTEX: between frames, nothing open */
+    jkaTexMipStep();	/* M5B63 MIPS: distance copies, a few ms a frame until done */
     const int jkaBwOk = jkaBeginFrameRaw();
     jkaGlBeginWaitTicks += svcGetSystemTick() - jkaBwT0;
     if (!jkaBwOk)

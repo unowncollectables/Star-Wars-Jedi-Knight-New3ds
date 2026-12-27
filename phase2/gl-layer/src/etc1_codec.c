@@ -113,6 +113,7 @@ static void __attribute__((unused)) evalSubblock(const unsigned char px[8][3], c
  * phase2/m5-34-impl.md prices that difference. Same candidate
  * bases, same tables, same packing as before; JKA_ETC1_EXHAUSTIVE
  * restores the old per-pixel search (kept for the KAT). */
+static int jkaEtcFast = 0; /* JK M5B63 MIPS: quick mode for distance copies (see jkaEtc1EncodeLevelTiledFast) */
 static void evalSubblockFast(const unsigned char px[8][3], const int base[3], SubEval *out)
 {
     int D[8], i, t, bsum = base[0] + base[1] + base[2];
@@ -129,7 +130,7 @@ static void evalSubblockFast(const unsigned char px[8][3], const int base[3], Su
         for (i = 0; i < 8; i++) { int a = D[i] < 0 ? -D[i] : D[i]; if (a > need) need = a; }
         need = (need + 2) / 3;
         while (start < 7 && kEtc1TableSpan[start] < need) start++;
-        for (k = 0; k < ETC_KMAX; k++)
+        for (k = 0; k < (jkaEtcFast ? 2 : ETC_KMAX); k++)
         {
         t = (k == 0) ? start : (k & 1) ? start + (k + 1) / 2 : start - k / 2;
         if (t < 0 || t > 7) continue;
@@ -235,7 +236,7 @@ int jkaEtc1EncodeBlock(const unsigned char px[16][4], unsigned char out[8])
     }
     memset(bestBytes, 0, sizeof(bestBytes));
 
-    for (flip = 0; flip < 2; flip++)
+    for (flip = 0; flip < (jkaEtcFast ? 1 : 2); flip++)
     {
         /* Subblock pixel sets in ETC1 scan order, per the Jak
          * converter: flip=0 -> two 2-wide x 4-tall columns;
@@ -292,7 +293,17 @@ int jkaEtc1EncodeBlock(const unsigned char px[16][4], unsigned char out[8])
                 }
             }
 
-            /* Candidate 1: individual mode (4-4-4 bases). */
+            /* Candidate 1: individual mode (4-4-4 bases). M5B63 quick
+             * mode skips it when the differential mode can express
+             * the two bases (the common case for smooth distance
+             * copies). */
+            int diffOk = 1;
+            for (c = 0; c < 3; c++)
+            {
+                int d = q5[1][c] - q5[0][c];
+                if (d < -4 || d > 3) diffOk = 0;
+            }
+            if (!(jkaEtcFast && diffOk))
             {
                 int dec[2][3];
                 for (s = 0; s < 2; s++)
@@ -450,6 +461,39 @@ void jkaEtc1DecodeBlock(const unsigned char in[8], unsigned char rgb[16][3])
 /* ------------------------------------------------------------------ */
 /* Whole-level encode + tile                                           */
 /* ------------------------------------------------------------------ */
+
+/* JK M5B63 MIPS: decode a whole PICA-tiled level back to [A,B,G,R]
+ * texels (row-major), the inverse of encodeRows' layout. */
+void jkaEtc1DecodeLevelTiled(const unsigned char *in, int w, int h, int withAlpha, unsigned char *abgr)
+{
+    int bw = w / 4, bh = h / 4, bx, by;
+    for (by = 0; by < bh; by++)
+        for (bx = 0; bx < bw; bx++)
+        {
+            unsigned char rgb[16][3];
+            const unsigned char *src;
+            int tx = bx / 2, ty = by / 2;
+            int inTile = (bx & 1) + 2 * (by & 1);
+            size_t tileIdx = (size_t)(ty * (bw / 2) + tx);
+            int x, y, i;
+            src = in + (tileIdx * 4 + inTile) * (withAlpha ? 16 : 8);
+            jkaEtc1DecodeBlock(src + (withAlpha ? 8 : 0), rgb);
+            for (y = 0; y < 4; y++)
+                for (x = 0; x < 4; x++)
+                {
+                    unsigned char *d = abgr + ((size_t)(by * 4 + y) * w + (bx * 4 + x)) * 4;
+                    i = y * 4 + x;
+                    if (withAlpha)
+                    {
+                        int n = x * 4 + y;
+                        int nib = (src[n / 2] >> ((n & 1) ? 4 : 0)) & 15;
+                        d[0] = (unsigned char)(nib * 17);
+                    }
+                    else d[0] = 255;
+                    d[1] = rgb[i][2]; d[2] = rgb[i][1]; d[3] = rgb[i][0];
+                }
+        }
+}
 
 size_t jkaEtc1LevelBytes(int w, int h, int withAlpha)
 {
@@ -640,5 +684,24 @@ int jkaEtc1EncodeLevelTiled(const unsigned char *abgr, int w, int h,
     (void)bw;
     totalSse = encodeRows(abgr, w, h, withAlpha, out, 0, bh, sseOut != NULL);
     if (sseOut) *sseOut = totalSse;
+    return 0;
+}
+
+
+/* JK M5B63 MIPS: quick serial encode for the distance copies built
+ * after a level loads (gl_texture.c jkaTexMipStep): one flip, the
+ * differential mode when it fits, the two tables nearest the spread.
+ * Serial on purpose: the second core is busy with character skinning
+ * during play. */
+int jkaEtc1EncodeLevelTiledFast(const unsigned char *abgr, int w, int h,
+                                int withAlpha, unsigned char *out,
+                                unsigned *sseOut)
+{
+    unsigned sse;
+    if ((w & 3) || (h & 3) || w < 4 || h < 4) return -1;
+    jkaEtcFast = 1;
+    sse = encodeRows(abgr, w, h, withAlpha, out, 0, h / 4, sseOut != NULL);
+    jkaEtcFast = 0;
+    if (sseOut) *sseOut = sse;
     return 0;
 }

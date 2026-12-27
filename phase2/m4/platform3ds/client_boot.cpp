@@ -134,6 +134,7 @@ static unsigned s_slowLogged = 0, s_slowSkipped = 0, s_slowLastFrame = 0;
 static double s_frameWorstMs = 0.0;
 static unsigned s_bundleWin = 0;
 static unsigned s_lastBundleFrame = 0;
+static unsigned s_mipWin = 0;	/* M5B63 MIPAB: frame windows since this level loaded */
 static int s_asyncCur = 0; /* optimisation #1(a): async state during the window being printed */
 static void BundleSnapReset(void)
 {
@@ -360,6 +361,8 @@ void M4_RunClient(void) {
 	StackMark("before Com_Init");
 	Com_Init(cmdline);
 	Cvar_Get("r_jkVramTex", "1", 0);	/* M5B62 VRAMTEX: not archived, so the default reaches every run */
+	Cvar_Get("r_jkMips", "1", 0);	/* M5B63 MIPS: distance copies after each load; 0 = off (not archived) */
+	Cvar_Get("r_jkMipAB", "1", 0);	/* M5B63 MIPAB: switch them off and on in the first minute to measure */
 	/* M5B61 HANGWATCH test only: "jk_teststall" keeps the game thread busy
 	 * for 9 s without passing a stage mark, so the watchdog can be checked.
 	 * Nothing in the game calls it. */
@@ -430,6 +433,10 @@ void M4_RunClient(void) {
 			/* M5B62 VRAMTEX: count which textures this level draws most,
 			 * then move them into VRAM (gl_texture.c); r_jkVramTex 0 = off */
 			jkaGLVramArm(Cvar_VariableIntegerValue("r_jkVramTex"));
+			/* M5B63 MIPS: then build distance copies of what it draws */
+			jkaGLMipArm(Cvar_VariableIntegerValue("r_jkMips"));
+			jkaGLMipSample(1);
+			s_mipWin = 0;
 		}
 		if (mapLogged) {
 			/* M5B60: in ms. Up to M5B59 this divided osGetTime's milliseconds
@@ -849,6 +856,18 @@ void M4_RunClient(void) {
 					BundleSnapReset();
 					s_lastBundleFrame = frames;
 					s_bundleWin++;
+					{	/* M5B63 MIPAB: the window that just ended ran with the
+						 * distance copies sampled or not; windows 3-8 of each
+						 * level alternate (off, on, off, on, off, on), the rest on,
+						 * so one console run measures what they save */
+						unsigned mb = 0, mk = 0, mms = 0; int ms = 1;
+						jkaGLMipStats(&mb, &mk, &mms, &ms);
+						HLog("M5B63 MIPAB window %u of this level: distance copies %s; built so far %u textures (+%u KB) in %u ms",
+							 s_mipWin, ms ? "ON" : "off", mb, mk >> 10, mms);
+						s_mipWin++;
+						const int ab = Cvar_VariableIntegerValue("r_jkMipAB");
+						jkaGLMipSample(!(ab && s_mipWin >= 3 && s_mipWin <= 8 && (s_mipWin & 1)));
+					}
 					/* M5B60 KICKAB removed in M5B61: the early GPU start is off by
 					 * default until a console run proves it (r_jkEarlyKick). */
 					/* Optimisation #1(a): alternate the async

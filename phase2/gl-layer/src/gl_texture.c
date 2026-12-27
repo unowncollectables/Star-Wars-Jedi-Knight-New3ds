@@ -165,6 +165,7 @@
 #ifndef JKA_GL_NO_BACKEND
 #include <3ds.h>
 #include <citro3d.h>
+#define JKA_MIP_FILTER GPU_NEAREST /* M5B63 MIPS */
 #define JKA_HAVE_C3D 1
 #endif
 
@@ -227,6 +228,8 @@ typedef struct
      * sub-updated (those never move). */
     unsigned       hotLastFrame, hotFrames;
     int            inVram, subbed;
+    int            mipped;  /* M5B63 MIPS: levels in the chain built after the load (0 = single level) */
+    int            mipSeen; /* M5B63 MIPS: bound since this level's arm */
     unsigned       lvlFnv[9];
     size_t         lvlBytes[9];
     /* M4-7: the M4-5 DEMOTECHK readback fields and the M4-6
@@ -518,12 +521,17 @@ void jkaTexReset(void)
 }
 
 static int jkaVramCounting = 0;	/* M5B62 VRAMTEX: the counting window is open */
+static int jkaMipSeenOn = 0;	/* M5B63 MIPS: mark textures bound this level */
+static int jkaMipSample = 1;	/* M5B63 MIPS: sample the built chains (the A/B switch) */
+static int jkaMipHotDone = 1;	/* M5B63 MIPS: the most-drawn textures have their chains; the VRAM move may run */
+static unsigned jkaTexChainBytes(const JkaTex *t, const void *texv); /* M5B63: level 0, or the whole built chain */
 void *jkaTexBoundC3D(int unit)
 {
     JkaTex *t;
     if (unit < 0 || unit >= JKA_MAX_UNITS) return NULL;
     t = texFind(jkaTexBound[unit], 0);
     if (!t || !t->hasImage) return NULL;
+    if (jkaMipSeenOn) t->mipSeen = 1;
     if (jkaVramCounting && t->hotLastFrame != jkaFrameCounter)
     {
         t->hotLastFrame = jkaFrameCounter;
@@ -682,7 +690,10 @@ void jkaTexReassert(int unit)
      * struct is born in this state; this re-assert keeps it true
      * against any later writer. */
     tex->maxLevel = 0;
-    if (!t->clampLogged && t->allocLevels > 1)
+    /* M5B63 MIPS: a chain built after the load (jkaTexMipStep) is
+     * sampled, unless the A/B switch has it off for this window. */
+    if (t->mipped > 1 && jkaMipSample) tex->maxLevel = (u8)(t->mipped - 1);
+    else if (!t->clampLogged && t->allocLevels > 1 && !t->mipped)
     {
         /* Once per multi-level texture, at first bind: the
          * hardware log's paperwork that the universal pin engaged
@@ -697,6 +708,10 @@ void jkaTexReassert(int unit)
     tex->minLevel = 0;
     tex->lodBias = 0;
     texApplyParams(t); /* wrap + filters + border, from the same records */
+    /* M5B63 MIPS: nearest level, not a blend of two (r_textureMode asks
+     * for trilinear, which fetches twice the texels); the GPU's time
+     * is the limit. Change JKA_MIP_FILTER to GPU_LINEAR to blend. */
+    if (t->mipped > 1) C3D_TexSetFilterMipmap(tex, JKA_MIP_FILTER);
 #else
     (void)unit;
 #endif
@@ -1457,7 +1472,8 @@ static void texAccountFailDump(JkaTex *t)
 
 static int texBuild(JkaTex *t, int wantMips)
 {
-    if (t->inVram) { jkaVramDbgRebuilds++; t->inVram = 0; }	/* M5B62: a rebuild makes a new linear object */
+    if (t->inVram) { jkaVramDbgRebuilds++; t->inVram = 0; }
+    t->mipped = 0;	/* M5B63: a rebuild makes a new single-level object */	/* M5B62: a rebuild makes a new linear object */
 #ifdef JKA_HAVE_C3D
     C3D_Tex *tex;
     int levels = 1, lvl;
@@ -2434,6 +2450,7 @@ void jkaGLTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset
     }
     t = texFind(jkaTexBound[jkaState.activeUnit], 0);
     if (t) t->subbed = 1;	/* M5B62 VRAMTEX: sub-updated textures never move to VRAM */
+    if (t && t->mipped) { t->mipped = 0; jkaTexUploadGen++; }	/* M5B63: the chain no longer matches level 0; sample level 0 only */
     if (t && t->inVram)
     {	/* never expected (only never-updated textures move); refuse rather than DMA into VRAM mid-frame */
         jkaGlTexSubDropped++;
@@ -2663,7 +2680,7 @@ int jkaGLTexCacheInfo(unsigned name, JkaTexCacheRec *rec, const void **data)
 #ifdef JKA_HAVE_C3D
     {
         const C3D_Tex *tex = (const C3D_Tex*)t->c3dTex;
-        if (t->allocLevels != 1 || !tex->data || t->w < 8 || t->h < 8 || (unsigned)tex->size != (unsigned)t->gpuSize0) return 0;
+        if ((t->allocLevels != 1 && !t->mipped) || !tex->data || t->w < 8 || t->h < 8 || (unsigned)tex->size != (unsigned)t->gpuSize0) return 0;
         if (t->inVram || jkaPtrIsVRAM(tex->data)) return 0;	/* M5B62 VRAMTEX: the CPU may not read VRAM */
         memset(rec, 0, sizeof(*rec));
         rec->gpuFmt = t->gpuFmt;
@@ -2814,6 +2831,9 @@ int jkaTexVramDue(void)
 {
     if (jkaVramCounting && (int)(jkaFrameCounter - jkaVramWindowEnd) >= 0) { jkaVramCounting = 0; jkaVramPending = 1; }
     if (jkaVramPending == 2 && (int)(jkaFrameCounter - jkaVramPromoteAt) < 0) return 0;
+    /* M5B63: the most-drawn textures get their distance copies first, so
+     * they move into VRAM with them (at most ~450 frames' wait) */
+    if (jkaVramPending == 2 && !jkaMipHotDone && (int)(jkaFrameCounter - jkaVramPromoteAt) < 450) return 0;
     return jkaVramPending;
 }
 
@@ -2835,10 +2855,11 @@ static void jkaTexVramDemoteCold(void)
         void *ldata;
         unsigned sz;
         if (!t->used || !t->inVram || !old || t->hotFrames * 4 >= JKA_VRAM_WINDOW) continue;
-        sz = (unsigned)old->size;
+        sz = jkaTexChainBytes(t, old);	/* M5B63: a built chain comes back whole */
         lt = (C3D_Tex *)malloc(sizeof(C3D_Tex));
         if (!lt) break;
-        if (!C3D_TexInit(lt, old->width, old->height, old->fmt) || (unsigned)lt->size != sz || jkaPtrIsVRAM(lt->data))
+        if (!C3D_TexInitWithParams(lt, NULL, (C3D_TexInitParams){ old->width, old->height, (u8)(t->mipped > 1 ? t->mipped - 1 : 0), old->fmt, GPU_TEX_2D, false })
+            || (unsigned)lt->size != (unsigned)old->size || jkaPtrIsVRAM(lt->data))
         { if (lt->data) C3D_TexDelete(lt); free(lt); fails++; continue; }
         ldata = lt->data;
         *lt = *old;
@@ -2882,7 +2903,7 @@ void jkaTexVramPromote(void)
         JkaTex *t = &jkaTexTable[i];
         const C3D_Tex *tex = (const C3D_Tex *)t->c3dTex;
         if (!t->used || !t->hasImage || !tex || t->pendingBuild || t->cpuCopy || t->subbed || t->inVram) continue;
-        if (t->allocLevels != 1 || !tex->data || jkaPtrIsVRAM(tex->data) || t->dataPtr != tex->data) continue;
+        if (!(t->allocLevels == 1 || (t->mipped > 1 && t->allocLevels == t->mipped)) || !tex->data || jkaPtrIsVRAM(tex->data) || t->dataPtr != tex->data) continue;
         if (t->hotFrames * 2 < JKA_VRAM_WINDOW) continue;
         cand[n++] = t;
     }
@@ -2890,7 +2911,7 @@ void jkaTexVramPromote(void)
     for (i = 1; i < n; i++)
     {
         JkaTex *k = cand[i]; size_t j = i;
-        while (j > 0 && ((const C3D_Tex *)cand[j - 1]->c3dTex)->size < ((const C3D_Tex *)k->c3dTex)->size) { cand[j] = cand[j - 1]; j--; }
+        while (j > 0 && jkaTexChainBytes(cand[j - 1], cand[j - 1]->c3dTex) < jkaTexChainBytes(k, k->c3dTex)) { cand[j] = cand[j - 1]; j--; }
         cand[j] = k;
     }
     budget = (unsigned)vramSpaceFree();
@@ -2901,16 +2922,22 @@ void jkaTexVramPromote(void)
         C3D_Tex *old = (C3D_Tex *)t->c3dTex;
         C3D_Tex *nt;
         void *vdata;
-        const unsigned sz = (unsigned)old->size;
+        const unsigned sz = jkaTexChainBytes(t, old);	/* M5B63: a built chain moves whole */
+        const int lv = t->mipped > 1 ? t->mipped - 1 : 0;
         if (sz > budget) { skipped++; continue; }
         nt = (C3D_Tex *)malloc(sizeof(C3D_Tex));
         if (!nt) break;
-        if (!C3D_TexInitVRAM(nt, old->width, old->height, old->fmt)) { free(nt); jkaVramFails++; skipped++; continue; }
+        if (!C3D_TexInitWithParams(nt, NULL, (C3D_TexInitParams){ old->width, old->height, (u8)lv, old->fmt, GPU_TEX_2D, true })) { free(nt); jkaVramFails++; skipped++; continue; }
         vdata = nt->data;
-        if ((unsigned)nt->size != sz || !jkaPtrIsVRAM(vdata)) { C3D_TexDelete(nt); free(nt); jkaVramFails++; skipped++; continue; }
+        if ((unsigned)nt->size != (unsigned)old->size || !jkaPtrIsVRAM(vdata)) { C3D_TexDelete(nt); free(nt); jkaVramFails++; skipped++; continue; }
         *nt = *old;		/* same format, size, dims and sampler state */
         nt->data = vdata;
-        C3D_TexLoadImage(nt, old->data, GPU_TEXFACE_2D, 0);	/* no frame open: a synchronous copy */
+        if (lv == 0) C3D_TexLoadImage(nt, old->data, GPU_TEXFACE_2D, 0);	/* no frame open: a synchronous copy */
+        else
+        {	/* M5B63: the whole chain, one synchronous copy */
+            GSPGPU_FlushDataCache(old->data, sz);
+            C3D_SyncTextureCopy((u32 *)old->data, 0, (u32 *)vdata, 0, sz, 8);
+        }
         t->c3dTex = nt;
         t->dataPtr = vdata;
         t->inVram = 1;
@@ -2945,5 +2972,206 @@ void jkaGLTexDescribe(unsigned name, char *out, unsigned cap)
     }
 #else
     snprintf(out, cap, "tex=%u", name);
+#endif
+}
+
+
+/* ================================================================== */
+/* JK M5B63 MIPS: distance copies of the textures a level draws.       */
+/*                                                                     */
+/* Every texture has been single-level since M5B4, so a wall 30 m away */
+/* samples its full 256x256 image for a few dozen screen pixels: the   */
+/* GPU fetches scattered texels from main memory and its small texture */
+/* cache misses on nearly every one. The console's GPU takes ~63 ms a  */
+/* frame in yavin1b (M5B58 FRAMET gpudraw), more than any CPU part.    */
+/*                                                                     */
+/* After a level loads (and after the M5B62 VRAM move has freed its    */
+/* linear memory), the textures this level binds get a full chain:     */
+/* level 0 is copied as is (the CPU may read linear memory), the rest  */
+/* are made by decoding level 0, halving with a 2x2 box filter and     */
+/* re-encoding with the codec's quick mode. Only ETC1/ETC1A4 textures  */
+/* with a mipmap filter (what the game asked for), at least 16 px on   */
+/* the short side, are touched; biggest first; never below            */
+/* JKA_MIP_RESERVE of linear memory; at most JKA_MIP_FRAME_MS of CPU   */
+/* time a frame. The old object retires two frames on, as with every   */
+/* swap in this file. Level 0 bytes never change.                      */
+/* ================================================================== */
+#define JKA_MIP_RESERVE   (5u * 1024u * 1024u)
+#define JKA_MIP_FRAME_MS  6
+#define JKA_MIP_START     (JKA_VRAM_WINDOW + 1)	/* right after the VRAM count: the hot ones first, then they move */
+static int jkaMipEnabled = 0;
+static unsigned jkaMipStartAt = 0, jkaMipNextScan = 0;
+unsigned jkaMipBuilt = 0, jkaMipBuiltBytes = 0, jkaMipFails = 0, jkaMipNoRoom = 0;
+static unsigned long long jkaMipTicks = 0, jkaMipSse = 0, jkaMipPixels = 0;
+static unsigned jkaMipLevelBuilt = 0, jkaMipLevelBytes = 0;
+static int jkaMipIdleLogged = 0;
+
+void jkaGLMipArm(int enabled)
+{
+    size_t i;
+    jkaMipEnabled = enabled;
+    jkaMipSeenOn = enabled;
+    jkaMipHotDone = !enabled || !jkaVramEnabled;
+    jkaMipLevelBuilt = jkaMipLevelBytes = 0;
+    jkaMipIdleLogged = 0;
+    if (!enabled) return;
+    for (i = 0; i < JKA_TEX_SLOTS; i++) jkaTexTable[i].mipSeen = 0;
+    jkaMipStartAt = jkaFrameCounter + JKA_MIP_START;
+    jkaMipNextScan = jkaMipStartAt;
+    jkaGL_Log("jkaGL M5B63 MIPS armed: building from frame %u, linear free=%u", jkaMipStartAt, (unsigned)linearSpaceFree());
+}
+
+void jkaGLMipSample(int on)
+{
+    on = on ? 1 : 0;
+    if (on != jkaMipSample) { jkaMipSample = on; jkaTexUploadGen++; }
+}
+
+void jkaGLMipStats(unsigned *built, unsigned *bytes, unsigned *ms, int *sampling)
+{
+    if (built) *built = jkaMipLevelBuilt;
+    if (bytes) *bytes = jkaMipLevelBytes;
+    if (ms) *ms = (unsigned)(jkaMipTicks / 268111ULL);
+    if (sampling) *sampling = jkaMipSample;
+}
+
+#ifdef JKA_HAVE_C3D
+static int jkaMipEligible(const JkaTex *t)
+{
+    const C3D_Tex *tex = (const C3D_Tex *)t->c3dTex;
+    if (!t->used || !t->hasImage || !tex || !t->mipSeen || t->pendingBuild || t->cpuCopy || t->subbed || t->inVram || t->mipped) return 0;
+    if (t->allocLevels != 1 || !tex->data || jkaPtrIsVRAM(tex->data) || t->dataPtr != tex->data) return 0;
+    if (jkaVramCounting) return 0;	/* hot counts first */
+    if (tex->fmt != GPU_ETC1 && tex->fmt != GPU_ETC1A4) return 0;
+    if (!filterIsMipmap(t->minFilter)) return 0;
+    if (tex->width < 16 || tex->height < 16 || (unsigned)tex->size != (unsigned)t->gpuSize0) return 0;
+    return 1;
+}
+
+/* One texture: returns 1 built, 0 failed (marked so it is not retried). */
+static int jkaTexMipBuildOne(JkaTex *t)
+{
+    C3D_Tex *old = (C3D_Tex *)t->c3dTex, *nt;
+    const int w = old->width, h = old->height, alpha = old->fmt == GPU_ETC1A4;
+    const int L = C3D_TexCalcMaxLevel(w, h);
+    unsigned char *abgr;
+    void *d;
+    int l, lw = w, lh = h;
+    unsigned total;
+    if (L < 1) { t->mipped = 1; return 0; }
+    nt = (C3D_Tex *)malloc(sizeof(C3D_Tex));
+    if (!nt) return 0;
+    if (!C3D_TexInitWithParams(nt, NULL, (C3D_TexInitParams){ (u16)w, (u16)h, (u8)L, old->fmt, GPU_TEX_2D, false }))
+    { free(nt); jkaMipFails++; t->mipped = 1; return 0; }
+    d = nt->data;
+    if ((unsigned)nt->size != (unsigned)old->size || jkaPtrIsVRAM(d))
+    { C3D_TexDelete(nt); free(nt); jkaMipFails++; t->mipped = 1; return 0; }
+    abgr = (unsigned char *)malloc((size_t)w * (size_t)h * 4);
+    if (!abgr) { C3D_TexDelete(nt); free(nt); jkaMipFails++; return 0; }
+    *nt = *old;		/* same format, level-0 size, dims and sampler state */
+    nt->data = d;
+    memcpy(d, old->data, old->size);
+    jkaEtc1DecodeLevelTiled((const unsigned char *)old->data, w, h, alpha, abgr);
+    for (l = 1; l <= L; l++)
+    {
+        const int nw = lw / 2, nh = lh / 2;
+        int x, y, c;
+        u32 lsz = 0;
+        unsigned sse = 0;
+        void *dst;
+        /* 2x2 box filter, in place: each output reads at or ahead of
+         * the index it writes */
+        for (y = 0; y < nh; y++)
+            for (x = 0; x < nw; x++)
+            {
+                const unsigned char *a = abgr + ((size_t)(2 * y) * lw + 2 * x) * 4;
+                const unsigned char *b = a + (size_t)lw * 4;
+                unsigned char *o = abgr + ((size_t)y * nw + x) * 4;
+                for (c = 0; c < 4; c++) o[c] = (unsigned char)((a[c] + a[4 + c] + b[c] + b[4 + c] + 2) >> 2);
+            }
+        lw = nw; lh = nh;
+        dst = C3D_TexGetImagePtr(nt, d, l, &lsz);
+        jkaEtc1EncodeLevelTiledFast(abgr, lw, lh, alpha, (unsigned char *)dst, &sse);
+        jkaMipSse += sse;
+        jkaMipPixels += (unsigned long long)lw * (unsigned long long)lh;
+    }
+    free(abgr);
+    total = (unsigned)C3D_TexCalcTotalSize(old->size, L);
+    GSPGPU_FlushDataCache(d, total);
+    t->c3dTex = nt;
+    t->dataPtr = d;
+    t->mipped = L + 1;
+    t->allocLevels = L + 1;
+    jkaRetirePush(old, NULL);	/* the single-level copy goes once the GPU is done with it */
+    texAccountAdd(t, total);
+    jkaTexUploadGen++;
+    jkaMipBuilt++; jkaMipBuiltBytes += total - (unsigned)old->size;
+    jkaMipLevelBuilt++; jkaMipLevelBytes += total - (unsigned)old->size;
+    return 1;
+}
+#endif
+
+/* gl_core.c, between frames (nothing open): build chains for a few ms. */
+void jkaTexMipStep(void)
+{
+#ifdef JKA_HAVE_C3D
+    const u64 t0 = svcGetSystemTick();
+    const u64 limit = (u64)JKA_MIP_FRAME_MS * 268111ULL;
+    if (!jkaMipEnabled || (int)(jkaFrameCounter - jkaMipNextScan) < 0) return;
+    for (;;)
+    {
+        size_t i;
+        JkaTex *best = NULL;
+        unsigned bestSize = 0, need;
+        int bestHot = 0;
+        const unsigned freeLin = (unsigned)linearSpaceFree();
+        int noRoom = 0;
+        for (i = 0; i < JKA_TEX_SLOTS; i++)
+        {
+            JkaTex *t = &jkaTexTable[i];
+            unsigned sz;
+            if (!jkaMipEligible(t)) continue;
+            sz = (unsigned)((const C3D_Tex *)t->c3dTex)->size;
+            need = (unsigned)C3D_TexCalcTotalSize(sz, C3D_TexCalcMaxLevel(t->w, t->h));
+            if (need + JKA_MIP_RESERVE > freeLin) { noRoom = 1; continue; }
+            {	/* the ones bound in half the counted frames (the VRAM set) first, then biggest */
+                const int hot = jkaVramEnabled && t->hotFrames * 2 >= JKA_VRAM_WINDOW;
+                if (hot > bestHot || (hot == bestHot && sz > bestSize)) { bestSize = sz; best = t; bestHot = hot; }
+            }
+        }
+        if (!best || !bestHot) jkaMipHotDone = 1;
+        if (!best)
+        {
+            if (noRoom) jkaMipNoRoom++;
+            if (!jkaMipIdleLogged)
+            {
+                jkaMipIdleLogged = 1;
+                jkaGL_Log("jkaGL M5B63 MIPS this level: %u textures given distance copies (+%u KB) in %.0f ms so far; quick-encode RMSE %.2f; %s; linear free=%u fails=%u",
+                          jkaMipLevelBuilt, jkaMipLevelBytes >> 10, (double)jkaMipTicks / 268111.856,
+                          jkaMipPixels ? sqrt((double)jkaMipSse / (double)jkaMipPixels / 3.0) : 0.0,
+                          noRoom ? "some left for want of memory" : "every drawn texture done",
+                          freeLin, jkaMipFails);
+            }
+            jkaMipNextScan = jkaFrameCounter + 150;	/* textures first drawn later get theirs then */
+            break;
+        }
+        if (jkaTexMipBuildOne(best)) jkaMipIdleLogged = 0;
+        if (svcGetSystemTick() - t0 >= limit) break;
+    }
+    jkaMipTicks += svcGetSystemTick() - t0;
+#endif
+}
+
+
+/* M5B63: bytes of a texture's storage: level 0, or the whole built chain. */
+static unsigned jkaTexChainBytes(const JkaTex *t, const void *texv)
+{
+#ifdef JKA_HAVE_C3D
+    const C3D_Tex *tex = (const C3D_Tex *)texv;
+    if (!tex) return 0;
+    if (t->mipped > 1) return (unsigned)C3D_TexCalcTotalSize(tex->size, t->mipped - 1);
+    return (unsigned)tex->size;
+#else
+    (void)t; (void)texv; return 0;
 #endif
 }
