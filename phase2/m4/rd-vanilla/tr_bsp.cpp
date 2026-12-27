@@ -1406,6 +1406,9 @@ void RE_LoadWorldMap_Actual( const char *name, world_t &worldData, int index ) {
 		// clear tr.world so if the level fails to load, the next
 		// try will not look at the partially loaded version
 		tr.world = NULL;
+#ifdef __3DS__
+		{ extern void JK_WcReset( void ); JK_WcReset(); }	/* JK M5B63 WORLDCACHE: the new world's faces start uncached */
+#endif
 	}
 
 	// check for cached disk file from the server first...

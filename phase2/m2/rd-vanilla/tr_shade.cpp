@@ -241,6 +241,9 @@ instead of using the single glDrawElements call that may be inefficient
 without compiled vertex arrays.
 ==================
 */
+#ifdef __3DS__
+extern "C" void jkaGLWcDrawNext(void);
+#endif
 static void R_DrawElements( int numIndexes, const glIndex_t *indexes ) {
 	int		primitives;
 
@@ -257,6 +260,9 @@ static void R_DrawElements( int numIndexes, const glIndex_t *indexes ) {
 
 
 	if ( primitives == 2 ) {
+#ifdef __3DS__
+		if ( tess.jkWcMode ) jkaGLWcDrawNext();	/* JK M5B63 WORLDCACHE: this draw's indices point into the cache block */
+#endif
 		qglDrawElements( GL_TRIANGLES,
 						numIndexes,
 						GL_INDEX_TYPE,
@@ -513,6 +519,7 @@ void RB_BeginSurface( shader_t *shader, int fogNum ) {
 	tess.fading = false;
 #ifdef __3DS__
 	tess.jkStaticLit = qfalse;	/* JK M5B55 STATICMERGE: set by RB_SurfaceMesh's world-space path */
+	tess.jkWcMode = qfalse;	/* JK M5B63 WORLDCACHE */
 #endif
 
 	tess.registration++;

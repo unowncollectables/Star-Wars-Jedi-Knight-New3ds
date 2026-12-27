@@ -1405,6 +1405,8 @@ R_GenerateDrawSurfs
 #include <3ds.h>
 static unsigned long long jkFrontT[4];
 static unsigned jkFrontViews, jkFrontSurfs;
+extern unsigned jkWcFacesCached, jkWcFacesNormal, jkWcFacesFull, jkWcMeshCached, jkWcMeshFull;	/* M5B63 WORLDCACHE (tr_surface.cpp) */
+extern "C" void jkaGLWcStats( unsigned *draws, unsigned *idx, unsigned *caps, unsigned *miss );
 #define JKF_T() svcGetSystemTick()
 #endif
 void R_GenerateDrawSurfs( void ) {
@@ -1600,6 +1602,13 @@ void R_RenderView (viewParms_t *parms) {
 		ri.Printf( PRINT_ALL, "M5B63 FRONTSPLIT %u views: world=%.2f polys=%.2f entities=%.2f sort=%.2f ms/view, %.0f surfaces/view\n",
 				   jkFrontViews, (double)jkFrontT[0] * k, (double)jkFrontT[1] * k, (double)jkFrontT[2] * k, (double)jkFrontT[3] * k,
 				   (double)jkFrontSurfs / (double)jkFrontViews );
+		{	/* JK M5B63 WORLDCACHE: faces drawn from the cache block vs the normal path */
+			unsigned d = 0, x = 0, c = 0, m = 0;
+			jkaGLWcStats( &d, &x, &c, &m );
+			ri.Printf( PRINT_ALL, "M5B63 WORLDCACHE %u views: faces cached=%u normal=%u (block full %u); static models cached=%u (block full %u); cached draws=%u; faces captured so far %u, not capturable %u\n",
+					   jkFrontViews, jkWcFacesCached, jkWcFacesNormal, jkWcFacesFull, jkWcMeshCached, jkWcMeshFull, d, c, m );
+			jkWcFacesCached = jkWcFacesNormal = jkWcFacesFull = jkWcMeshCached = jkWcMeshFull = 0;
+		}
 		jkFrontT[0] = jkFrontT[1] = jkFrontT[2] = jkFrontT[3] = 0;
 		jkFrontViews = jkFrontSurfs = 0;
 	}

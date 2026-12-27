@@ -1986,6 +1986,34 @@ static int ptrInRingV(const JkaVertex *p)
 {
     return jkaVBuf && p >= jkaVBuf && p < jkaVBuf + JKA_VBUF_VERTS;
 }
+
+/* JK M5B63 WORLDCACHE: one linear block holding world faces' vertices
+ * exactly as this layer fetched them the first time each face drew
+ * (gl_draw.c capture). Later frames draw those faces straight from it:
+ * no tess fill, no colour/texcoord pass, no fetch. Allocated once, kept
+ * for the session; its contents are reset with each world load. At most
+ * 65536 vertices, so u16 indices reach all of it from one base. */
+static JkaVertex *jkaWcArena = NULL;
+static int jkaWcArenaVerts = 0;
+JkaVertex *jkaGLWcArena(int wantVerts, int *gotVerts)
+{
+    if (!jkaWcArena && wantVerts > 0)
+    {
+        if (wantVerts > 65536) wantVerts = 65536;
+        jkaWcArena = (JkaVertex *)linearAlloc((size_t)wantVerts * sizeof(JkaVertex));
+        if (jkaWcArena) jkaWcArenaVerts = wantVerts;
+        jkaGL_Log("jkaGL M5B63 WORLDCACHE block %s: %d vertices (%u KB), linear free=%u",
+                  jkaWcArena ? "allocated" : "NOT allocated", wantVerts,
+                  (unsigned)((size_t)wantVerts * sizeof(JkaVertex) >> 10), (unsigned)linearSpaceFree());
+    }
+    if (gotVerts) *gotVerts = jkaWcArenaVerts;
+    return jkaWcArena;
+}
+void *jkaGLWcArenaGet(int wantVerts, int *gotVerts) { return jkaGLWcArena(wantVerts, gotVerts); }
+int jkaPtrInWcArena(const void *p)
+{
+    return jkaWcArena && (const JkaVertex *)p >= jkaWcArena && (const JkaVertex *)p < jkaWcArena + jkaWcArenaVerts;
+}
 static int ptrInRingI(const unsigned short *p)
 {
     return jkaIBuf && p >= jkaIBuf && p < jkaIBuf + JKA_IBUF_INDICES;
@@ -2110,7 +2138,7 @@ static const JkaVertex *placeVerts(const JkaVertex *verts, int count)
 {
     JkaVertex *dst;
     if (!verts || count < 0 || count > JKA_VBUF_VERTS) return verts;
-    if (ptrInRingV(verts)) return verts;
+    if (ptrInRingV(verts) || jkaPtrInWcArena(verts)) return verts;	/* M5B63: the world cache is already GPU memory */
     dst = ringVerts(count);
     if (!dst) return verts;
     memcpy(dst, verts, (size_t)count * sizeof(JkaVertex));

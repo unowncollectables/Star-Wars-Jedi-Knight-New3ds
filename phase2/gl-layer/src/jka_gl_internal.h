@@ -127,6 +127,8 @@ void   jkaTexReassert(int unit);                    /* Build 15: rewrite the bou
 int    jkaTexVramDue(void);                         /* M5B62 VRAMTEX (gl_texture.c) */
 void   jkaTexVramPromote(void);                     /* M5B62 VRAMTEX */
 void   jkaTexMipStep(void);                         /* M5B63 MIPS (gl_texture.c) */
+int    jkaPtrInWcArena(const void *p);               /* M5B63 WORLDCACHE (gl_core.c) */
+JkaVertex *jkaGLWcArena(int wantVerts, int *gotVerts); /* M5B63 WORLDCACHE */
 void   jkaTexFrameTick(void);                       /* M4-5: advance the frame counter that ages the retired GPU-object/staging-buffer list (gl_texture.c); called from jkaBackend_BeginFrame */
 void   jkaTexFloorLog(int unit, const char *when);  /* Build 15 FLOORLOG/TEXLIVE readback for watched textures 2097/2098 */
 /* M4-7: jkaSentinelPresentHook deleted with the sentinel section. */

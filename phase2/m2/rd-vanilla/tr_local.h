@@ -480,6 +480,8 @@ typedef struct shader_s {
 	// True if this shader has a stage with glow in it (just an optimization).
 	bool hasGlow;
 #ifdef __3DS__
+	signed char	jkWcState;
+	signed char	jkWcMeshState;	/* JK M5B63 WORLDCACHE: the same for static-merge model surfaces */	/* JK M5B63 WORLDCACHE: 0 = not checked yet, 1 = static single pass, -1 = not */
 	signed char	jkMergeState;	/* JK M5B55 STATICMERGE: 0 = not checked yet, 1 = world-space safe, -1 = not */
 	signed char	jkSpriteState;	/* JK M5B55 SPRITEMERGE: 0 = not checked yet, 1 = per-vertex colour only, -1 = not */
 #endif
@@ -664,6 +666,7 @@ typedef struct {
 	int			numPoints;
 	int			numIndices;
 	int			ofsIndices;
+	int			jkWcSlot;	/* JK M5B63 WORLDCACHE: 0 not cached yet, n>0 cached at block vertex n-1, -1 never */
 	float		points[1][VERTEXSIZE];	// variable sized
 										// there is a variable length list of indices here also
 } srfSurfaceFace_t;
@@ -1449,6 +1452,7 @@ struct shaderCommands_s
 	//rww - doing a fade, don't compute shader color/alpha overrides
 	bool		fading;
 #ifdef __3DS__
+	qboolean	jkWcMode;	/* JK M5B63 WORLDCACHE: this batch holds cached world faces (indices into the cache block, no tess vertices) */
 	qboolean	jkStaticLit;	/* JK M5B55 STATICMERGE: this batch's lightingDiffuse colours were worked out per vertex at add time (tess.vertexColors) */
 #endif
 };

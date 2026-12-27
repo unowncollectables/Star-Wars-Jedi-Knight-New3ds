@@ -214,6 +214,12 @@ int  jkaGLTexCacheInfo(unsigned name, JkaTexCacheRec *rec, const void **data); /
 void jkaGLVramArm(int enabled);
 void jkaGLTexDescribe(unsigned name, char *out, unsigned cap); /* M5B63 G2TEX */
 void jkaGLMipArm(int enabled);   /* M5B63 MIPS: after each level load */
+/* M5B63 WORLDCACHE (gl_core.c / gl_draw.c) */
+void *jkaGLWcArenaGet(int wantVerts, int *gotVerts);
+void jkaGLWcCaptureArm(void *dst, int nverts);
+int  jkaGLWcCaptureDone(void);
+void jkaGLWcDrawNext(void);
+void jkaGLWcStats(unsigned *draws, unsigned *idx, unsigned *caps, unsigned *miss);
 void jkaGLMipSample(int on);     /* M5B63 MIPS: A/B switch, takes effect at the next bind */
 void jkaGLMipStats(unsigned *built, unsigned *bytes, unsigned *ms, int *sampling); /* M5B62 VRAMTEX: start counting after a level load (enabled 0 = keep all linear) */
 int  jkaGLTexImageCachedRead(const JkaTexCacheRec *rec, int (*readFn)(void *dst, unsigned n, void *ctx), void *ctx, unsigned expectFnv); /* M5B59 */

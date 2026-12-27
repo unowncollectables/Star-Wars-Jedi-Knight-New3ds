@@ -682,6 +682,18 @@ static int            jkaUniqCap = 0;
 static unsigned short *jkaIdxScratch = NULL;
 static int            jkaIdxCap = 0;
 
+/* JK M5B63 WORLDCACHE (see gl_core.c): the renderer arms a capture
+ * before drawing a world face alone, and arms a cached draw before
+ * drawing a batch of faces already captured. */
+static JkaVertex *jkaWcCapDst = NULL;
+static int jkaWcCapN = 0, jkaWcCapOk = 0, jkaWcDrawArmed = 0;
+unsigned jkaWcCachedDraws = 0, jkaWcCachedIdx = 0, jkaWcCaptures = 0, jkaWcCapMiss = 0;
+void jkaGLWcCaptureArm(void *dst, int nverts) { jkaWcCapDst = (JkaVertex *)dst; jkaWcCapN = nverts; jkaWcCapOk = 0; }
+int  jkaGLWcCaptureDone(void) { const int ok = jkaWcCapOk; if (!ok && jkaWcCapDst) jkaWcCapMiss++; jkaWcCapDst = NULL; jkaWcCapN = 0; jkaWcCapOk = 0; return ok; }
+void jkaGLWcDrawNext(void) { jkaWcDrawArmed = 1; }
+void jkaGLWcStats(unsigned *draws, unsigned *idx, unsigned *caps, unsigned *miss)
+{ if (draws) *draws = jkaWcCachedDraws; if (idx) *idx = jkaWcCachedIdx; if (caps) *caps = jkaWcCaptures; if (miss) *miss = jkaWcCapMiss; }
+
 static int drawElementsIndexed(GLenum mode, GLsizei count, GLenum type,
                                const GLvoid *indices, const JkaFastLayout *fl)
 {
@@ -757,6 +769,13 @@ static int drawElementsIndexed(GLenum mode, GLsizei count, GLenum type,
                 for (v = 0; v < span; v++) fetchVertexFast1U((GLint)(minIdx + v), &dv[v], fl);
             else
                 for (v = 0; v < span; v++) fetchVertexFast((GLint)(minIdx + v), &dv[v], fl);
+            if (jkaWcCapDst && minIdx == 0 && span == jkaWcCapN && !jkaWcCapOk)
+            {	/* M5B63 WORLDCACHE capture: the face's vertices exactly as fetched */
+                memcpy(jkaWcCapDst, dv, (size_t)span * sizeof(JkaVertex));
+                GSPGPU_FlushDataCache(jkaWcCapDst, (u32)((size_t)span * sizeof(JkaVertex)));
+                jkaWcCapOk = 1;
+                jkaWcCaptures++;
+            }
             if (type == GL_UNSIGNED_INT)
             { const unsigned int *ib = (const unsigned int*)indices; for (i = 0; i < trim; i++) di[i] = (unsigned short)((int)ib[i] - minIdx); }
             else if (type == GL_UNSIGNED_SHORT)
@@ -898,6 +917,29 @@ void jkaGLDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid *in
      * backend chunks oversize submissions. We expand indices to a
      * triangle soup in the interleaved format, so no 16-bit index limit
      * exists anywhere in this layer. */
+    if (jkaWcDrawArmed)
+    {	/* M5B63 WORLDCACHE: indices are offsets into the cache block */
+        int got = 0, trim = count - (count % 3);
+        JkaVertex *arena = jkaGLWcArena(0, &got);
+        unsigned short *di;
+        jkaWcDrawArmed = 0;
+        if (arena && mode == GL_TRIANGLES && type == GL_UNSIGNED_INT && trim >= 3 && (di = jkaBackend_DirectIndices(trim)) != NULL)
+        {
+            const unsigned int *ib = (const unsigned int *)indices;
+            int bad = 0;
+            for (i = 0; i < trim; i++) { const unsigned x = ib[i]; if (x >= (unsigned)got) bad = 1; di[i] = (unsigned short)x; }
+            if (!bad)
+            {
+                jkaWcCachedDraws++; jkaWcCachedIdx += (unsigned)trim;
+                jkaBackend_SubmitIndexed(arena, got, di, trim);
+                return;
+            }
+            JKA_LOG_ONCE("jkaGL M5B63 WORLDCACHE: index outside the cache block; batch dropped");
+            return;
+        }
+        JKA_LOG_ONCE("jkaGL M5B63 WORLDCACHE: cached draw could not be placed (mode/type/ring); batch dropped");
+        return;
+    }
     {
         JkaFastLayout fl;
         const int fast = fetchFastLayout(&fl);
