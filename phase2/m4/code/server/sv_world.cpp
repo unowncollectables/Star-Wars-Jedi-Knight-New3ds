@@ -874,10 +874,15 @@ void SV_TraceByReport(unsigned frames)
 	}
 	extern unsigned jkSurfBoxTested, jkSurfBoxSkipped, jkSurfBoxVerifyHits;	/* M5B61 SURFBOX (G2_misc.cpp) */
 	extern unsigned jkPatchTested, jkPatchSkipped, jkPatchVerifyDiffs;	/* M5B61 PATCHBOX (cm_trace.cpp) */
-	Com_Printf("%s other=%u | world part=%.2f ms/frame (patches: %u tested, %u skipped, verifydiffs=%u) | surfbox surfaces=%u skipped=%u verifyhits=%u\n", line, jkTraceByOther,
+	extern unsigned jkSegTested, jkSegSkipped, jkSegVerifyDiffs;	/* M5B65 SEGBOX (cm_trace.cpp) */
+	extern unsigned jkLeafVisits, jkLeafSkipped, jkLeafBrushLoops, jkLeafVerifyDiffs, jkNodeVisits;	/* M5B65 LEAFBOX */
+	Com_Printf("M5B65 LEAFBOX %uf per frame: nodes %.0f, leaves %.0f, runs of 8 passed over %.0f, brushes looked at %.0f; verifydiffs=%u\n", frames,
+			   (double)jkNodeVisits / frames, (double)jkLeafVisits / frames, (double)jkLeafSkipped / frames, (double)jkLeafBrushLoops / frames, jkLeafVerifyDiffs);
+	jkLeafVisits = jkLeafSkipped = jkLeafBrushLoops = jkNodeVisits = 0;
+	Com_Printf("%s other=%u | world part=%.2f ms/frame (patches: %u tested, %u skipped, verifydiffs=%u; M5B65 SEGBOX brushes: %u tested, %u skipped, verifydiffs=%u) | surfbox surfaces=%u skipped=%u verifyhits=%u\n", line, jkTraceByOther,
 			   (double)jkTraceWorldTicks / 268111.856 / frames,
-			   jkPatchTested, jkPatchSkipped, jkPatchVerifyDiffs, jkSurfBoxTested, jkSurfBoxSkipped, jkSurfBoxVerifyHits);
-	jkTraceWorldTicks = 0; jkPatchTested = jkPatchSkipped = 0;
+			   jkPatchTested, jkPatchSkipped, jkPatchVerifyDiffs, jkSegTested, jkSegSkipped, jkSegVerifyDiffs, jkSurfBoxTested, jkSurfBoxSkipped, jkSurfBoxVerifyHits);
+	jkTraceWorldTicks = 0; jkPatchTested = jkPatchSkipped = 0; jkSegTested = jkSegSkipped = 0;
 	jkSurfBoxTested = jkSurfBoxSkipped = 0;
 	memset(jkTraceBy, 0, sizeof(jkTraceBy)); jkTraceByOther = 0;
 }

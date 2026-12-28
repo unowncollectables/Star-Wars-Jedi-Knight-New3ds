@@ -41,6 +41,8 @@ const char *JK_SaveOSPath( const char *qpath );	/* files.cpp */
 void JK_LooseInvalidate( void );	/* files.cpp, M5B37 LOOSEGATE */
 static std::vector<uint8_t> jkSgMem;		/* the save being built */
 static bool jkSgMemOn = false;
+static unsigned long long jkSgSumTicks = 0, jkSgRleTicks = 0;	/* M5B65 SAVEBUILD */
+static unsigned jkSgRawBytes = 0, jkSgChunks = 0;
 static std::vector<uint8_t> jkSgJobBuf;	/* the save being written */
 static std::string jkSgJobTmp, jkSgJobDst;	/* archive paths ("/jka/base/saves/x.sav") */
 static volatile int jkSgJobState = 0;	/* 0 idle, 1 closed (target may still change), 2 writing */
@@ -113,8 +115,10 @@ extern "C" void JK_SaveWriterWait( void )
 	{
 		jkSgDoneSeen = true;
 		JK_LooseInvalidate();	/* M5B37 LOOSEGATE: a new file exists */
-		HLog( "M5B64 SAVEWRITE %s %u bytes written in the background in %u ms%s", jkSgJobDst.c_str(), (unsigned)jkSgJobBuf.size(),
-			  jkSgJobMs, jkSgJobOk ? "" : " - FAILED" );
+		HLog( "M5B64 SAVEWRITE %s %u bytes written in the background in %u ms%s | M5B65 SAVEBUILD %u chunks, %u KB before packing: checksums %u ms, packing %u ms",
+			  jkSgJobDst.c_str(), (unsigned)jkSgJobBuf.size(), jkSgJobMs, jkSgJobOk ? "" : " - FAILED",
+			  jkSgChunks, jkSgRawBytes >> 10, (unsigned)( jkSgSumTicks / 268111u ), (unsigned)( jkSgRleTicks / 268111u ) );
+		jkSgSumTicks = jkSgRleTicks = 0; jkSgRawBytes = jkSgChunks = 0;
 		if ( !jkSgJobOk )
 			Com_Printf( S_COLOR_RED "Error writing savegame \"%s\". Check the SD card for write-protect or disk full!\n", jkSgJobDst.c_str() );
 		std::vector<uint8_t>().swap( jkSgJobBuf );
@@ -600,9 +604,17 @@ bool SavedGame::write_chunk(
 
 	const int src_size = static_cast<int>(io_buffer_.size());
 
+#ifdef __3DS__
+	const u64 jkSum0 = svcGetSystemTick();
+#endif
 	const uint32_t checksum = Com_BlockChecksum(
 		io_buffer_.data(),
 		src_size);
+#ifdef __3DS__
+	jkSgSumTicks += svcGetSystemTick() - jkSum0;
+	jkSgRawBytes += (unsigned)src_size;
+	jkSgChunks++;
+#endif
 
 	uint32_t saved_chunk_size = JK_SGW(
 		&chunk_id,
@@ -613,9 +625,15 @@ bool SavedGame::write_chunk(
 
 	if (::sv_compress_saved_games->integer != 0)
 	{
+#ifdef __3DS__
+		const u64 jkRle0 = svcGetSystemTick();
+#endif
 		compress(
 			io_buffer_,
 			rle_buffer_);
+#ifdef __3DS__
+		jkSgRleTicks += svcGetSystemTick() - jkRle0;
+#endif
 
 		if (rle_buffer_.size() < io_buffer_.size())
 		{

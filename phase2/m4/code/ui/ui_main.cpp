@@ -2898,6 +2898,8 @@ void _UI_Init( qboolean inGameLoad )
 				   (jkProfTicks[JKP_ETC1] - jkUiProf0[JKP_ETC1]) / tpm,
 				   (jkProfTicks[JKP_SNDREG] - jkUiProf0[JKP_SNDREG]) / tpm,
 				   fsr, tot - reg);
+		extern void JK_UiTextReport( const char *why );	/* M5B65 UITEXT (files.cpp) */
+		JK_UiTextReport( inGameLoad ? "ingame" : "boot" );
 	}
 #endif
 

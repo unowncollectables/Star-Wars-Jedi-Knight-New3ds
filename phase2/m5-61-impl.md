@@ -105,3 +105,42 @@ Emulator checks (Azahar, emulator numbers only):
 - From the main menu, load jk2: level reached, clean exit (M5B63).
 - Not settled without the console: enemy skins (M5B62's console log shows
   every enemy texture built; its placeholder draws are 3-vertex sprites).
+
+## M5B65 (63.0.5, title version 64517), Dec 28
+
+Built by build-m5-65.sh on M5B64. CIA sha1 8d8e0232f9ddaa23b2213d5e5df1f5c15bca0a42, .3dsx sha1 e0453a4c7e171396263aff9012645caab17f7fc8. Asked for: fights (enemy thinking and
+movement), startup and in-game menu reload time, the save's last ~0.24 s.
+
+- SEGBOX + LEAFBOX (cm_trace.cpp): world traces. Console M5B62: enemy
+  movement 4.2 of 5.8 ms for 17 enemies, world trace part up to 8 ms a
+  frame, two crosshair traces 1.7-2.2 ms each. The cost was the brush loop:
+  25,000-48,000 brushes looked at a frame in a yavin1b fight (~300 per leaf;
+  box traces step through every leaf within 2048 units of a slanted plane,
+  the original "offset = 2048"). Each leaf's list is cut, in its own order,
+  into runs of 8 with a box per run (81 KB on yavin1b); a trace whose box
+  misses a run's box passes it over. A brush whose swept segment misses its
+  box grown by the trace size + 1 unit skips the plane loop. Both only skip
+  work that returns with nothing changed; verified with cm_jkSegBoxVerify 1
+  over a full emulator fight: 0 differences. Emulator yavin1b fight: brushes
+  looked at 2,000-8,000 a frame (88-92% fewer), world trace part 5-11 ms ->
+  1.3-1.8 ms, enemy movement 2.1-5.0 -> 1.5-2.1 ms. Revert: cm_jkLeafBox 0,
+  cm_jkSegBox 0.
+- UITEXT (files.cpp, ui_main.cpp): menu files read from a pk3 are kept in
+  sdmc:/jka/cache/ui.jtd (~730 KB) and read from there when name, size and
+  the zip's CRC match and the text's own CRC checks. Console M5B62: file
+  reads were 734-1032 ms of each in-game menu reload. Emulator: 466 KB read
+  from the cache in 130 ms; its SD card does not show a gain overall, the
+  console's log will (UITEXT line). Revert: fs_jkUiCache 0.
+- SAVEBUILD (ojk_saved_game.cpp): the save line gives checksum and packing
+  time (emulator full save: 1009 KB before packing, checksums 52 ms, packing
+  61 ms). A pointer rewrite of the packer (byte-identical on 20,000 test
+  buffers) saved under 3 ms, so it was taken out; no safe cut found.
+- HEAPROOM (main.cpp): the image (code + data + ~31 MB static arenas) plus
+  both heaps fill the 178 MB mode to within a few KB; the first M5B65 build
+  (6.5 KB more code than M5B64) stopped in libctru's heap carve before its
+  first log line. Linear heap is 512 KB smaller (47.5 MB); in game it has
+  8-12 MB free and the distance textures keep 5 MB free.
+
+Emulator checks: yavin1b fight with 4 saber cultists, save jk8, load jk8,
+clean exit; an M5B64 save (jk6) loads and a new one (jk7) loads back; menus
+from the cache look right; 0 failed allocations.

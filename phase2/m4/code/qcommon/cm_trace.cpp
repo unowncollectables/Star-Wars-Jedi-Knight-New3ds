@@ -420,6 +420,38 @@ void CM_TraceThroughPatch( traceWork_t *tw, cPatch_t *patch ) {
 CM_TraceThroughBrush
 ================
 */
+#ifdef __3DS__
+/* JK M5B65 SEGBOX: a brush was skipped only when the trace's whole box
+ * (start to end) missed the brush's box, so a long trace (the crosshair
+ * scan's 2048 and 4096 unit lines: ~1.7-2.2 ms each in Nate's M5B62
+ * yavin1b log) ran every plane of almost every brush in each leaf it
+ * crossed. Now the swept segment itself is tested against the brush's box
+ * grown by the trace's half-size and one more unit (8 times the 0.125
+ * clip epsilon): if the segment misses that, it cannot enter the brush,
+ * start inside it or come within the epsilon of it, so the plane loop
+ * could only return with nothing changed. Separating-axis test, no
+ * divides. cm_jkSegBox 0 turns it off; cm_jkSegBoxVerify 1 (test only)
+ * runs the plane loop on skipped brushes anyway and counts any change. */
+unsigned jkSegTested = 0, jkSegSkipped = 0, jkSegVerifyDiffs = 0;
+static cvar_t *cm_jkSegBox = NULL, *cm_jkSegBoxVerify = NULL;
+static int jkSegNoSkip = 0;
+static inline int JK_SegMissesBox( const traceWork_t *tw, const vec3_t bmin, const vec3_t bmax )
+{
+	float m[3], d[3], ad[3], h[3];
+	for ( int i = 0; i < 3; i++ ) {
+		const float c = ( bmin[i] + bmax[i] ) * 0.5f;
+		h[i] = ( bmax[i] - bmin[i] ) * 0.5f + tw->size[1][i] + 1.0f;
+		d[i] = ( tw->end[i] - tw->start[i] ) * 0.5f;
+		m[i] = ( tw->start[i] + tw->end[i] ) * 0.5f - c;
+		ad[i] = fabsf( d[i] );
+		if ( fabsf( m[i] ) > h[i] + ad[i] ) return 1;
+	}
+	if ( fabsf( m[1] * d[2] - m[2] * d[1] ) > h[1] * ad[2] + h[2] * ad[1] ) return 1;
+	if ( fabsf( m[2] * d[0] - m[0] * d[2] ) > h[0] * ad[2] + h[2] * ad[0] ) return 1;
+	if ( fabsf( m[0] * d[1] - m[1] * d[0] ) > h[0] * ad[1] + h[1] * ad[0] ) return 1;
+	return 0;
+}
+#endif
 void CM_TraceThroughBrush( traceWork_t *tw, cbrush_t *brush ) {
 	int			i;
 	cplane_t	*plane, *clipplane;
@@ -450,6 +482,23 @@ void CM_TraceThroughBrush( traceWork_t *tw, cbrush_t *brush ) {
 		) {
 		return;
 	}
+
+#ifdef __3DS__
+	if ( !jkSegNoSkip ) {
+		if ( !cm_jkSegBox ) { cm_jkSegBox = Cvar_Get( "cm_jkSegBox", "1", 0 ); cm_jkSegBoxVerify = Cvar_Get( "cm_jkSegBoxVerify", "0", 0 ); }
+		jkSegTested++;
+		if ( cm_jkSegBox->integer && JK_SegMissesBox( tw, brush->bounds[0], brush->bounds[1] ) ) {
+			jkSegSkipped++;
+			if ( !cm_jkSegBoxVerify->integer ) return;
+			const trace_t before = tw->trace;
+			jkSegNoSkip = 1;
+			CM_TraceThroughBrush( tw, brush );
+			jkSegNoSkip = 0;
+			if ( memcmp( &before, &tw->trace, sizeof(before) - sizeof(before.G2CollisionMap) ) != 0 ) jkSegVerifyDiffs++;
+			return;
+		}
+	}
+#endif
 
 	c_brush_traces++;
 
@@ -570,14 +619,103 @@ bool CM_GenericBoxCollide(const vec3pair_t abounds, const vec3pair_t bbounds)
 CM_TraceToLeaf
 ================
 */
+#ifdef __3DS__
+/* JK M5B65 LEAFBOX: a box trace steps through every leaf within 2048 units
+ * of each slanted BSP plane it crosses (the original "offset = 2048"), and
+ * in each leaf it looked at every brush listed there. On yavin1b that is
+ * about 300 brushes a leaf and 25,000-48,000 looks a frame in a fight
+ * (emulator), nearly all turned away by the brush's own box test. Each
+ * leaf's list is now cut, in its own order, into runs of 8 with a box
+ * around each run, made once per map. When the trace's box misses a run's
+ * box it misses every brush's box in the run, each of which would have
+ * returned with nothing changed, so the run is passed over; a brush left
+ * unmarked by that is turned away the same way in any later leaf. The
+ * brushes that are looked at are looked at in the same order as before.
+ * cm_jkLeafBox 0 turns it off; cm_jkSegBoxVerify 1 (test only) also
+ * traces passed-over runs and counts any change. */
+#define JK_LB_RUN 8
+unsigned jkLeafVisits = 0, jkLeafSkipped = 0, jkLeafBrushLoops = 0, jkLeafVerifyDiffs = 0, jkNodeVisits = 0;
+static cvar_t *cm_jkLeafBox = NULL;
+static float (*jkRunBox)[2][3] = NULL;
+static int *jkLeafRun0 = NULL;
+static const cLeaf_t *jkLeafBoxBase = NULL;
+static int jkLeafBoxCount = 0, jkLeafBoxBrushes = 0, jkLeafBoxState = 0;	/* -1 no memory */
+static int JK_LeafBoxReady( clipMap_t *local )
+{
+	if ( jkLeafBoxBase == local->leafs && jkLeafBoxCount == local->numLeafs && jkLeafBoxBrushes == local->numBrushes ) return jkLeafBoxState > 0;
+	free( jkRunBox ); free( jkLeafRun0 );
+	jkRunBox = NULL; jkLeafRun0 = NULL;
+	jkLeafBoxBase = local->leafs; jkLeafBoxCount = local->numLeafs; jkLeafBoxBrushes = local->numBrushes;
+	jkLeafBoxState = -1;
+	if ( local->numLeafs <= 0 ) return 0;
+	size_t runs = 0;
+	for ( int l = 0; l < local->numLeafs; l++ ) runs += ( local->leafs[l].numLeafBrushes + JK_LB_RUN - 1 ) / JK_LB_RUN;
+	jkLeafRun0 = (int *)malloc( (size_t)local->numLeafs * sizeof(int) );
+	jkRunBox = (float (*)[2][3])malloc( ( runs ? runs : 1 ) * sizeof(*jkRunBox) );
+	if ( !jkRunBox || !jkLeafRun0 ) {
+		free( jkRunBox ); free( jkLeafRun0 ); jkRunBox = NULL; jkLeafRun0 = NULL;
+		Com_Printf( "M5B65 LEAFBOX no memory for %u runs; brushes are looked at one by one\n", (unsigned)runs );
+		return 0;
+	}
+	size_t r = 0;
+	for ( int l = 0; l < local->numLeafs; l++ ) {
+		const cLeaf_t *leaf = &local->leafs[l];
+		jkLeafRun0[l] = (int)r;
+		for ( int k0 = 0; k0 < leaf->numLeafBrushes; k0 += JK_LB_RUN, r++ ) {
+			float (*bx)[3] = jkRunBox[r];
+			bx[0][0] = bx[0][1] = bx[0][2] = 1e30f;
+			bx[1][0] = bx[1][1] = bx[1][2] = -1e30f;
+			for ( int k = k0; k < k0 + JK_LB_RUN && k < leaf->numLeafBrushes; k++ ) {
+				const cbrush_t *b = &local->brushes[ local->leafbrushes[ leaf->firstLeafBrush + k ] ];
+				for ( int i = 0; i < 3; i++ ) {
+					if ( b->bounds[0][i] < bx[0][i] ) bx[0][i] = b->bounds[0][i];
+					if ( b->bounds[1][i] > bx[1][i] ) bx[1][i] = b->bounds[1][i];
+				}
+			}
+		}
+	}
+	jkLeafBoxState = 1;
+	Com_Printf( "M5B65 LEAFBOX %d leaves, %d brushes, %u runs of up to %d: %u KB\n", local->numLeafs, local->numBrushes,
+				(unsigned)runs, JK_LB_RUN, (unsigned)( ( runs * sizeof(*jkRunBox) + (size_t)local->numLeafs * sizeof(int) ) >> 10 ) );
+	return 1;
+}
+#endif
 void CM_TraceToLeaf( traceWork_t *tw, cLeaf_t *leaf, clipMap_t *local ) {
 	int			k;
 	int			brushnum;
 	cbrush_t	*b;
 	cPatch_t	*patch;
 
+#ifdef __3DS__
+	jkLeafVisits++;
+	if ( !cm_jkLeafBox ) cm_jkLeafBox = Cvar_Get( "cm_jkLeafBox", "1", 0 );
+	const float (*jkRuns)[2][3] = NULL;
+	if ( cm_jkLeafBox->integer && leaf >= local->leafs && leaf < local->leafs + local->numLeafs && JK_LeafBoxReady( local ) )
+		jkRuns = jkRunBox + jkLeafRun0[ leaf - local->leafs ];
+#endif
 	// trace line against all brushes in the leaf
 	for ( k = 0 ; k < leaf->numLeafBrushes ; k++ ) {
+#ifdef __3DS__
+		if ( jkRuns && !( k % JK_LB_RUN ) ) {
+			const float (*bx)[3] = jkRuns[ k / JK_LB_RUN ];
+			if ( tw->bounds[0][0] > bx[1][0] || tw->bounds[0][1] > bx[1][1] || tw->bounds[0][2] > bx[1][2] ||
+				 tw->bounds[1][0] < bx[0][0] || tw->bounds[1][1] < bx[0][1] || tw->bounds[1][2] < bx[0][2] ) {
+				jkLeafSkipped++;
+				if ( cm_jkSegBoxVerify && cm_jkSegBoxVerify->integer ) {
+					const trace_t before = tw->trace;
+					for ( int v = k; v < k + JK_LB_RUN && v < leaf->numLeafBrushes; v++ ) {
+						cbrush_t *vb = &local->brushes[ local->leafbrushes[ leaf->firstLeafBrush + v ] ];
+						if ( vb->checkcount == local->checkcount || !( vb->contents & tw->contents ) ) continue;
+						CM_TraceThroughBrush( tw, vb );
+					}
+					if ( memcmp( &before, &tw->trace, sizeof(before) - sizeof(before.G2CollisionMap) ) != 0 ) jkLeafVerifyDiffs++;
+				}
+				k += JK_LB_RUN - 1;
+				continue;
+			}
+		}
+		jkLeafBrushLoops++;
+#endif
 		brushnum = local->leafbrushes[leaf->firstLeafBrush+k];
 
 		b = &local->brushes[brushnum];
@@ -590,13 +728,7 @@ void CM_TraceToLeaf( traceWork_t *tw, cLeaf_t *leaf, clipMap_t *local ) {
 			continue;
 		}
 
-		//if (b->contents & CONTENTS_PLAYERCLIP) continue;
-
-#if 0	/* M5B61: a clock read per brush made traces ~20x slower; not kept */
 		CM_TraceThroughBrush( tw, b );
-#else
-		CM_TraceThroughBrush( tw, b );
-#endif
 		if ( !tw->trace.fraction ) {
 			return;
 		}
@@ -659,6 +791,9 @@ void CM_TraceThroughTree( traceWork_t *tw, clipMap_t *local, int num, float p1f,
 	if (tw->trace.fraction <= p1f) {
 		return;		// already hit something nearer
 	}
+#ifdef __3DS__
+	jkNodeVisits++;
+#endif
 
 	// if < 0, we are in a leaf node
 	if (num < 0) {

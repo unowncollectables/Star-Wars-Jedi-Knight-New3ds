@@ -125,7 +125,17 @@ static const char *JKLogPath(void) {
 #define JK_CTRU_MAIN_HEAP_MB 96
 #endif
 u32 __ctru_heap_size = JK_CTRU_MAIN_HEAP_MB * 1024 * 1024;
-u32 __ctru_linear_heap_size = JK_CTRU_LINEAR_HEAP_MB * 1024 * 1024;
+/* M5B65 HEAPROOM: the program image (code + data + the ~31 MB of static
+ * arenas) plus both heaps now fill the 178 MB mode to within a few KB:
+ * M5B65's first build, 6.5 KB of code larger than M5B64, stopped at the
+ * heap carve before the first log line (M5B63's 256 KB table did the same).
+ * The linear heap gives up 512 KB so the next few changes have room; in
+ * game the linear heap has 8-12 MB free and the distance textures keep at
+ * least 5 MB free, so textures lose nothing. */
+#ifndef JK_CTRU_LINEAR_TRIM_KB
+#define JK_CTRU_LINEAR_TRIM_KB 512
+#endif
+u32 __ctru_linear_heap_size = JK_CTRU_LINEAR_HEAP_MB * 1024 * 1024 - JK_CTRU_LINEAR_TRIM_KB * 1024;
 
 static volatile bool g_workerDone = false;
 
