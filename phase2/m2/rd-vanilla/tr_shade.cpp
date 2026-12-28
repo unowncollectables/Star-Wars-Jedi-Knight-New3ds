@@ -2355,7 +2355,19 @@ void RB_EndSurface( void ) {
 		if ( tess.shader ) JK_ShTopNote( tess.shader, backEnd.currentEntity && backEnd.currentEntity != &tr.worldEntity, tess.numVertexes );
 		if ( tess.shader && tess.shader->defaultShader ) jkScene.defaultShader++;
 		if ( tess.shader && tess.shader->numUnfoggedPasses > 0 && tess.xstages[0].active &&
-			 tess.xstages[0].bundle[0].image == tr.defaultImage ) jkScene.defaultImage++;
+			 tess.xstages[0].bundle[0].image == tr.defaultImage ) {
+			jkScene.defaultImage++;
+			/* JK M5B64 DEFIMG: name each shader that draws with the default
+			 * (missing) image, once, with the model it was drawn on */
+			static const shader_t *seenDef[64]; static int nDef = 0;
+			int k; for ( k = 0; k < nDef && seenDef[k] != tess.shader; k++ ) {}
+			if ( k == nDef && nDef < 64 ) {
+				seenDef[nDef++] = tess.shader;
+				const model_t *m = ( backEnd.currentEntity && backEnd.currentEntity != &tr.worldEntity ) ? R_GetModelByHandle( backEnd.currentEntity->e.hModel ) : NULL;
+				ri.Printf( PRINT_ALL, "M5B64 DEFIMG shader=%s stages=%d model=%s lightmap=%d\n", tess.shader->name, tess.shader->numUnfoggedPasses,
+						   m ? m->name : ( backEnd.currentEntity == &tr.worldEntity ? "(world)" : "?" ), tess.shader->lightmapIndex[0] );
+			}
+		}
 		if ( tess.fogNum && tess.shader && tess.shader->fogPass ) jkScene.fogPasses++;
 	}
 #endif

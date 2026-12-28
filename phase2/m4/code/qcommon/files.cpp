@@ -1516,7 +1516,15 @@ qboolean JK_FS_FileExistsQuick( const char *filename )
 }
 #endif
 
+#ifdef __3DS__
+extern "C" void JK_SaveWriterWait( void );	/* M5B64 SAVEWRITE (ojk_saved_game.cpp) */
+/* M5B64 SAVEWRITE: the OS path of a game path under the writable dir */
+const char *JK_SaveOSPath( const char *qpath ) { return FS_BuildOSPath( fs_homepath->string, fs_gamedir, qpath ); }
+#endif
 long FS_FOpenFileRead( const char *filename, fileHandle_t *file, qboolean uniqueFILE ) {
+#ifdef __3DS__
+	if ( filename && !Q_stricmpn( filename, "saves/", 6 ) ) JK_SaveWriterWait();	/* never read a save still being written */
+#endif
 	searchpath_t	*search;
 	char			*netpath;
 	pack_t			*pak;
@@ -2542,6 +2550,9 @@ FS_GetFileList
 int	FS_GetFileList(  const char *path, const char *extension, char *listbuf, int bufsize ) {
 	int		nFiles, i, nTotal, nLen;
 	char **pFiles = NULL;
+#ifdef __3DS__
+	if ( path && !Q_stricmpn( path, "saves", 5 ) ) JK_SaveWriterWait();	/* M5B64 SAVEWRITE: the list shows a save in flight */
+#endif
 
 	*listbuf = 0;
 	nFiles = 0;

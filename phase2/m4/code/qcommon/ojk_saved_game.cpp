@@ -14,6 +14,126 @@
 #include "ojk_saved_game_helper.h"
 #include "qcommon/qcommon.h"
 #include "server/server.h"
+#ifdef __3DS__
+#include <3ds.h>
+#include <vector>
+#include <string>
+#include <stdlib.h>
+
+/* JK M5B64 SAVEWRITE: a full save stopped play for 1.5-1.6 s on the
+ * console (M5B62 log), while the same save takes ~0.25 s in the emulator:
+ * the console's SD card writes ~320 KB/s (M5B45 SDPROBE) and a save is
+ * ~260-280 KB, written in 64 KB stdio pieces. The save is now built in
+ * memory exactly as before (same bytes, same chunks), and the card write
+ * runs on a writer thread one priority step below the game (the M5B60
+ * LOGWRITER pattern): current.sav is written in one request, then renamed
+ * to the save's name, as SG_WriteSavegame did. Anything that reads or
+ * lists files, starts another save, or quits waits for the write first
+ * (JK_SaveWriterWait), so nothing can see a half-written save. */
+extern "C" {
+	int JK_SdWriteParts( const char *path, const void *const *parts, const unsigned *sizes, const unsigned *offsets, int count );
+	int JK_SdReplace( const char *from, const char *to );
+	void JK_SdDelete( const char *path );
+	void HLog( const char *fmt, ... );
+	void JK_SaveWriterWait( void );
+}
+const char *JK_SaveOSPath( const char *qpath );	/* files.cpp */
+void JK_LooseInvalidate( void );	/* files.cpp, M5B37 LOOSEGATE */
+static std::vector<uint8_t> jkSgMem;		/* the save being built */
+static bool jkSgMemOn = false;
+static std::vector<uint8_t> jkSgJobBuf;	/* the save being written */
+static std::string jkSgJobTmp, jkSgJobDst;	/* archive paths ("/jka/base/saves/x.sav") */
+static volatile int jkSgJobState = 0;	/* 0 idle, 1 closed (target may still change), 2 writing */
+static volatile int jkSgJobOk = 1;
+static volatile unsigned jkSgJobMs = 0;
+static Thread jkSgThread = NULL;
+static LightEvent jkSgGo, jkSgDone;
+static bool jkSgDoneSeen = true;
+static std::string jkSgCreatePath;	/* game path of the save being built ("saves/current.sav") */
+
+static std::string JK_SgArchPath( const std::string& game_path )
+{
+	std::string os = JK_SaveOSPath( game_path.c_str() );
+	if ( os.compare( 0, 5, "sdmc:" ) == 0 ) os.erase( 0, 5 );
+	return os;
+}
+
+static void JK_SgDoJob( void )
+{
+	{
+		const u64 t0 = svcGetSystemTick();
+		const void *parts[1] = { jkSgJobBuf.data() };
+		const unsigned sizes[1] = { (unsigned)jkSgJobBuf.size() };
+		const unsigned offs[1] = { 0 };
+		JK_SdDelete( jkSgJobTmp.c_str() );
+		int ok = JK_SdWriteParts( jkSgJobTmp.c_str(), parts, sizes, offs, 1 );
+		if ( ok && jkSgJobDst != jkSgJobTmp ) ok = JK_SdReplace( jkSgJobTmp.c_str(), jkSgJobDst.c_str() );
+		jkSgJobOk = ok;
+		jkSgJobMs = (unsigned)( ( svcGetSystemTick() - t0 ) / 268111ULL );
+		__sync_synchronize();
+		jkSgJobState = 0;
+	}
+}
+static void JK_SgWriterMain( void * )
+{
+	for ( ;; )
+	{
+		LightEvent_Wait( &jkSgGo );
+		__sync_synchronize();
+		JK_SgDoJob();
+		LightEvent_Signal( &jkSgDone );
+	}
+}
+
+/* Hands the closed save to the writer (main thread). */
+static void JK_SgStartJob( void )
+{
+	if ( jkSgJobState != 1 ) return;
+	if ( !jkSgThread )
+	{
+		s32 prio = 0x30;
+		LightEvent_Init( &jkSgGo, RESET_ONESHOT );
+		LightEvent_Init( &jkSgDone, RESET_ONESHOT );
+		svcGetThreadPriority( &prio, CUR_THREAD_HANDLE );
+		jkSgThread = threadCreate( JK_SgWriterMain, NULL, 16 * 1024, (int)prio + 1, -2, false );
+		atexit( JK_SaveWriterWait );	/* a save in flight finishes before the game exits */
+	}
+	jkSgDoneSeen = false;
+	jkSgJobState = 2;
+	__sync_synchronize();
+	if ( jkSgThread ) { LightEvent_Signal( &jkSgGo ); return; }
+	JK_SgDoJob();	/* no thread: write here, on the game's own time, as before */
+}
+
+extern "C" void JK_SaveWriterWait( void )
+{
+	if ( jkSgJobState == 1 ) JK_SgStartJob();
+	if ( jkSgJobState == 2 && jkSgThread ) LightEvent_Wait( &jkSgDone );
+	if ( !jkSgDoneSeen )
+	{
+		jkSgDoneSeen = true;
+		JK_LooseInvalidate();	/* M5B37 LOOSEGATE: a new file exists */
+		HLog( "M5B64 SAVEWRITE %s %u bytes written in the background in %u ms%s", jkSgJobDst.c_str(), (unsigned)jkSgJobBuf.size(),
+			  jkSgJobMs, jkSgJobOk ? "" : " - FAILED" );
+		if ( !jkSgJobOk )
+			Com_Printf( S_COLOR_RED "Error writing savegame \"%s\". Check the SD card for write-protect or disk full!\n", jkSgJobDst.c_str() );
+		std::vector<uint8_t>().swap( jkSgJobBuf );
+	}
+}
+
+static int JK_SgWrite( const void *p, int n, fileHandle_t h )
+{
+	if ( jkSgMemOn )
+	{
+		if ( n > 0 ) jkSgMem.insert( jkSgMem.end(), (const uint8_t *)p, (const uint8_t *)p + n );
+		return n;
+	}
+	return ::FS_Write( p, n, h );
+}
+#define JK_SGW(p, n, h) JK_SgWrite( p, n, h )
+#else
+#define JK_SGW(p, n, h) ::FS_Write( p, n, h )
+#endif
 
 /* JK M5B14 F3: FS_SyncFile is the F3 helper in the
  * port's FS layer (qcommon/files.cpp); it is declared
@@ -50,6 +170,9 @@ bool SavedGame::open(
 	const std::string& base_file_name)
 {
 	close();
+#ifdef __3DS__
+	JK_SaveWriterWait();	/* M5B64 SAVEWRITE */
+#endif
 
 
 	const std::string file_path = generate_path(
@@ -131,6 +254,7 @@ bool SavedGame::create(
 #endif
 	close();
 #ifdef __3DS__
+	JK_SaveWriterWait();	/* M5B64 SAVEWRITE: one save in flight at a time */
 	const unsigned long long jkC1 = JK_LogicTick();
 #endif
 
@@ -144,8 +268,18 @@ bool SavedGame::create(
 	const std::string file_path = generate_path(
 		base_file_name);
 
+#ifdef __3DS__
+	/* M5B64 SAVEWRITE: build the file in memory; close() hands it to the
+	 * writer thread. -1 stands for "open" in the handle checks. */
+	jkSgMem.clear();
+	jkSgMem.reserve( 384 * 1024 );
+	jkSgMemOn = true;
+	jkSgCreatePath = file_path;
+	file_handle_ = -1;
+#else
 	file_handle_ = ::FS_FOpenFileWrite(
 		file_path.c_str());
+#endif
 #ifdef __3DS__
 	::Com_Printf("M5B60 SAVECREATE close=%.0f remove=%.0f open=%.0f ms\n", (jkC1 - jkC0) / 268111.856, (jkC2 - jkC1) / 268111.856, (JK_LogicTick() - jkC2) / 268111.856);
 #endif
@@ -185,6 +319,19 @@ bool SavedGame::create(
 
 void SavedGame::close()
 {
+#ifdef __3DS__
+	if (file_handle_ == -1 && jkSgMemOn)
+	{	/* M5B64 SAVEWRITE: the finished file goes to the writer at the
+		 * rename that follows (or is dropped if the save is wiped) */
+		jkSgMemOn = false;
+		jkSgJobBuf.swap( jkSgMem );
+		std::vector<uint8_t>().swap( jkSgMem );
+		jkSgJobTmp = JK_SgArchPath( jkSgCreatePath );
+		jkSgJobDst = jkSgJobTmp;
+		jkSgJobState = 1;
+		file_handle_ = 0;
+	}
+#endif
 	if (file_handle_ != 0)
 	{
 		/* JK M5B14 F3 (phase2/save-config-audit.md §§2, 8;
@@ -457,7 +604,7 @@ bool SavedGame::write_chunk(
 		io_buffer_.data(),
 		src_size);
 
-	uint32_t saved_chunk_size = ::FS_Write(
+	uint32_t saved_chunk_size = JK_SGW(
 		&chunk_id,
 		static_cast<int>(sizeof(chunk_id)),
 		file_handle_);
@@ -484,35 +631,35 @@ bool SavedGame::write_chunk(
 	{
 		const int size = -static_cast<int>(io_buffer_.size());
 
-		saved_chunk_size += ::FS_Write(
+		saved_chunk_size += JK_SGW(
 			&size,
 			static_cast<int>(sizeof(size)),
 			file_handle_);
 
 #ifdef JK2_MODE
-		saved_chunk_size += ::FS_Write(
+		saved_chunk_size += JK_SGW(
 			&checksum,
 			static_cast<int>(sizeof(checksum)),
 			file_handle_);
 #endif // JK2_MODE
 
-		saved_chunk_size += ::FS_Write(
+		saved_chunk_size += JK_SGW(
 			&compressed_size,
 			static_cast<int>(sizeof(compressed_size)),
 			file_handle_);
 
-		saved_chunk_size += ::FS_Write(
+		saved_chunk_size += JK_SGW(
 			rle_buffer_.data(),
 			compressed_size,
 			file_handle_);
 
 #ifdef JK2_MODE
-		saved_chunk_size += ::FS_Write(
+		saved_chunk_size += JK_SGW(
 			&magic_value,
 			static_cast<int>(sizeof(magic_value)),
 			file_handle_);
 #else
-		saved_chunk_size += ::FS_Write(
+		saved_chunk_size += JK_SGW(
 			&checksum,
 			static_cast<int>(sizeof(checksum)),
 			file_handle_);
@@ -547,30 +694,30 @@ bool SavedGame::write_chunk(
 	{
 		const uint32_t size = static_cast<uint32_t>(io_buffer_.size());
 
-		saved_chunk_size += ::FS_Write(
+		saved_chunk_size += JK_SGW(
 			&size,
 			static_cast<int>(sizeof(size)),
 			file_handle_);
 
 #ifdef JK2_MODE
-		saved_chunk_size += ::FS_Write(
+		saved_chunk_size += JK_SGW(
 			&checksum,
 			static_cast<int>(sizeof(checksum)),
 			file_handle_);
 #endif // JK2_MODE
 
-		saved_chunk_size += ::FS_Write(
+		saved_chunk_size += JK_SGW(
 			io_buffer_.data(),
 			size,
 			file_handle_);
 
 #ifdef JK2_MODE
-		saved_chunk_size += ::FS_Write(
+		saved_chunk_size += JK_SGW(
 			&magic_value,
 			static_cast<int>(sizeof(magic_value)),
 			file_handle_);
 #else
-		saved_chunk_size += ::FS_Write(
+		saved_chunk_size += JK_SGW(
 			&checksum,
 			static_cast<int>(sizeof(checksum)),
 			file_handle_);
@@ -817,6 +964,16 @@ void SavedGame::rename(
 	const std::string new_path = generate_path(
 		new_base_file_name);
 
+#ifdef __3DS__
+	if ( jkSgJobState == 1 && jkSgJobTmp == JK_SgArchPath( old_path ) )
+	{	/* M5B64 SAVEWRITE: the save just built: the writer writes it as
+		 * the old name and renames it, while the game plays on */
+		jkSgJobDst = JK_SgArchPath( new_path );
+		JK_SgStartJob();
+		return;
+	}
+	JK_SaveWriterWait();
+#endif
 	const int rename_result = ::FS_MoveUserGenFile(
 		old_path.c_str(),
 		new_path.c_str());
@@ -836,6 +993,14 @@ void SavedGame::remove(
 	const std::string path = generate_path(
 		base_file_name);
 
+#ifdef __3DS__
+	if ( jkSgJobState == 1 && jkSgJobTmp == JK_SgArchPath( path ) )
+	{	/* M5B64 SAVEWRITE: a save that failed is wiped before it was written */
+		jkSgJobState = 0;
+		std::vector<uint8_t>().swap( jkSgJobBuf );
+	}
+	JK_SaveWriterWait();
+#endif
 	::FS_DeleteUserGenFile(
 		path.c_str());
 }
