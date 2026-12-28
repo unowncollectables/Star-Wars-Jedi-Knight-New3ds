@@ -15,6 +15,8 @@
 #include <3ds.h>
 #include <stdlib.h>
 #include <string.h>
+#include <malloc.h>
+#include <stdint.h>
 
 extern "C" {
 
@@ -56,7 +58,10 @@ int JK_SdWriteParts(const char *path, const void *const *parts, const unsigned *
 	 * the file go out together through a 512 KB buffer; if there is no
 	 * memory for it, each part is written on its own as before. */
 	const unsigned kBatch = 512 * 1024;
-	unsigned char *batch = (count > 1) ? (unsigned char *)malloc(kBatch) : NULL;
+	/* M5B64 SNDALIGN: the batch is 64-byte aligned, and a big part whose
+	 * memory or file offset is not 4-byte aligned goes through it in
+	 * 512 KB pieces instead of straight from its own memory */
+	unsigned char *batch = (count > 1) ? (unsigned char *)memalign(64, kBatch) : NULL;
 	unsigned bLen = 0, bOfs = 0;
 	for (int i = 0; i < count && ok; i++)
 	{
@@ -82,6 +87,18 @@ int JK_SdWriteParts(const char *path, const void *const *parts, const unsigned *
 			ok = R_SUCCEEDED(rc) && done == bLen;
 			bLen = 0;
 			if (!ok) break;
+		}
+		if (batch && ((((unsigned)(uintptr_t)parts[i]) | offsets[i]) & 3u))
+		{
+			for (unsigned o = 0; o < sizes[i] && ok; o += kBatch)
+			{
+				const unsigned len = (sizes[i] - o < kBatch) ? sizes[i] - o : kBatch;
+				memcpy(batch, (const unsigned char *)parts[i] + o, len);
+				u32 done = 0;
+				rc = FSFILE_Write(h, &done, offsets[i] + o, batch, len, 0);
+				ok = R_SUCCEEDED(rc) && done == len;
+			}
+			continue;
 		}
 		u32 done = 0;
 		rc = FSFILE_Write(h, &done, offsets[i], parts[i], sizes[i], 0);

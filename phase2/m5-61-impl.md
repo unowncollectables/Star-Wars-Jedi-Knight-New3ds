@@ -57,3 +57,51 @@ Base: M5B62. Early GPU start (r_jkEarlyKick) and second-core music (s_jkMusicAhe
 - OPTFLAGS: -fno-math-errno everywhere; tr_*/G2_* and the GL layer at -O3. Emulator frame 62.1 -> 59.5 ms; text +3%.
 - Logging for the console: G2TEX (one line per character shader with its texture's GPU state, for the missing enemy skins), FRONTSPLIT (front end per view), SAVEPARTS (each part of a full save; g_savegame.cpp vendored). Emulator full save at yavin1b start: 0.25 s (client+level locals 147 ms, entity fields 74 ms); console later saves 1.5-1.6 s, part unknown.
 - Emulator checks: yavin1b, yavin1, save, map change, load the save, two saber cultists, clean exit, no failed allocations.
+
+## M5B64 (63.0.4, title version 64516), Dec 28
+
+Built by build-m5-64.sh. CIA sha1 c0f493b1b82fb5712c04bfcc1e8ccc1058b295ce,
+.3dsx sha1 ab780d876cca05ced95ebb6cb2a11235fa94c477.
+
+What changed, each with how to turn it back:
+- SAVEWRITE (ojk_saved_game.cpp, files.cpp): a save is built in memory and
+  written by a background thread (core 1, one step below the game's
+  priority): delete the tmp file, write it, rename it over the save. A
+  later save, a load, a delete, an open of a save file or a listing of
+  saves/ waits for the write first; a failed write prints a red console
+  line and logs "M5B64 SAVEWRITE ... FAILED". Console M5B62: a save
+  hitched ~1.5 s, of which ~0.25 s is building it (SAVEPARTS) and the rest
+  the SD write at ~320 KB/s. Revert = the M5B63 ojk_saved_game.cpp.
+- SNDALIGN (snd_mem.cpp, jk_sdfile.cpp): sound cache entries start on
+  512-byte boundaries (zero gaps; every entry has its own offset, so old
+  packs stay valid) and the SD writer's batch is 64-byte aligned, with any
+  big part whose memory or file offset is not 4-byte aligned copied
+  through it. Console M5B62: the sound cache saved at 46-95 KB/s (yavin1:
+  7.4 MB in 100 s of a 155 s first load) while the texture cache, whose
+  entries are 4-byte aligned, saved 2 MB/s through the same writer; the
+  emulator writes the same sounds in 0.54 s, so the time is the card's.
+  Unaligned writes being the cause is a reasoned guess; the console log's
+  SNDPACK line will show it. Revert = the M5B63 snd_mem.cpp/jk_sdfile.cpp.
+- DEFIMG (tr_shade.cpp): the first draw of each shader with the
+  placeholder image logs shader, stages, model and lightmap.
+
+Decided against, with reasons:
+- Character lighting on the GPU: console M5B62 puts it at ~1-1.5 ms a
+  frame; it needs a second vertex program and format. Not done.
+- Second-core music (r_jkMusicAhead): decoding costs ~0.6 ms a frame on
+  the main core. Stays off.
+- Early GPU start (r_jkEarlyKick): the layer's queue count misses some
+  entries (citro3d copies inside a frame, the bottom-screen work), and a
+  full GX queue panics in libctru, which fits a freeze at map entry, but
+  nothing proves it was the M5B60 freeze. Stays off; only a console run
+  could show it safe.
+
+Emulator checks (Azahar, emulator numbers only):
+- No sound cache, map yavin1: 202 sounds (9.5 MB) saved in 539 ms, load
+  33.7 s, no failed allocations.
+- yavin1b: saves jk4 and jk5 back to back (written in 77-81 ms in the
+  background, 234-237 ms of building each), load jk4 read 434 sounds from
+  the aligned pack with 0 bad, clean exit.
+- From the main menu, load jk2: level reached, clean exit (M5B63).
+- Not settled without the console: enemy skins (M5B62's console log shows
+  every enemy texture built; its placeholder draws are 3-vertex sprites).

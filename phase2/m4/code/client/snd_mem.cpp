@@ -1206,9 +1206,9 @@ void JK_SndPackSave(const char *why)
 	if (jkSpReadOpen) { JK_SdClose(jkSpReadHandle); jkSpReadOpen = 0; }
 	const unsigned settings = JK_SpSettings();
 	char *names = (char *)malloc(jkSpPendCount * JK_SP_NAMELEN);
-	const void **parts = (const void **)malloc(jkSpPendCount * 2 * sizeof(void *));
-	unsigned *sizes = (unsigned *)malloc(jkSpPendCount * 2 * sizeof(unsigned));
-	unsigned *offs = (unsigned *)malloc(jkSpPendCount * 2 * sizeof(unsigned));
+	const void **parts = (const void **)malloc((jkSpPendCount * 3 + 1) * sizeof(void *));
+	unsigned *sizes = (unsigned *)malloc((jkSpPendCount * 3 + 1) * sizeof(unsigned));
+	unsigned *offs = (unsigned *)malloc((jkSpPendCount * 3 + 1) * sizeof(unsigned));
 	jkSpIdxEnt_t *ents = (jkSpIdxEnt_t *)malloc(jkSpPendCount * sizeof(jkSpIdxEnt_t));
 	if (!names || !parts || !sizes || !offs || !ents || !JK_SpIdxGrow(jkSpCount + jkSpPendCount))
 	{
@@ -1217,8 +1217,23 @@ void JK_SndPackSave(const char *why)
 		jkSpPendCount = 0;
 		return;
 	}
+	/* JK M5B64 SNDALIGN: every entry starts on a 512-byte boundary of the
+	 * file. Sounds are any number of samples long, so before this most
+	 * entries (and so most writes) started at an offset that was not even a
+	 * multiple of 4. On the console the sound pack saved at 46-95 KB/s
+	 * (yavin1: 7.4 MB in 100 s) while the texture pack, whose entries are
+	 * 4-byte aligned, saved at about 2 MB/s through the same writer; the
+	 * emulator writes the same 9.4 MB in 0.56 s, so the time is the card's.
+	 * The gaps are zeros nothing reads (each entry has its own offset), and
+	 * packs saved by earlier builds stay valid. */
+	static const unsigned char kSpZero[512] = { 0 };
 	const unsigned oldData = jkSpDataBytes;
 	unsigned n = 0, np = 0, fofs = jkSpDataBytes, skipped = 0;
+	if (fofs & 511u)
+	{
+		parts[np] = kSpZero; sizes[np] = 512u - (fofs & 511u); offs[np] = fofs; np++;
+		fofs += 512u - (fofs & 511u);
+	}
 	for (unsigned i = 0; i < jkSpPendCount; i++)
 	{
 		sfx_t *sfx = jkSpPend[i];
@@ -1245,6 +1260,11 @@ void JK_SndPackSave(const char *why)
 		ents[n].settings = settings;
 		n++;
 		fofs += JK_SP_NAMELEN + bytes;
+		if (fofs & 511u)
+		{
+			parts[np] = kSpZero; sizes[np] = 512u - (fofs & 511u); offs[np] = fofs; np++;
+			fofs += 512u - (fofs & 511u);
+		}
 	}
 	jkSpPendCount = 0;
 	int ok = 1;
