@@ -11,6 +11,13 @@
 #     yavin1b standing view: frame 62.1 -> 59.5 ms, world 17.4 -> 16.5,
 #     Ghoul2 16.4 -> 15.8, vertex fetch 10.0 -> 9.5; code +3%. Revert the
 #     two Makefile lines to undo.
+#   - WORLDCACHE: world faces and static models (misc_model_static) keep
+#     the GPU vertices fetched the first time they draw, in a 2 MB linear
+#     block; later frames add only indices. Frame-invariant one-pass
+#     shaders only; reset with each world load. r_jkWorldCache 0 = off.
+#     Emulator yavin1b world 16.2 -> 11.1 ms, frame 59.2 -> 53.2 ms.
+#   - FRONTSPLIT / SAVEPARTS: log the renderer front end's parts per view
+#     and each part of a full save (saves hitch ~1.5 s later in a level).
 #   - G2TEX: one log line per character shader with its texture's GPU state
 #     (enemy skins reported missing on the console).
 # M5B62 (63.0.2, title version 64514) = M5B61 (below) + (Dec 27):
@@ -238,7 +245,7 @@ grep -q 'M5B54 NOVSYNCWAIT' gl-layer/src/gl_core.c || { echo "gl_core.c lacks th
 grep -q 'M5B53 CLEARORDER' gl-layer/src/gl_core.c || { echo "gl_core.c lacks the M5B53 CLEARORDER fix"; exit 1; }
 grep -q 'M5B53 QUIETDIAG' $M4/code/qcommon/common.cpp || { echo "common.cpp lacks the M5B53 QUIETDIAG"; exit 1; }
 grep -q 'M5B53 PARKEXIT' $M4/source/main.cpp || { echo "main.cpp lacks the M5B53 PARKEXIT"; exit 1; }
-grep -q 'M5B63 OPTFLAGS' $M4/Makefile && grep -q 'M5B63 WORLDCACHE' m2/rd-vanilla/tr_surface.cpp && grep -q 'JK_WcReset' $M4/rd-vanilla/tr_bsp.cpp && grep -q 'O3 -fno-math-errno' gl-layer/Makefile && grep -q 'M5B63 MIPS' gl-layer/src/gl_texture.c && grep -q 'jkaEtc1EncodeLevelTiledFast' gl-layer/src/etc1_codec.c && grep -q 'jkaGLMipArm' $M4/platform3ds/client_boot.cpp && grep -q 'M5B63 G2TEX' m2/rd-vanilla/tr_ghoul2.cpp && grep -q 'M5B62 VRAMTEX' gl-layer/src/gl_texture.c && grep -q 'jkaGLVramArm' $M4/platform3ds/client_boot.cpp && grep -q 'M5B61 LAYOUT' $M4/platform3ds/sys_3ds_input.cpp && grep -q 'M5B61 AIM' $M4/platform3ds/sys_3ds_input.cpp && grep -q 'IN_JkPadTake' $M4/code/client/cl_input.cpp && [ ! -L $M4/code/client/cl_input.cpp ] || { echo "M5B61 LAYOUT/AIM/MOVE missing (cl_input.cpp must be the vendored copy)"; exit 1; }
+grep -q 'M5B63 OPTFLAGS' $M4/Makefile && grep -q 'M5B63 SAVEPARTS' $M4/code/game/g_savegame.cpp && [ ! -L $M4/code/game/g_savegame.cpp ] && grep -q 'M5B63 WORLDCACHE' m2/rd-vanilla/tr_surface.cpp && grep -q 'JK_WcReset' $M4/rd-vanilla/tr_bsp.cpp && grep -q 'O3 -fno-math-errno' gl-layer/Makefile && grep -q 'M5B63 MIPS' gl-layer/src/gl_texture.c && grep -q 'jkaEtc1EncodeLevelTiledFast' gl-layer/src/etc1_codec.c && grep -q 'jkaGLMipArm' $M4/platform3ds/client_boot.cpp && grep -q 'M5B63 G2TEX' m2/rd-vanilla/tr_ghoul2.cpp && grep -q 'M5B62 VRAMTEX' gl-layer/src/gl_texture.c && grep -q 'jkaGLVramArm' $M4/platform3ds/client_boot.cpp && grep -q 'M5B61 LAYOUT' $M4/platform3ds/sys_3ds_input.cpp && grep -q 'M5B61 AIM' $M4/platform3ds/sys_3ds_input.cpp && grep -q 'IN_JkPadTake' $M4/code/client/cl_input.cpp && [ ! -L $M4/code/client/cl_input.cpp ] || { echo "M5B61 LAYOUT/AIM/MOVE missing (cl_input.cpp must be the vendored copy)"; exit 1; }
 grep -q 'M5B52 SCENECENSUS' m2/rd-vanilla/tr_shade.cpp || { echo "tr_shade.cpp lacks the M5B52 SCENECENSUS"; exit 1; }
 grep -q 'M5B55 STATICMERGE' m2/rd-vanilla/tr_backend.cpp && grep -q 'M5B55 STATICMERGE' m2/rd-vanilla/tr_surface.cpp && grep -q 'M5B55 STATICMERGE' m2/rd-vanilla/tr_main.cpp && grep -q 'jkStaticLit' m2/rd-vanilla/tr_shade.cpp || { echo "rd-vanilla lacks the M5B55 STATICMERGE"; exit 1; }
 grep -q 'JK_ShaderSpriteMergeOK' m2/rd-vanilla/tr_backend.cpp && grep -q 'jkSpriteState' m2/rd-vanilla/tr_local.h || { echo "rd-vanilla lacks the M5B55 SPRITEMERGE"; exit 1; }
