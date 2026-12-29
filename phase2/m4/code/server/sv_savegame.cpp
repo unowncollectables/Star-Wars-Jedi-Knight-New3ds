@@ -746,12 +746,69 @@ static time_t SG_GetTime ( unsigned int timestamp )
 // Test to see if the given file name is in the save game directory
 // then grab the comment if it's there
 //
+#ifdef __3DS__
+/* JK M5B66 SAVELIST: the save and load menus read the description, time
+ * and map of every save each time they open (open the file, three chunk
+ * reads): with ~40 saves that was the 0.8-1.4 s pause opening the save
+ * menu on the console (M5B65 log, f=110243 and f=110391). What a save
+ * gave is kept for the session and handed back as read; any save
+ * written, renamed or deleted in game clears the whole list (ojk
+ * SavedGame create/rename/remove). */
+static int SG_GetSaveGameComment_Read(const char* psPathlessBaseName, char* sComment, char* sMapName);
+struct JkSgcEnt { char name[MAX_QPATH]; int ret; int cSet, mSet; char comment[iSG_COMMENT_SIZE]; char map[iSG_MAPCMD_SIZE]; };
+static JkSgcEnt *jkSgc = NULL;
+static int jkSgcCount = 0;
+static unsigned jkSgcHits = 0, jkSgcReads = 0;
+void JK_SgCommentCacheClear(void) { jkSgcCount = 0; }
+int SG_GetSaveGameComment(
+	const char* psPathlessBaseName,
+	char* sComment,
+	char* sMapName)
+{
+	for (int i = 0; i < jkSgcCount; i++)
+	{
+		const JkSgcEnt *e = &jkSgc[i];
+		if (Q_stricmp(e->name, psPathlessBaseName)) continue;
+		if (sComment && e->cSet) memcpy(sComment, e->comment, iSG_COMMENT_SIZE);
+		if (sMapName && e->mSet) memcpy(sMapName, e->map, iSG_MAPCMD_SIZE);
+		jkSgcHits++;
+		return e->ret;
+	}
+	char c[iSG_COMMENT_SIZE], m[iSG_MAPCMD_SIZE];
+	memset(c, 0xA5, sizeof(c)); memset(m, 0xA5, sizeof(m));
+	const int ret = SG_GetSaveGameComment_Read(psPathlessBaseName, c, m);
+	jkSgcReads++;
+	int cSet = 0, mSet = 0;
+	for (size_t k = 0; k < sizeof(c) && !cSet; k++) cSet = (unsigned char)c[k] != 0xA5;
+	for (size_t k = 0; k < sizeof(m) && !mSet; k++) mSet = (unsigned char)m[k] != 0xA5;
+	if (sComment && cSet) memcpy(sComment, c, iSG_COMMENT_SIZE);
+	if (sMapName && mSet) memcpy(sMapName, m, iSG_MAPCMD_SIZE);
+	if (!jkSgc) jkSgc = (JkSgcEnt *)malloc(128 * sizeof(JkSgcEnt));
+	if (jkSgc && jkSgcCount < 128 && strlen(psPathlessBaseName) < MAX_QPATH)
+	{
+		JkSgcEnt *e = &jkSgc[jkSgcCount++];
+		Q_strncpyz(e->name, psPathlessBaseName, sizeof(e->name));
+		e->ret = ret; e->cSet = cSet; e->mSet = mSet;
+		memcpy(e->comment, c, sizeof(c)); memcpy(e->map, m, sizeof(m));
+	}
+	if (((jkSgcHits + jkSgcReads) % 64) == 0)
+		Com_Printf("M5B66 SAVELIST save descriptions: %u from memory, %u read from the card\n", jkSgcHits, jkSgcReads);
+	return ret;
+}
+static int SG_GetSaveGameComment_Read(
+	const char* psPathlessBaseName,
+	char* sComment,
+	char* sMapName)
+{
+	int ret = 0;
+#else
 int SG_GetSaveGameComment(
 	const char* psPathlessBaseName,
 	char* sComment,
 	char* sMapName)
 {
 	int ret = 0;
+#endif
 
 	ojk::SavedGame& saved_game = ojk::SavedGame::get_instance();
 

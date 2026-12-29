@@ -813,6 +813,17 @@ static unsigned char *convertPixels(GLsizei w, GLsizei h, GLenum format, GLenum 
          * smear), G<->B swapped, A=red channel (per-texel alpha
          * speckle). Emit the reversed order. The RGB565 branch below
          * is unaffected (PICA RGB565 bit layout matches GL 565). */
+        if (srcBpp == 4)
+        {	/* M5B66 SWIZFAST: [R,G,B,A] -> [A,B,G,R] is a byte reverse of each texel */
+            for (i = 0; i < n; i++)
+            {
+                uint32_t v;
+                memcpy(&v, src + i * 4, 4);
+                v = __builtin_bswap32(v);
+                memcpy(dst + i * 4, &v, 4);
+            }
+        }
+        else
         for (i = 0; i < n; i++)
         {
             dst[i*4+0] = (srcBpp == 4) ? src[i*4+3] : 255; /* A */
@@ -892,8 +903,57 @@ static unsigned mortonIndex(unsigned x, unsigned y)
            ((y & 2) << 2) | ((x & 4) << 2) | ((y & 4) << 3);
 }
 
+/* M5B66 SWIZFAST: the same tiling as swizzleLevel below, with the row flip
+ * folded in (source row h-1-r when flip is set, so no flipped copy of the
+ * level is made first) and whole 4- or 2-byte texels moved through a
+ * 64-entry table instead of a memcpy and an index computation per texel.
+ * Every byte lands where swizzleLevel(flipped copy) put it. The bottom
+ * panel's 512x256 re-upload was ~43 ms in the emulator (25 ms of each
+ * redraw on the console), nearly all of it here. */
+static unsigned char jkaMortonTab[64];
+unsigned jkaTexSubTilesDirty = 0;	/* M5B66 SWIZFAST */
+static GLuint jkaLiveRectTex = 0;
+static int jkaLiveRectW = 0, jkaLiveRectH = 0;
+/* M5B66 SWIZFAST: the caller promises that whole-texture updates of this
+ * texture change only caller-order texels in [0,w) x [0,h); everything
+ * else stays as first uploaded */
+void jkaGLTexSetLiveRect(GLuint name, int w, int h) { jkaLiveRectTex = name; jkaLiveRectW = w; jkaLiveRectH = h; }
+static int jkaMortonTabReady = 0;
+static unsigned mortonIndex(unsigned x, unsigned y);
+static void swizzleLevelFlip(unsigned char *dst, const unsigned char *src, int w, int h, int bpp, int flip)
+{
+    int tx, ty, x, y;
+    if (!jkaMortonTabReady)
+    {
+        for (y = 0; y < 8; y++) for (x = 0; x < 8; x++) jkaMortonTab[y * 8 + x] = (unsigned char)mortonIndex((unsigned)x, (unsigned)y);
+        jkaMortonTabReady = 1;
+    }
+    for (ty = 0; ty < h / 8; ty++)
+        for (tx = 0; tx < w / 8; tx++)
+        {
+            unsigned char *tile = dst + ((size_t)(ty * (w / 8) + tx) * 64) * bpp;
+            for (y = 0; y < 8; y++)
+            {
+                const int sy = flip ? (h - 1 - (ty * 8 + y)) : (ty * 8 + y);
+                const unsigned char *srow = src + ((size_t)sy * w + (size_t)tx * 8) * bpp;
+                const unsigned char *mt = jkaMortonTab + y * 8;
+                if (bpp == 4)
+                {
+                    uint32_t v;
+                    for (x = 0; x < 8; x++) { memcpy(&v, srow + x * 4, 4); memcpy(tile + (size_t)mt[x] * 4, &v, 4); }
+                }
+                else if (bpp == 2)
+                {
+                    uint16_t v;
+                    for (x = 0; x < 8; x++) { memcpy(&v, srow + x * 2, 2); memcpy(tile + (size_t)mt[x] * 2, &v, 2); }
+                }
+                else
+                    for (x = 0; x < 8; x++) memcpy(tile + (size_t)mt[x] * bpp, srow + (size_t)x * bpp, bpp);
+            }
+        }
+}
 /* Swizzle one linear level into PICA tiled layout at dst. w,h multiples of 8. */
-static void swizzleLevel(unsigned char *dst, const unsigned char *src, int w, int h, int bpp)
+static void __attribute__((unused)) swizzleLevel(unsigned char *dst, const unsigned char *src, int w, int h, int bpp)
 {
     int tx, ty, x, y;
     for (ty = 0; ty < h / 8; ty++)
@@ -977,6 +1037,16 @@ static int uploadStagedLevel(JkaTex *t, int level, const unsigned char *src, int
     if (!tex) return 0;
     stage = stageAcquire(bytes, jkaPtrIsVRAM(tex->data), &stageFromPool);
     if (!stage) { jkaSetError(GL_OUT_OF_MEMORY); jkaGL_Log("jkaGL: texture %u level %d: staging alloc failed (%u bytes) — level NOT uploaded; texture remains bound with this level's content missing (bound-empty level)", t->name, level, (unsigned)bytes); return 0; }
+    if (w >= 8 && h >= 8)
+    {	/* M5B66 SWIZFAST: flip folded into the tiling */
+#if JKA_GL_FLIP_UPLOAD_ROWS
+        swizzleLevelFlip(stage, src, w, h, t->bpp, 1);
+#else
+        swizzleLevelFlip(stage, src, w, h, t->bpp, 0);
+#endif
+    }
+    else
+    {
 #if JKA_GL_FLIP_UPLOAD_ROWS
     if (h > 1 && bytes)
     {
@@ -991,12 +1061,10 @@ static int uploadStagedLevel(JkaTex *t, int level, const unsigned char *src, int
         }
     }
 #endif
-    if (w >= 8 && h >= 8)
-        swizzleLevel(stage, eff, w, h, t->bpp);
-    else
         memcpy(stage, eff, bytes); /* sub-tile level: raw copy, see status doc */
+    }
     free(flipped);
-    if (level < 9) { t->lvlFnv[level] = texFnv1a(stage, bytes); t->lvlBytes[level] = bytes; } /* Build 15 TEXLIVE record */
+    if (level < 9) { t->lvlFnv[level] = t->mipmapped ? texFnv1a(stage, bytes) : 0; t->lvlBytes[level] = bytes; } /* Build 15 TEXLIVE record (M5B66: hashed only where TEXLIVE reads it, mipmapped textures) */
     if (level == 0 && jkaCapArmed) jkaCapNoteLevel0(t->name, stage, bytes); /* JK M5B43 TEXCACHE */
     /* M4-7: the M4-6 sentinel staged-bytes capture that hooked here
      * is deleted with the sentinel section. */
@@ -2432,10 +2500,22 @@ void jkaGLDebugSetTexSubFreeze(int on)
 }
 unsigned jkaGLDebugTexSubFrozen(void) { return jkaGlTexSubFrozen; }
 
+unsigned long long jkaTexSubWaitTicks = 0, jkaTexSubTicks = 0;	/* M5B66: TexSub time, and the part spent waiting for the GPU */
+static void jkaGLTexSubImage2D_Body(GLenum target, GLint level, GLint xoffset, GLint yoffset,
+                        GLsizei width, GLsizei height, GLenum format, GLenum type, const GLvoid *pixels);
 void jkaGLTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
                         GLsizei width, GLsizei height, GLenum format, GLenum type, const GLvoid *pixels)
 {
+    const u64 t0 = svcGetSystemTick();
     jkaBackend_EnsureFrame(); /* M5B54 LATEBEGIN: GPU done with the last frame before texture memory changes */
+    const u64 t1 = svcGetSystemTick();
+    jkaGLTexSubImage2D_Body(target, level, xoffset, yoffset, width, height, format, type, pixels);
+    jkaTexSubWaitTicks += t1 - t0;
+    jkaTexSubTicks += svcGetSystemTick() - t0;
+}
+static void jkaGLTexSubImage2D_Body(GLenum target, GLint level, GLint xoffset, GLint yoffset,
+                        GLsizei width, GLsizei height, GLenum format, GLenum type, const GLvoid *pixels)
+{
     JkaTex *t;
     unsigned char *conv;
     int bpp = 4, is565 = 0, y;
@@ -2519,6 +2599,73 @@ void jkaGLTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset
                      (int)xoffset, (int)yoffset, (int)width, (int)height, t->name, t->w, t->h);
         return;
     }
+#ifdef JKA_HAVE_C3D
+    /* M5B66 SWIZFAST, RGBA bytes: the changed-tile update below, with each
+     * texel converted while it is compared (convertPixels' byte reverse,
+     * and pack16 for a packed texture), one loop per texel format, and only
+     * inside the caller's live area. */
+    if (format == GL_RGBA && type == GL_UNSIGNED_BYTE && t->name == jkaLiveRectTex && jkaLiveRectW > 0 && jkaLiveRectH > 0 &&
+        ((t->bpp == 4 && !t->packed16 && !t->gpuFmt565) || (t->bpp == 2 && t->packed16)) &&
+        xoffset == 0 && yoffset == 0 && width == t->w && height == t->h && !t->etc && !t->mipmapped &&
+        t->allocLevels <= 1 && t->w >= 8 && t->h >= 8 && !(t->w & 7) && !(t->h & 7) &&
+        t->c3dTex && ((C3D_Tex*)t->c3dTex)->data && !jkaPtrIsVRAM(((C3D_Tex*)t->c3dTex)->data))
+    {
+        C3D_Tex *ct = (C3D_Tex*)t->c3dTex;
+        unsigned char *texData = (unsigned char*)ct->data;
+        const unsigned char *srcB = (const unsigned char*)pixels;
+        const int W = t->w, H = t->h;
+        const int mode = t->bpp == 4 ? 99 : (t->gpuFmtRgba4 ? JKA_PACK_RGBA4 : (t->gpuFmt5551 ? JKA_PACK_5551 : JKA_PACK_565));
+        unsigned dirty = 0;
+        int tx, ty, yy, xx;
+        if (!jkaMortonTabReady)
+        {
+            for (yy = 0; yy < 8; yy++) for (xx = 0; xx < 8; xx++) jkaMortonTab[yy * 8 + xx] = (unsigned char)mortonIndex((unsigned)xx, (unsigned)yy);
+            jkaMortonTabReady = 1;
+        }
+#if JKA_GL_FLIP_UPLOAD_ROWS
+#define JKA_SF_SY(ty_, yy_) (H - 1 - ((ty_) * 8 + (yy_)))
+#else
+#define JKA_SF_SY(ty_, yy_) ((ty_) * 8 + (yy_))
+#endif
+#define JKA_SF_LOOP(T, CONV) \
+        for (ty = 0; ty < H / 8; ty++) { \
+            if (JKA_SF_SY(ty, 7) >= jkaLiveRectH && JKA_SF_SY(ty, 0) >= jkaLiveRectH) continue; \
+            for (tx = 0; tx < W / 8 && tx * 8 < jkaLiveRectW; tx++) { \
+                T v8[8][8]; int same = 1; \
+                for (yy = 0; yy < 8; yy++) { \
+                    const unsigned char *sp = srcB + ((size_t)JKA_SF_SY(ty, yy) * W + (size_t)tx * 8) * 4; \
+                    const T *cp = (const T*)(t->cpuCopy + ((size_t)JKA_SF_SY(ty, yy) * W + (size_t)tx * 8) * sizeof(T)); \
+                    for (xx = 0; xx < 8; xx++) { const unsigned char *p = sp + xx * 4; const unsigned r_ = p[0], g_ = p[1], b_ = p[2], a_ = p[3]; \
+                        v8[yy][xx] = (T)(CONV); } \
+                    if (same && memcmp(v8[yy], cp, sizeof(v8[yy]))) same = 0; \
+                } \
+                if (same) continue; \
+                dirty++; \
+                T *tile = (T*)(texData + ((size_t)(ty * (W / 8) + tx) * 64) * sizeof(T)); \
+                for (yy = 0; yy < 8; yy++) { \
+                    memcpy(t->cpuCopy + ((size_t)JKA_SF_SY(ty, yy) * W + (size_t)tx * 8) * sizeof(T), v8[yy], sizeof(v8[yy])); \
+                    const unsigned char *mt = jkaMortonTab + yy * 8; \
+                    for (xx = 0; xx < 8; xx++) tile[mt[xx]] = v8[yy][xx]; \
+                } \
+            } \
+        }
+        if (mode == 99)
+            JKA_SF_LOOP(uint32_t, (uint32_t)a_ | ((uint32_t)b_ << 8) | ((uint32_t)g_ << 16) | ((uint32_t)r_ << 24))
+        else if (mode == JKA_PACK_RGBA4)
+            JKA_SF_LOOP(uint16_t, ((r_ >> 4) << 12) | ((g_ >> 4) << 8) | ((b_ >> 4) << 4) | (a_ >> 4))
+        else if (mode == JKA_PACK_5551)
+            JKA_SF_LOOP(uint16_t, ((r_ >> 3) << 11) | ((g_ >> 3) << 6) | ((b_ >> 3) << 1) | (a_ >= 128 ? 1 : 0))
+        else
+            JKA_SF_LOOP(uint16_t, ((r_ >> 3) << 11) | ((g_ >> 2) << 5) | (b_ >> 3))
+#undef JKA_SF_LOOP
+#undef JKA_SF_SY
+        if (dirty) { GSPGPU_FlushDataCache(texData, (u32)((size_t)W * H * t->bpp)); C3D_TexFlush(ct); }
+        jkaTexSubTilesDirty += dirty;
+        jkaGlTexSubApplied++;
+        if (jkaPanelTexName && t->name == jkaPanelTexName) jkaPanelSubCount++;
+        return;
+    }
+#endif
     conv = convertPixels(width, height, format, type, pixels, &bpp, &is565, t->name);
     if (!conv) { jkaGlTexSubDropped++; return; }
     /* JK M5B22 PACK16: a packed texture takes its sub-rects packed the
@@ -2541,6 +2688,78 @@ void jkaGLTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset
         JKA_LOG_ONCE("jkaGL: TexSubImage2D format differs from texture %u level 0; dropped (counted)", t->name);
         return;
     }
+#ifdef JKA_HAVE_C3D
+    /* M5B66 SWIZFAST: a whole-level sub of an uncompressed single-level
+     * texture in linear memory (the bottom panel, the video texture)
+     * re-tiles only the 8x8 tiles whose texels changed, straight into the
+     * texture, instead of re-staging the whole level: the panel redraw
+     * changes a few bars and numbers of a 512x256 texture. Each tile that
+     * differs from the retained copy is copied into it and re-tiled from it
+     * exactly as the full upload would (row flip included); tiles that are
+     * equal already hold those bytes. */
+    if (xoffset == 0 && yoffset == 0 && width == t->w && height == t->h && !t->etc && !t->mipmapped &&
+        t->allocLevels <= 1 && t->w >= 8 && t->h >= 8 && !(t->w & 7) && !(t->h & 7) && (t->bpp == 4 || t->bpp == 2) &&
+        t->c3dTex && ((C3D_Tex*)t->c3dTex)->data && !jkaPtrIsVRAM(((C3D_Tex*)t->c3dTex)->data))
+    {
+        C3D_Tex *ct = (C3D_Tex*)t->c3dTex;
+        unsigned char *texData = (unsigned char*)ct->data;
+        const int bppT = t->bpp, W = t->w, H = t->h;
+        const size_t rowB = (size_t)W * bppT;
+        unsigned dirty = 0;
+        int tx, ty, yy, xx;
+        if (!jkaMortonTabReady)
+        {
+            for (yy = 0; yy < 8; yy++) for (xx = 0; xx < 8; xx++) jkaMortonTab[yy * 8 + xx] = (unsigned char)mortonIndex((unsigned)xx, (unsigned)yy);
+            jkaMortonTabReady = 1;
+        }
+        /* the caller may say only a top-left part of the texture ever
+         * changes (the panel: 320x240 of 512x256); tiles wholly outside it
+         * are not compared (jkaGLTexSetLiveRect) */
+        const int liveW = (t->name == jkaLiveRectTex && jkaLiveRectW > 0) ? jkaLiveRectW : W;
+        const int liveH = (t->name == jkaLiveRectTex && jkaLiveRectH > 0) ? jkaLiveRectH : H;
+        for (ty = 0; ty < H / 8; ty++)
+            for (tx = 0; tx < W / 8; tx++)
+            {
+                int same = 1;
+                if (tx * 8 >= liveW) continue;
+#if JKA_GL_FLIP_UPLOAD_ROWS
+                if (H - 1 - (ty * 8 + 7) >= liveH) continue;	/* lowest caller row in this tile */
+#else
+                if (ty * 8 >= liveH) continue;
+#endif
+                for (yy = 0; yy < 8 && same; yy++)
+                {
+#if JKA_GL_FLIP_UPLOAD_ROWS
+                    const int sy = H - 1 - (ty * 8 + yy);
+#else
+                    const int sy = ty * 8 + yy;
+#endif
+                    same = !memcmp(t->cpuCopy + (size_t)sy * rowB + (size_t)tx * 8 * bppT, conv + (size_t)sy * rowB + (size_t)tx * 8 * bppT, (size_t)8 * bppT);
+                }
+                if (same) continue;
+                dirty++;
+                unsigned char *tile = texData + ((size_t)(ty * (W / 8) + tx) * 64) * bppT;
+                for (yy = 0; yy < 8; yy++)
+                {
+#if JKA_GL_FLIP_UPLOAD_ROWS
+                    const int sy = H - 1 - (ty * 8 + yy);
+#else
+                    const int sy = ty * 8 + yy;
+#endif
+                    unsigned char *crow = t->cpuCopy + (size_t)sy * rowB + (size_t)tx * 8 * bppT;
+                    memcpy(crow, conv + (size_t)sy * rowB + (size_t)tx * 8 * bppT, (size_t)8 * bppT);
+                    const unsigned char *mt = jkaMortonTab + yy * 8;
+                    for (xx = 0; xx < 8; xx++) memcpy(tile + (size_t)mt[xx] * bppT, crow + (size_t)xx * bppT, bppT);
+                }
+            }
+        free(conv);
+        if (dirty) { GSPGPU_FlushDataCache(texData, (u32)(rowB * H)); C3D_TexFlush(ct); }
+        jkaTexSubTilesDirty += dirty;
+        jkaGlTexSubApplied++;
+        if (jkaPanelTexName && t->name == jkaPanelTexName) jkaPanelSubCount++;
+        return;
+    }
+#endif
     /* Merge the rect into the retained CPU copy (caller order). */
     for (y = 0; y < height; y++)
         memcpy(t->cpuCopy + ((size_t)(yoffset + y) * (size_t)t->w + (size_t)xoffset) * (size_t)t->bpp,

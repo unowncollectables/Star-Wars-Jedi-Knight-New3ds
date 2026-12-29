@@ -50,6 +50,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
 #include <math.h>
 
 #include "../source/harness_log.h"
@@ -282,9 +283,28 @@ static RGB Lerp(RGB a, RGB b, float t) {
 	o.b = (unsigned char)(a.b + (b.b - a.b) * t);
 	return o;
 }
+static int s_btmSlowFill = 0;
 static void FillRect(int x0, int y0, int x1, int y1, RGB c) {
-	for (int y = y0; y < y1; y++)
-		for (int x = x0; x < x1; x++) PutPx(x, y, c);
+	/* M5B66 BTMFAST: clipped once, then whole 32-bit pixels a row at a
+	 * time (was a bounds-checked byte-by-byte PutPx per pixel); the same
+	 * bytes land in the surface. */
+	if (s_btmSlowFill) {	/* test-only (jk_btmBench 2): the old per-pixel fill, to time against */
+		for (int y = y0; y < y1; y++)
+			for (int x = x0; x < x1; x++) PutPx(x, y, c);
+		return;
+	}
+	if (x0 < 0) x0 = 0;
+	if (y0 < 0) y0 = 0;
+	if (x1 > PANEL_W) x1 = PANEL_W;
+	if (y1 > PANEL_H) y1 = PANEL_H;
+	if (x0 >= x1 || y0 >= y1) return;
+	unsigned char px[4] = { c.r, c.g, c.b, 0xFF };
+	uint32_t v;
+	memcpy(&v, px, 4);
+	for (int y = y0; y < y1; y++) {
+		uint32_t *row = (uint32_t *)(s_surface + ((size_t)y * TEX_W + (size_t)x0) * 4);
+		for (int n = x1 - x0; n > 0; n--) *row++ = v;
+	}
 }
 static void StrokeRoundRect(int x0, int y0, int x1, int y1, int rad, RGB c) {
 	/* 1px outline: straight runs + quarter arcs (generated shape). */
@@ -430,7 +450,11 @@ static int s_holdHit = -1, s_holdFired = 0;	/* a hold button being pressed */
 static unsigned long long s_holdStart = 0;
 static int s_flashHit = -1;			/* last tapped cell, lit briefly */
 static unsigned long long s_flashUntil = 0;
-static unsigned long long s_btmTicks = 0;	/* compose + upload, in game */
+static unsigned long long s_btmTicks = 0;
+static unsigned long long s_btmComposeTicks = 0;	/* M5B66 BTMFAST */
+static unsigned long long s_btmStateTicks = 0, s_btmUpTicks = 0, s_btmQuadTicks = 0;
+extern "C" unsigned long long jkaTexSubWaitTicks, jkaTexSubTicks;
+extern "C" unsigned jkaTexSubTilesDirty;	/* compose + upload, in game */
 static unsigned s_btmRedraws = 0;
 #define BI_HOLD_MS 700
 
@@ -592,6 +616,12 @@ static unsigned BtmInfoSig(const JkBtmInfo *b) {
  * or a button's press or hold is showing. */
 static void BtmInGamePoll(void) {
 	if (M4_CLSState() != 7 /* CA_ACTIVE */) return;
+	{	/* M5B66 BTMFAST test-only: jk_btmBench 1 redraws the panel every frame, so BTMCOST times it */
+		extern int Cvar_VariableIntegerValue(const char *var_name);
+		const int jkBench = Cvar_VariableIntegerValue("jk_btmBench");
+		s_btmSlowFill = (jkBench == 2);
+		if (jkBench) { s_biLastCompose = 0; JK_CgBtmInfo(&s_bi); s_biSig = BtmInfoSig(&s_bi); MarkDirty(); return; }
+	}
 	JkBtmInfo bi;
 	JK_CgBtmInfo(&bi);
 	const unsigned sig = BtmInfoSig(&bi);
@@ -781,7 +811,7 @@ extern "C" void JKBtm_Init(void) {
 	 * layer so TEXSUBCHK witnesses its transfers across the
 	 * load and cinematic windows, not only through creation
 	 * (hardware-verdict-m5b29.md section 6). */
-	jkaGLDebugSetPanelTex(s_tex);
+	jkaGLDebugSetPanelTex(s_tex); jkaGLTexSetLiveRect(s_tex, PANEL_W, PANEL_H);	/* M5B66 SWIZFAST */
 	s_state = JKBTM_BOOT;
 	s_statusFresh = 0;
 	MarkDirty();
@@ -972,6 +1002,8 @@ extern "C" void JKBtm_DrawIntoFrame(void) {
 		return;
 	const unsigned long long jkBtmT0 = svcGetSystemTick();	/* M5B61 BTMCOST */
 	if (s_dirty) Compose();
+	const unsigned long long jkBtmT1 = svcGetSystemTick();	/* M5B66 BTMFAST: compose vs upload */
+	unsigned long long jkBtmT2 = 0, jkBtmT3 = 0;
 	/* transfer: upload the cached surface, draw ONE textured quad.
 	 * The layer has already selected the bottom target; we restore
 	 * the GL state we borrowed, loadscreen-style. */
@@ -985,6 +1017,7 @@ extern "C" void JKBtm_DrawIntoFrame(void) {
 	jkaGLActiveTextureARB(GL_TEXTURE0_ARB);
 	jkaGLEnable(GL_TEXTURE_2D);
 	jkaGLBindTexture(GL_TEXTURE_2D, s_tex);
+	jkBtmT2 = svcGetSystemTick();
 	/* JK M5B31 LANE8: LOADING-entry texture rebuild (see
 	 * s_texRebuild). Delete first — the freed 512 KB funds the
 	 * re-creation — then re-gen, re-apply the panel's params
@@ -1005,7 +1038,7 @@ extern "C" void JKBtm_DrawIntoFrame(void) {
 		jkaGLTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 		jkaGLTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
 		jkaGLTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-		jkaGLDebugSetPanelTex(s_tex);
+		jkaGLDebugSetPanelTex(s_tex); jkaGLTexSetLiveRect(s_tex, PANEL_W, PANEL_H);	/* M5B66 SWIZFAST */
 		s_texUploaded = 0;
 		HLog("JKBTM panel tex rebuilt at LOADING (old=%u new=%u) - storage re-allocated in the load allocator epoch (M5B31 LANE8)",
 			 oldTex, s_tex);
@@ -1070,6 +1103,7 @@ extern "C" void JKBtm_DrawIntoFrame(void) {
 			s_panelFullUps++;
 		}
 	}
+	jkBtmT3 = svcGetSystemTick();
 	jkaGLMatrixMode(GL_PROJECTION);
 	jkaGLPushMatrix();
 	jkaGLLoadIdentity();
@@ -1112,10 +1146,14 @@ extern "C" void JKBtm_DrawIntoFrame(void) {
 	s_transfers++;
 	if (s_state == JKBTM_INGAME) {	/* M5B61 BTMCOST: what the panel costs in play */
 		s_btmTicks += svcGetSystemTick() - jkBtmT0;
+		s_btmComposeTicks += jkBtmT1 - jkBtmT0;
+		s_btmStateTicks += jkBtmT2 - jkBtmT1; s_btmUpTicks += jkBtmT3 - jkBtmT2; s_btmQuadTicks += svcGetSystemTick() - jkBtmT3;
 		if (++s_btmRedraws % 20 == 0)
-			HLog("M5B61 BTMCOST %u in-game redraws, %.2f ms each (draw + upload); icons loaded=%u missing=%u in %.0f ms",
-				 s_btmRedraws, (double)s_btmTicks / 268111.856 / s_btmRedraws, s_iconLoads, s_iconFails,
-				 (double)s_iconTicks / 268111.856);
+		{
+			HLog("M5B61 BTMCOST %u in-game redraws, %.2f ms each (draw + upload; M5B66: drawing %.2f, state %.2f, texture %.2f, quad %.2f; tiles changed %.1f); icons loaded=%u missing=%u in %.0f ms",
+				 s_btmRedraws, (double)s_btmTicks / 268111.856 / s_btmRedraws, (double)s_btmComposeTicks / 268111.856 / s_btmRedraws,
+				 (double)s_btmStateTicks / 268111.856 / s_btmRedraws, (double)s_btmUpTicks / 268111.856 / s_btmRedraws, (double)s_btmQuadTicks / 268111.856 / s_btmRedraws, (double)jkaTexSubTilesDirty / s_btmRedraws,
+				 s_iconLoads, s_iconFails, (double)s_iconTicks / 268111.856); }
 	}
 }
 

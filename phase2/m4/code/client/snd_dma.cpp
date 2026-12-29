@@ -2787,6 +2787,7 @@ Called once each time through the main loop
  * [1] channel scan + begin painting, [2] mixing (incl. MP3-kept voices
  * decoded as they play), [3] submit to the DSP, [4] lip sync. */
 static unsigned long long jkSndSplit[5] = { 0 };
+unsigned jkSndRingSilenced = 0;	/* M5B66 SNDRING */
 static int jkSndSplitFrames = 0;
 
 static void S_JkSndSplitFrame( void )
@@ -2804,6 +2805,12 @@ static void S_JkSndSplitFrame( void )
 			   jkMusWorkerTicks / tpm / f, jkMusWorkerFrames, jkMusWorkerBusy, jkMusSkinOverlap,
 			   s_jkMusicAhead ? s_jkMusicAhead->integer : -1, JK_MusAheadUp(),
 			   jkMp3LockWaitTicks / tpm / f, jkMp3LockWaits);
+	{	/* M5B66 SNDROOM / SNDRING */
+		extern unsigned jkSndRoomKept;
+		Com_Printf("M5B66 SNDROOM sound data %.1f MB, loads past the cap that kept every older sound: %u; SNDRING silence filled ahead after long frames: %u\n",
+				   (Z_MemSize(TAG_SND_RAWDATA) + Z_MemSize(TAG_SND_MP3STREAMHDR)) / 1048576.0, jkSndRoomKept, jkSndRingSilenced);
+		jkSndRoomKept = 0; jkSndRingSilenced = 0;
+	}
 	for (int i = 0; i < 5; i++) jkSndSplit[i] = 0;
 	jkSndSplitFrames = 0;
 	JK_Mp3Lock();	/* the worker adds to its counters under the lock */
@@ -3210,6 +3217,27 @@ void S_Update_(void) {
 #endif
 		S_PaintChannels (endtime);
 #ifdef __3DS__
+		{	/* M5B66 SNDRING: silence the rest of the ring past what was just
+			 * painted, so a frame longer than the mix-ahead plays silence, not
+			 * sound painted a whole ring ago; count the times the play position
+			 * had passed the last painted sample (a gap was heard). */
+			static unsigned jkLastEnd = 0;
+			if (jkLastEnd && (unsigned)s_soundtime > jkLastEnd && (unsigned)s_soundtime - jkLastEnd < 0x40000000u) jkSndRingSilenced++;
+			jkLastEnd = endtime;
+			const int full = dma.samples / dma.channels;
+			const int from = (int)endtime, to = s_soundtime + full - 64;
+			if (to > from && dma.buffer && dma.samplebits == 16)
+			{
+				short *buf = (short *)dma.buffer;
+				int a = from % full, n = to - from;
+				while (n > 0)
+				{
+					const int run = (full - a < n) ? full - a : n;
+					memset(buf + a * dma.channels, 0, (size_t)run * dma.channels * sizeof(short));
+					n -= run; a = 0;
+				}
+			}
+		}
 		{ unsigned long long n = JK_LogicTick(); jkSndSplit[2] += n - jkT; jkT = n; }
 #endif
 
@@ -4305,6 +4333,13 @@ static qboolean S_StartBackgroundTrack_Actual( MusicInfo_t *pMusicInfo, qboolean
 		else
 		{
 			JKML(0, pMusicInfo->iLoadedDataLen = FS_FOpenFileRead( name, &pMusicInfo->s_backgroundFile, qtrue ));
+#ifdef __3DS__
+			if (!qbDynamic && pMusicInfo->s_backgroundFile > 0)
+			{	/* M5B66 ZIPREWIND: the loop's rewind then reads nothing from the card */
+				extern void FS_JkZipKeepStart( fileHandle_t f );
+				FS_JkZipKeepStart( pMusicInfo->s_backgroundFile );
+			}
+#endif
 		}
 
 		if (!pMusicInfo->s_backgroundFile)
@@ -5397,6 +5432,10 @@ static void S_UpdateBackgroundTrack_Body( void )
 
 
 cvar_t *s_soundpoolmegs = NULL;
+#ifdef __3DS__
+#include <malloc.h>	/* M5B66 SNDROOM: mallinfo */
+unsigned jkSndRoomKept = 0;	/* M5B66 SNDROOM: loads past the cap that kept every older sound */
+#endif
 
 
 // currently passing in sfx as a param in case I want to do something with it later.
@@ -5409,8 +5448,26 @@ byte *SND_malloc(int iSize, sfx_t *sfx)
 	//
 	if (s_soundpoolmegs && s_soundpoolmegs->integer < 0)
 	{
+#ifdef __3DS__
+		/* JK M5B66 SNDROOM: in play, a sound past the 10 MB cap no longer
+		 * drops an older one while main memory still has more than 8 MB
+		 * free, up to 14 MB of sound in all: every drop is a reload from
+		 * the SD card the next time that sound plays (M5B65 console:
+		 * 9.8 MB free in yavin2 with the cap full). While loading, the cap
+		 * works as before (memory is tight then, ~1.2 MB free). */
+		const int jkSndCap = (-s_soundpoolmegs->integer) * 1024 * 1024;
+		extern int M4_CLSState(void);
+		const int jkInPlay = (M4_CLSState() == 7 /* CA_ACTIVE */);
+#endif
 		while ( (Z_MemSize(TAG_SND_RAWDATA) + Z_MemSize(TAG_SND_MP3STREAMHDR)) > ((-s_soundpoolmegs->integer) * 1024 * 1024))
 		{
+#ifdef __3DS__
+			if (jkInPlay && (Z_MemSize(TAG_SND_RAWDATA) + Z_MemSize(TAG_SND_MP3STREAMHDR)) <= jkSndCap + 4 * 1024 * 1024)
+			{
+				struct mallinfo jkMi = mallinfo();
+				if (jkMi.fordblks > 8 * 1024 * 1024) { jkSndRoomKept++; break; }
+			}
+#endif
 			int iBytesFreed = SND_FreeOldestSound(sfx);
 			if (iBytesFreed == 0)
 				break;	// sanity
@@ -5633,6 +5690,13 @@ int SND_FreeOldestSound(sfx_t *pButNotThisOne /* = NULL */)
 
 		Com_DPrintf("SND_FreeOldestSound: freeing sound %s\n", sfx->sSoundName);
 
+#ifdef __3DS__
+		{	/* M5B66 SNDKEEP: while loading, pack a not-yet-packed sound before the cap drops it */
+			extern int M4_CLSState(void);
+			extern void JK_SndPackEvict(sfx_t *sfx);
+			if (M4_CLSState() != 7 /* CA_ACTIVE */) JK_SndPackEvict(sfx);
+		}
+#endif
 		iBytesFreed = SND_FreeSFXMem(sfx);
 	}
 

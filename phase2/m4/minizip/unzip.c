@@ -187,6 +187,10 @@ typedef struct
     uLong compression_method;   /* compression method (0==store) */
     ZPOS64_T byte_before_the_zipfile;/* byte before the zipfile, (>0 for sfx)*/
     int   raw;
+    ZPOS64_T pos_start;         /* JK M5B66 ZIPREWIND: pos_in_zipfile at open */
+    int   keep_start;           /* JK M5B66: keep a copy of the first buffer fill */
+    char *start_cache;          /* JK M5B66: that copy (malloc), or NULL */
+    uInt  start_cache_len;
 } file_in_zip64_read_info_s;
 
 
@@ -1709,6 +1713,10 @@ extern int ZEXPORT unzOpenCurrentFile3 (unzFile file, int* method,
               iSizeVar;
 
     pfile_in_zip_read_info->stream.avail_in = (uInt)0;
+    pfile_in_zip_read_info->pos_start = pfile_in_zip_read_info->pos_in_zipfile;	/* JK M5B66 ZIPREWIND */
+    pfile_in_zip_read_info->keep_start = 0;
+    pfile_in_zip_read_info->start_cache = NULL;
+    pfile_in_zip_read_info->start_cache_len = 0;
 
     s->pfile_in_zip_read = pfile_in_zip_read_info;
                 s->encrypted = 0;
@@ -1742,6 +1750,51 @@ extern int ZEXPORT unzOpenCurrentFile3 (unzFile file, int* method,
 extern int ZEXPORT unzOpenCurrentFile (unzFile file)
 {
     return unzOpenCurrentFile3(file, NULL, NULL, 0, NULL);
+}
+
+/* JK M5B66 ZIPREWIND: back to the start of the open file without reading
+ * its zip headers again (FS_Seek to 0 closed and reopened it: a central
+ * directory read, a local header read and a new read buffer, ~12 ms on the
+ * console's SD card each time music looped). With a kept first fill the
+ * start comes from memory too. Same bytes as a fresh open; the CRC check
+ * starts over. Returns UNZ_OK, or an error and nothing changed. */
+extern int ZEXPORT unzKeepStart (unzFile file)
+{
+    unz64_s* s = (unz64_s*)file;
+    if (s == NULL || s->pfile_in_zip_read == NULL) return UNZ_PARAMERROR;
+    if (s->pfile_in_zip_read->pos_in_zipfile == s->pfile_in_zip_read->pos_start)
+        s->pfile_in_zip_read->keep_start = 1;
+    return UNZ_OK;
+}
+extern int ZEXPORT unzRewindCurrentFile (unzFile file)
+{
+    unz64_s* s = (unz64_s*)file;
+    file_in_zip64_read_info_s* p;
+    if (s == NULL || (p = s->pfile_in_zip_read) == NULL || !s->current_file_ok) return UNZ_PARAMERROR;
+    if (s->encrypted) return UNZ_PARAMERROR;
+    if (p->stream_initialised == Z_DEFLATED)
+    {
+        if (inflateReset(&p->stream) != Z_OK) return UNZ_INTERNALERROR;
+    }
+    else if (p->stream_initialised != 0)
+        return UNZ_PARAMERROR;
+    p->crc32 = 0;
+    p->total_out_64 = 0;
+    p->stream.total_out = 0;
+    p->rest_read_compressed = s->cur_file_info.compressed_size;
+    p->rest_read_uncompressed = s->cur_file_info.uncompressed_size;
+    p->pos_in_zipfile = p->pos_start;
+    p->stream.avail_in = 0;
+    p->stream.next_in = (Bytef*)p->read_buffer;
+    if (p->start_cache && p->start_cache_len <= p->read_buffer_size && p->start_cache_len <= p->rest_read_compressed)
+    {
+        memcpy(p->read_buffer, p->start_cache, p->start_cache_len);
+        p->stream.next_in = (Bytef*)p->read_buffer;
+        p->stream.avail_in = p->start_cache_len;
+        p->pos_in_zipfile += p->start_cache_len;
+        p->rest_read_compressed -= p->start_cache_len;
+    }
+    return UNZ_OK;
 }
 
 extern int ZEXPORT unzOpenCurrentFilePassword (unzFile file, const char*  password)
@@ -1852,6 +1905,19 @@ extern int ZEXPORT unzReadCurrentFile  (unzFile file, voidp buf, unsigned len)
             }
 #            endif
 
+
+            /* JK M5B66 ZIPREWIND: the first fill of a file marked to keep it */
+            if (pfile_in_zip_read_info->keep_start && !pfile_in_zip_read_info->start_cache &&
+                pfile_in_zip_read_info->pos_in_zipfile == pfile_in_zip_read_info->pos_start)
+            {
+                pfile_in_zip_read_info->start_cache = (char*)malloc(uReadThis);
+                if (pfile_in_zip_read_info->start_cache)
+                {
+                    memcpy(pfile_in_zip_read_info->start_cache, pfile_in_zip_read_info->read_buffer, uReadThis);
+                    pfile_in_zip_read_info->start_cache_len = uReadThis;
+                }
+                pfile_in_zip_read_info->keep_start = 0;
+            }
 
             pfile_in_zip_read_info->pos_in_zipfile += uReadThis;
 
@@ -2127,6 +2193,8 @@ extern int ZEXPORT unzCloseCurrentFile (unzFile file)
 
     JK_UNZ_FREE_READBUF(pfile_in_zip_read_info);
     pfile_in_zip_read_info->read_buffer = NULL;
+    free(pfile_in_zip_read_info->start_cache);	/* JK M5B66 ZIPREWIND */
+    pfile_in_zip_read_info->start_cache = NULL;
     if (pfile_in_zip_read_info->stream_initialised == Z_DEFLATED)
         inflateEnd(&pfile_in_zip_read_info->stream);
 #ifdef HAVE_BZIP2

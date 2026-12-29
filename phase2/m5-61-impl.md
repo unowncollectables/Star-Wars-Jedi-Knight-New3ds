@@ -144,3 +144,47 @@ movement), startup and in-game menu reload time, the save's last ~0.24 s.
 Emulator checks: yavin1b fight with 4 saber cultists, save jk8, load jk8,
 clean exit; an M5B64 save (jk6) loads and a new one (jk7) loads back; menus
 from the cache look right; 0 failed allocations.
+
+## M5B66 (63.0.6, title version 64518), Dec 29
+
+Built by build-m5-66.sh on M5B65. CIA sha1 37a0bad53423717098774d4543af2db0c6ccb7ee, .3dsx sha1 305bc55eac1da6517ce0bff5de00de35301ff600.
+Asked for: smoother audio, fewer gameplay stutters, more fps. Read from
+Nathan's M5B65 console log (yavin2 from a menu-loaded save).
+
+- BTMFAST + SWIZFAST (jk_btm.cpp, gl_texture.c): each in-game bottom
+  panel redraw cost 25-31 ms on the console (BTMCOST), up to 5 a second
+  while health/Force/ammo change. Panel rectangles fill whole pixels a row
+  at a time (same bytes); the texture update re-tiles only the 8x8 tiles
+  that changed, converting each texel as convertPixels/pack16 would while
+  comparing, inside the panel's 320x240 (jkaGLTexSetLiveRect); the general
+  upload path folds the row flip into a table-driven tiling (byte-identical
+  on all sizes and texel widths, host-checked) and hashes levels only for
+  TEXLIVE's mipmapped textures. Emulator redraw: 45 -> 9.2 ms (drawing
+  1.8, texture 7.4). Console expected ~5 ms (emulator ran ~1.8x slower than
+  the console's 25 ms). jk_btmBench 1 (test-only) redraws every frame.
+- SNDKEEP (snd_mem.cpp, snd_dma.cpp): while a level loads, a sound the
+  10 MB cap drops that is not yet packed is appended to snd.jtd first.
+  Console M5B65: 350 sounds "notpacked", each a 20-156 ms pk3 reload when
+  first heard in play (35 of 45 SLOWFRAMEs). Emulator yavin1 first load:
+  111 sounds (4.9 MB) kept this way, notpacked 127 -> 16.
+- SNDROOM (snd_dma.cpp): in play, a load past the cap drops nothing while
+  libc has > 8 MB free, up to 14 MB of sound. Emulator fight: 6 kept.
+- SNDRING (sys_3ds_sound.cpp, snd_dma.cpp): ring 4096 -> 16384 frames
+  (186 -> 743 ms); the mixer paints 200 ms ahead and silences the rest, so
+  a frame longer than that plays a gap of silence, not stale sound. Count
+  of such gaps in the SNDROOM line.
+- ZIPREWIND (minizip/unzip.c, files.cpp): FS_Seek to 0 inside a pk3
+  rewinds the open file without re-reading zip headers; looping music keeps
+  its first read (128 KB) in memory. Console MUSICLOOP restart 28-47 ms;
+  emulator 28.7 -> 1.5 ms, music bytes identical (MUSICFNV e0b0bafc).
+- SAVELIST (sv_savegame.cpp, ojk_saved_game.cpp): save descriptions kept
+  for the session, cleared by any save create/rename/remove. Console
+  M5B65: 829 ms and 1437 ms frames opening/after the save menu with ~40
+  saves.
+- Left as is: early GPU start and second-core music stay off (M5B60
+  freeze unproven; music decode 1.0-2.0 ms/frame in M5B65's SNDSPLIT).
+
+Emulator checks: yavin1b fight with 4 saber cultists, save jk9 / load jk9
+twice (background writes 120-135 ms), yavin1 first load with an empty
+sound cache, music loops, bottom panel picture unchanged, clean exits, 0
+failed allocations.

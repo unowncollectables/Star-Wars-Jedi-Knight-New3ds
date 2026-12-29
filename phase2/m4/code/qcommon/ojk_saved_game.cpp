@@ -16,6 +16,7 @@
 #include "server/server.h"
 #ifdef __3DS__
 #include <3ds.h>
+void JK_SgCommentCacheClear(void);	/* M5B66 SAVELIST (sv_savegame.cpp) */
 #include <vector>
 #include <string>
 #include <stdlib.h>
@@ -254,6 +255,7 @@ bool SavedGame::create(
 	const std::string& base_file_name)
 {
 #ifdef __3DS__
+	::JK_SgCommentCacheClear();	/* M5B66 SAVELIST */
 	const unsigned long long jkC0 = JK_LogicTick();	/* M5B60 SAVESPLIT test timers */
 #endif
 	close();
@@ -976,6 +978,9 @@ void SavedGame::rename(
 	const std::string& old_base_file_name,
 	const std::string& new_base_file_name)
 {
+#ifdef __3DS__
+	::JK_SgCommentCacheClear();	/* M5B66 SAVELIST */
+#endif
 	const std::string old_path = generate_path(
 		old_base_file_name);
 
@@ -1008,6 +1013,9 @@ void SavedGame::rename(
 void SavedGame::remove(
 	const std::string& base_file_name)
 {
+#ifdef __3DS__
+	::JK_SgCommentCacheClear();	/* M5B66 SAVELIST */
+#endif
 	const std::string path = generate_path(
 		base_file_name);
 

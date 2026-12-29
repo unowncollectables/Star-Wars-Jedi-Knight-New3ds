@@ -290,6 +290,7 @@ unsigned jkaGLDebugCinTexName(void);
  * panel through creation). 0 (never called) = no panel
  * cadence, the pre-M5B30 behaviour. */
 void jkaGLDebugSetPanelTex(unsigned name);
+void jkaGLTexSetLiveRect(unsigned name, int w, int h);	/* M5B66 SWIZFAST */
 void jkaGLDebugTexFrameStats(unsigned *uploads, unsigned *bytes,
                              unsigned long long *ticks);
 void jkaGLDebugResetTexFrameStats(void);

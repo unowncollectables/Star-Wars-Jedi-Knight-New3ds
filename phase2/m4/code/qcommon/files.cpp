@@ -125,6 +125,8 @@ static void JK_NoteUsedFile( const char *path, const char *pakPath )
 #endif
 #include <minizip/unzip.h>
 #include <zlib.h>	/* M5B65 UITEXT: crc32 */
+extern "C" int unzRewindCurrentFile( unzFile file );	/* JK M5B66 ZIPREWIND (minizip/unzip.c) */
+extern "C" int unzKeepStart( unzFile file );
 
 // for rmdir
 #if defined (_MSC_VER)
@@ -410,6 +412,12 @@ typedef struct fileHandleData_s {
 } fileHandleData_t;
 
 static fileHandleData_t	fsh[MAX_FILE_HANDLES];
+/* JK M5B66 ZIPREWIND: a file inside a pk3 that will be rewound (looping
+ * music) keeps a copy of its first read, so the rewind reads nothing */
+void FS_JkZipKeepStart( fileHandle_t f )
+{
+	if ( f > 0 && f < MAX_FILE_HANDLES && fsh[f].zipFile && fsh[f].handleFiles.file.z ) unzKeepStart( fsh[f].handleFiles.file.z );
+}
 
 // last valid game folder used
 char lastValidBase[MAX_OSPATH];
@@ -1959,8 +1967,14 @@ int FS_Seek( fileHandle_t f, long offset, int origin ) {
 				if ( remainder == currentPosition ) {
 					return offset;
 				}
+#ifdef __3DS__
+				/* JK M5B66 ZIPREWIND: back to the start without reopening */
+				if ( unzRewindCurrentFile( fsh[f].handleFiles.file.z ) != UNZ_OK )
+#endif
+				{
 				unzSetOffset(fsh[f].handleFiles.file.z, fsh[f].zipFilePos);
 				unzOpenCurrentFile(fsh[f].handleFiles.file.z);
+				}
 				//fallthrough
 
 			case FS_SEEK_END:
