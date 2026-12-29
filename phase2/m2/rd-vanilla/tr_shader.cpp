@@ -3875,6 +3875,9 @@ R_InitShaders
 */
 void R_InitShaders( void ) {
 	//ri.Printf( PRINT_ALL, "Initializing Shaders\n" );
+#ifdef __3DS__
+	{ extern void JK_ShTopReset( void ); JK_ShTopReset(); }	/* M5B58: census table holds this map's shaders only */
+#endif
 
 	memset(sh_hashTable, 0, sizeof(sh_hashTable));
 /*

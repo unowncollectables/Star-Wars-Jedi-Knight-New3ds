@@ -50,6 +50,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
 #include <math.h>
 
 #include "../source/harness_log.h"
@@ -57,6 +58,13 @@
 #include "jka_gl_platform.h"
 #include "m4_platform.h" /* g_m4BuildTag — the header tag's single source */
 #include "client/keycodes.h" /* M5B14 integration: KEYS surface keynums */
+#include "jk_btminfo.h" /* M5B61 BOTTOM */
+
+/* M5B61 BOTTOM: engine entry points this module uses in game (all on the
+ * client thread, as the rest of this module runs). */
+void R_LoadImage(const char *shortname, unsigned char **pic, int *width, int *height);
+void R_Free(void *ptr);
+void Cbuf_AddText(const char *text);
 
 /* M5B14 integration — the input seam's exported entry points
  * (sys_3ds_input.cpp, Lane E): state notification on every change
@@ -275,9 +283,28 @@ static RGB Lerp(RGB a, RGB b, float t) {
 	o.b = (unsigned char)(a.b + (b.b - a.b) * t);
 	return o;
 }
+static int s_btmSlowFill = 0;
 static void FillRect(int x0, int y0, int x1, int y1, RGB c) {
-	for (int y = y0; y < y1; y++)
-		for (int x = x0; x < x1; x++) PutPx(x, y, c);
+	/* M5B66 BTMFAST: clipped once, then whole 32-bit pixels a row at a
+	 * time (was a bounds-checked byte-by-byte PutPx per pixel); the same
+	 * bytes land in the surface. */
+	if (s_btmSlowFill) {	/* test-only (jk_btmBench 2): the old per-pixel fill, to time against */
+		for (int y = y0; y < y1; y++)
+			for (int x = x0; x < x1; x++) PutPx(x, y, c);
+		return;
+	}
+	if (x0 < 0) x0 = 0;
+	if (y0 < 0) y0 = 0;
+	if (x1 > PANEL_W) x1 = PANEL_W;
+	if (y1 > PANEL_H) y1 = PANEL_H;
+	if (x0 >= x1 || y0 >= y1) return;
+	unsigned char px[4] = { c.r, c.g, c.b, 0xFF };
+	uint32_t v;
+	memcpy(&v, px, 4);
+	for (int y = y0; y < y1; y++) {
+		uint32_t *row = (uint32_t *)(s_surface + ((size_t)y * TEX_W + (size_t)x0) * 4);
+		for (int n = x1 - x0; n > 0; n--) *row++ = v;
+	}
 }
 static void StrokeRoundRect(int x0, int y0, int x1, int y1, int rad, RGB c) {
 	/* 1px outline: straight runs + quarter arcs (generated shape). */
@@ -405,6 +432,243 @@ static void DrawKeyboard(void) {
 	DrawCell(256, KB_UTIL_Y, 320, KB_UTIL_Y + KB_UTIL_H, "ENTER");
 }
 
+/* ------------------------------------------------------------------ */
+/* JK M5B61 BOTTOM: the in-game panel                                  */
+/* ------------------------------------------------------------------ */
+#define BI_ICON 28
+typedef struct { int state; unsigned char px[BI_ICON * BI_ICON * 4]; } BtmIcon;	/* state 0 not tried, 1 ok, -1 none */
+static BtmIcon s_wIcon[JKBI_MAXWEAP], s_fIcon[JKBI_MAXFORCE];
+static unsigned s_iconLoads = 0, s_iconFails = 0;
+static unsigned long long s_iconTicks = 0;
+static JkBtmInfo s_bi;			/* what the panel last drew */
+static unsigned s_biSig = 0, s_biDrawnSig = 0;
+static unsigned long long s_biLastCompose = 0;
+typedef struct { short x0, y0, x1, y1; char cmd[40]; unsigned char hold; } BtmHit;
+static BtmHit s_hits[48];
+static int s_nHits = 0;
+static int s_holdHit = -1, s_holdFired = 0;	/* a hold button being pressed */
+static unsigned long long s_holdStart = 0;
+static int s_flashHit = -1;			/* last tapped cell, lit briefly */
+static unsigned long long s_flashUntil = 0;
+static unsigned long long s_btmTicks = 0;
+static unsigned long long s_btmComposeTicks = 0;	/* M5B66 BTMFAST */
+static unsigned long long s_btmStateTicks = 0, s_btmUpTicks = 0, s_btmQuadTicks = 0;
+extern "C" unsigned long long jkaTexSubWaitTicks, jkaTexSubTicks;
+extern "C" unsigned jkaTexSubTilesDirty;	/* compose + upload, in game */
+static unsigned s_btmRedraws = 0;
+#define BI_HOLD_MS 700
+
+/* the game's own icon art, read from its files once, shrunk to 28x28 */
+static void IconLoad(BtmIcon *ic, const char *name) {
+	if (ic->state) return;
+	ic->state = -1;
+	if (!name || !name[0]) return;
+	const unsigned long long t0 = svcGetSystemTick();
+	unsigned char *pic = NULL; int w = 0, h = 0;
+	R_LoadImage(name, &pic, &w, &h);
+	s_iconLoads++;
+	if (pic && w > 0 && h > 0) {
+		for (int y = 0; y < BI_ICON; y++)
+			for (int x = 0; x < BI_ICON; x++) {
+				const int sx0 = x * w / BI_ICON, sx1 = (x + 1) * w / BI_ICON > sx0 ? (x + 1) * w / BI_ICON : sx0 + 1;
+				const int sy0 = y * h / BI_ICON, sy1 = (y + 1) * h / BI_ICON > sy0 ? (y + 1) * h / BI_ICON : sy0 + 1;
+				unsigned r = 0, g = 0, b = 0, a = 0, n = 0;
+				for (int yy = sy0; yy < sy1 && yy < h; yy++)
+					for (int xx = sx0; xx < sx1 && xx < w; xx++) {
+						const unsigned char *q = pic + ((size_t)yy * w + xx) * 4;
+						r += q[0] * q[3]; g += q[1] * q[3]; b += q[2] * q[3]; a += q[3]; n++;
+					}
+				unsigned char *d = ic->px + (y * BI_ICON + x) * 4;
+				d[0] = a ? (unsigned char)(r / a) : 0; d[1] = a ? (unsigned char)(g / a) : 0;
+				d[2] = a ? (unsigned char)(b / a) : 0; d[3] = n ? (unsigned char)(a / n) : 0;
+			}
+		ic->state = 1;
+	} else {
+		s_iconFails++;
+	}
+	if (pic) R_Free(pic);
+	s_iconTicks += svcGetSystemTick() - t0;
+}
+static void BlitIcon(const BtmIcon *ic, int x0, int y0, int dim) {
+	for (int y = 0; y < BI_ICON; y++)
+		for (int x = 0; x < BI_ICON; x++) {
+			const int px = x0 + x, py = y0 + y;
+			if (px < 0 || py < 0 || px >= PANEL_W || py >= PANEL_H) continue;
+			const unsigned char *q = ic->px + (y * BI_ICON + x) * 4;
+			unsigned a = q[3];
+			if (dim) a = a * 2 / 5;
+			if (!a) continue;
+			unsigned char *p = s_surface + ((size_t)py * TEX_W + (size_t)px) * 4;
+			p[0] = (unsigned char)((q[0] * a + p[0] * (255 - a)) / 255);
+			p[1] = (unsigned char)((q[1] * a + p[1] * (255 - a)) / 255);
+			p[2] = (unsigned char)((q[2] * a + p[2] * (255 - a)) / 255);
+		}
+}
+static void AddHit(int x0, int y0, int x1, int y1, const char *cmd, int hold) {
+	if (s_nHits >= (int)(sizeof(s_hits) / sizeof(s_hits[0]))) return;
+	BtmHit *h = &s_hits[s_nHits++];
+	h->x0 = (short)x0; h->y0 = (short)y0; h->x1 = (short)x1; h->y1 = (short)y1;
+	snprintf(h->cmd, sizeof(h->cmd), "%s", cmd);
+	h->hold = (unsigned char)hold;
+}
+static void DrawBar(int x0, int y, int w, const char *label, int v, int vmax, RGB c) {
+	char num[16];
+	snprintf(num, sizeof(num), "%d", v < 0 ? 0 : v);
+	DrawText(x0, y, label, 1, 1, kDim);
+	DrawText(x0 + w - TextWidth(num, 1, 0), y, num, 1, 0, kInk);
+	FillRect(x0, y + 10, x0 + w, y + 18, kTrack);
+	if (vmax > 0 && v > 0) {
+		int f = (int)((long)w * (v > vmax ? vmax : v) / vmax);
+		FillRect(x0, y + 10, x0 + f, y + 18, c);
+	}
+}
+static const RGB kHealthC = { 0xE2, 0x4B, 0x4B };
+static const RGB kShieldC = { 0xE8, 0xB4, 0x3A };
+static const RGB kCellOn  = { 0x1C, 0x3A, 0x66 };
+static void DrawInGame(void) {
+	const JkBtmInfo *bi = &s_bi;
+	const unsigned long long now = osGetTime();
+	s_nHits = 0;
+	char buf[48];
+	if (!bi->valid) {
+		DrawText(MARGIN, 56, "IN GAME", 1, 1, kDim);
+		return;
+	}
+	/* health, shield, Force */
+	/* (everything sits between rows 16 and 216: the emulator shows this
+	 * panel 16 rows higher than the console does, and the console layout
+	 * is the one the M5B27 photo settled) */
+	DrawBar(8, 18, 96, "HEALTH", bi->health, bi->maxHealth, kHealthC);
+	DrawBar(112, 18, 96, "SHIELD", bi->armor, bi->maxHealth, kShieldC);
+	DrawBar(216, 18, 96, "FORCE", bi->force, bi->forceMax, kAccent);
+	/* weapons the player owns: tap = the game's own "weapon N" */
+	int n = 0;
+	for (int w = 1; w < JKBI_MAXWEAP && n < 20; w++) {
+		if (!(bi->weapons & (1u << w))) continue;
+		if (!bi->weaponIcon[w] || !bi->weaponIcon[w][0]) continue;	/* vehicle and NPC-only weapons */
+		const int cx = (n % 10) * 32, cy = 42 + (n / 10) * 37;
+		const int lit = (w == bi->curWeapon);
+		if (lit) FillRect(cx + 1, cy, cx + 31, cy + 36, kCellOn);
+		StrokeRoundRect(cx + 1, cy, cx + 31, cy + 36, 4, lit ? kAccent : kTrack);
+		IconLoad(&s_wIcon[w], bi->weaponIcon[w]);
+		if (s_wIcon[w].state == 1) BlitIcon(&s_wIcon[w], cx + 2, cy + 1, bi->ammo[w] == 0);
+		else { snprintf(buf, sizeof(buf), "%d", w); DrawText(cx + 16 - TextWidth(buf, 1, 0) / 2, cy + 10, buf, 1, 0, kInk); }
+		if (bi->ammo[w] >= 0) {
+			snprintf(buf, sizeof(buf), "%d", bi->ammo[w]);
+			DrawText(cx + 16 - TextWidth(buf, 1, 0) / 2, cy + 28, buf, 1, 0, bi->ammo[w] ? kInk : kHealthC);
+		}
+		snprintf(buf, sizeof(buf), "weapon %d", w);
+		AddHit(cx, cy, cx + 32, cy + 37, buf, 0);
+		n++;
+	}
+	/* Force powers the player has: tap = pick it (ZR uses it) */
+	n = 0;
+	for (int i = 0; i < JKBI_MAXFORCE; i++) {
+		if (!(bi->forceOwned & (1u << i))) continue;
+		const int cx = (n % 10) * 32, cy = 118 + (n / 10) * 31;
+		const int lit = (i == bi->forceSel);
+		if (lit) FillRect(cx + 1, cy, cx + 31, cy + 30, kCellOn);
+		StrokeRoundRect(cx + 1, cy, cx + 31, cy + 30, 4, lit ? kAccent : kTrack);
+		IconLoad(&s_fIcon[i], bi->forceIcon[i]);
+		if (s_fIcon[i].state == 1) BlitIcon(&s_fIcon[i], cx + 2, cy + 1, 0);
+		snprintf(buf, sizeof(buf), "jk_forcesel %d", i);
+		AddHit(cx, cy, cx + 32, cy + 31, buf, 0);
+		n++;
+	}
+	if (!n) DrawText(8, 128, "NO FORCE POWERS YET", 1, 1, kDim);
+	/* quicksave, camera, quickload (held, so it can't happen by accident) */
+	static const struct { int x0, x1; const char *label; const char *cmd; int hold; } kBtn[3] = {
+		{ 2, 104, "QUICKSAVE", "save quick", 0 },
+		{ 109, 211, "CAMERA", "cg_thirdperson !", 0 },
+		{ 216, 318, "QUICKLOAD", "load quick", 1 },
+	};
+	for (int b = 0; b < 3; b++) {
+		const int y0 = 182, y1 = 212;
+		const int idx = s_nHits;
+		AddHit(kBtn[b].x0, y0, kBtn[b].x1, y1, kBtn[b].cmd, kBtn[b].hold);
+		const int pressed = (s_flashHit == idx && now < s_flashUntil) || s_holdHit == idx;
+		if (pressed) FillRect(kBtn[b].x0 + 1, y0 + 1, kBtn[b].x1 - 1, y1 - 1, kCellOn);
+		if (s_holdHit == idx && !s_holdFired) {	/* hold progress */
+			int f = (int)((now - s_holdStart) * (unsigned long long)(kBtn[b].x1 - kBtn[b].x0 - 2) / BI_HOLD_MS);
+			if (f > kBtn[b].x1 - kBtn[b].x0 - 2) f = kBtn[b].x1 - kBtn[b].x0 - 2;
+			FillRect(kBtn[b].x0 + 1, y1 - 5, kBtn[b].x0 + 1 + f, y1 - 1, kAccent);
+		}
+		StrokeRoundRect(kBtn[b].x0, y0, kBtn[b].x1, y1, 5, kAccent2);
+		const char *lbl = kBtn[b].label;
+		DrawText((kBtn[b].x0 + kBtn[b].x1 - TextWidth(lbl, 1, 1)) / 2, y0 + 5, lbl, 1, 1, kInk);
+		if (kBtn[b].hold)
+			DrawText((kBtn[b].x0 + kBtn[b].x1 - TextWidth("HOLD", 1, 0)) / 2, y0 + 15, "HOLD", 1, 0, kDim);
+	}
+	s_biDrawnSig = s_biSig;
+}
+
+/* the info's fingerprint: the panel redraws only when it changes */
+static unsigned BtmInfoSig(const JkBtmInfo *b) {
+	unsigned h = 2166136261u;
+	const int vals[] = { b->valid, b->health, b->armor, b->maxHealth, b->force, b->forceMax,
+						 b->curWeapon, (int)b->weapons, (int)b->forceOwned, b->forceSel };
+	for (size_t i = 0; i < sizeof(vals) / sizeof(vals[0]); i++) { h ^= (unsigned)vals[i]; h *= 16777619u; }
+	for (int w = 0; w < JKBI_MAXWEAP; w++) if (b->weapons & (1u << w)) { h ^= (unsigned)b->ammo[w]; h *= 16777619u; }
+	return h;
+}
+/* once a frame in game (the layer's dirty query): read the game's state;
+ * redraw at most 5 times a second, and only when something shown changed
+ * or a button's press or hold is showing. */
+static void BtmInGamePoll(void) {
+	if (M4_CLSState() != 7 /* CA_ACTIVE */) return;
+	{	/* M5B66 BTMFAST test-only: jk_btmBench 1 redraws the panel every frame, so BTMCOST times it */
+		extern int Cvar_VariableIntegerValue(const char *var_name);
+		const int jkBench = Cvar_VariableIntegerValue("jk_btmBench");
+		s_btmSlowFill = (jkBench == 2);
+		if (jkBench) { s_biLastCompose = 0; JK_CgBtmInfo(&s_bi); s_biSig = BtmInfoSig(&s_bi); MarkDirty(); return; }
+	}
+	JkBtmInfo bi;
+	JK_CgBtmInfo(&bi);
+	const unsigned sig = BtmInfoSig(&bi);
+	const unsigned long long now = osGetTime();
+	const int busy = s_holdHit >= 0 || (s_flashHit >= 0 && now < s_flashUntil + 250);
+	if ((sig != s_biDrawnSig || busy) && now - s_biLastCompose >= (busy ? 50ULL : 200ULL)) {
+		s_bi = bi;
+		s_biSig = sig;
+		s_biLastCompose = now;
+		if (s_flashHit >= 0 && now >= s_flashUntil + 250) s_flashHit = -1;
+		MarkDirty();
+	}
+}
+static void BtmFire(int i) {
+	char line[64];
+	snprintf(line, sizeof(line), "%s\n", s_hits[i].cmd);
+	Cbuf_AddText(line);
+	HLog("M5B61 BOTTOM tap -> \"%s\"", s_hits[i].cmd);
+	s_flashHit = i;
+	s_flashUntil = osGetTime() + 150;
+	MarkDirty();
+}
+/* sys_3ds_input.cpp, every frame in game: the finger on the bottom screen */
+extern "C" void JKBtm_GameTouch(int px, int py, int touching) {
+	static int s_was = 0;
+	if (!s_inited || s_failed || s_state != JKBTM_INGAME) { s_was = touching; return; }
+	const unsigned long long now = osGetTime();
+	if (touching && !s_was) {
+		for (int i = 0; i < s_nHits; i++) {
+			const BtmHit *h = &s_hits[i];
+			if (px < h->x0 || px >= h->x1 || py < h->y0 || py >= h->y1) continue;
+			if (h->hold) { s_holdHit = i; s_holdFired = 0; s_holdStart = now; MarkDirty(); }
+			else BtmFire(i);
+			break;
+		}
+	} else if (touching && s_holdHit >= 0) {
+		const BtmHit *h = &s_hits[s_holdHit];
+		const int inside = px >= h->x0 && px < h->x1 && py >= h->y0 && py < h->y1;
+		if (!inside) { s_holdHit = -1; MarkDirty(); }
+		else if (!s_holdFired && now - s_holdStart >= BI_HOLD_MS) { s_holdFired = 1; BtmFire(s_holdHit); }
+	} else if (!touching && s_holdHit >= 0) {
+		s_holdHit = -1;
+		MarkDirty();
+	}
+	s_was = touching;
+}
+
 static void Compose(void) {
 	/* background: vertical gradient, full panel */
 	for (int y = 0; y < PANEL_H; y++) {
@@ -416,7 +680,10 @@ static void Compose(void) {
 		DrawTextGrad(MARGIN, 12, "JEDI KNIGHT", 2, kWhite, kAccent2);
 		/* build tag: right-aligned, from g_m4BuildTag (single source) */
 		const char *tag = g_m4BuildTag ? g_m4BuildTag : "";
-		DrawText(PANEL_W - MARGIN - TextWidth(tag, 1, 0), 16, tag, 1, 0, kDim);
+		/* M5B61: full size and bright, so the build that is running can be
+		 * read off the bottom screen at a glance (M5B58-60 shared a title
+		 * version, and a run meant for M5B60 turned out to be M5B58) */
+		DrawText(PANEL_W - MARGIN - TextWidth(tag, 2, 0), 12, tag, 2, 0, kInk);
 		FillRect(MARGIN, RULE_Y, PANEL_W - MARGIN, RULE_Y + 2, kAccent);
 	}
 	/* state block */
@@ -472,9 +739,10 @@ static void Compose(void) {
 		/* subline empty: no LEVELCLK source wired (kit §8.5) */
 		break;
 	case JKBTM_INGAME:
-		/* M5B14 integration: the input seam's selection grid,
-		 * rendered at its own hit-test geometry (Lane E). */
-		DrawGrid();
+		/* M5B61 BOTTOM: the player's own weapons, Force powers, health,
+		 * shield and Force, and quicksave / quickload (was a fixed grid of
+		 * labels, M5B14). */
+		DrawInGame();
 		break;
 	case JKBTM_KEYS:
 		/* M5B14 integration: the KEYS text-entry surface (G9). */
@@ -543,7 +811,7 @@ extern "C" void JKBtm_Init(void) {
 	 * layer so TEXSUBCHK witnesses its transfers across the
 	 * load and cinematic windows, not only through creation
 	 * (hardware-verdict-m5b29.md section 6). */
-	jkaGLDebugSetPanelTex(s_tex);
+	jkaGLDebugSetPanelTex(s_tex); jkaGLTexSetLiveRect(s_tex, PANEL_W, PANEL_H);	/* M5B66 SWIZFAST */
 	s_state = JKBTM_BOOT;
 	s_statusFresh = 0;
 	MarkDirty();
@@ -709,6 +977,7 @@ extern "C" int JKBtm_TransferDirty(void) {
 	if (!s_inited || s_failed) return 0;
 	PollTouch();
 	if (BtmGateEveryFrame()) return 1;
+	if (s_state == JKBTM_INGAME) BtmInGamePoll();	/* M5B61 BOTTOM */
 	/* the 2 Hz pulse is the one sanctioned periodic redraw, and it
 	 * is evaluated here (a query) rather than by any timer/thread */
 	if (s_state == JKBTM_LOADING && !BarCountable()) {
@@ -731,7 +1000,10 @@ extern "C" void JKBtm_DrawIntoFrame(void) {
 	if (s_state == JKBTM_LOADING && !s_forceTransfer && !BtmGateEveryFrame() &&
 		s_lastTransferMs && now - s_lastTransferMs < 100ULL)
 		return;
+	const unsigned long long jkBtmT0 = svcGetSystemTick();	/* M5B61 BTMCOST */
 	if (s_dirty) Compose();
+	const unsigned long long jkBtmT1 = svcGetSystemTick();	/* M5B66 BTMFAST: compose vs upload */
+	unsigned long long jkBtmT2 = 0, jkBtmT3 = 0;
 	/* transfer: upload the cached surface, draw ONE textured quad.
 	 * The layer has already selected the bottom target; we restore
 	 * the GL state we borrowed, loadscreen-style. */
@@ -745,6 +1017,7 @@ extern "C" void JKBtm_DrawIntoFrame(void) {
 	jkaGLActiveTextureARB(GL_TEXTURE0_ARB);
 	jkaGLEnable(GL_TEXTURE_2D);
 	jkaGLBindTexture(GL_TEXTURE_2D, s_tex);
+	jkBtmT2 = svcGetSystemTick();
 	/* JK M5B31 LANE8: LOADING-entry texture rebuild (see
 	 * s_texRebuild). Delete first — the freed 512 KB funds the
 	 * re-creation — then re-gen, re-apply the panel's params
@@ -765,7 +1038,7 @@ extern "C" void JKBtm_DrawIntoFrame(void) {
 		jkaGLTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 		jkaGLTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
 		jkaGLTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-		jkaGLDebugSetPanelTex(s_tex);
+		jkaGLDebugSetPanelTex(s_tex); jkaGLTexSetLiveRect(s_tex, PANEL_W, PANEL_H);	/* M5B66 SWIZFAST */
 		s_texUploaded = 0;
 		HLog("JKBTM panel tex rebuilt at LOADING (old=%u new=%u) - storage re-allocated in the load allocator epoch (M5B31 LANE8)",
 			 oldTex, s_tex);
@@ -830,6 +1103,7 @@ extern "C" void JKBtm_DrawIntoFrame(void) {
 			s_panelFullUps++;
 		}
 	}
+	jkBtmT3 = svcGetSystemTick();
 	jkaGLMatrixMode(GL_PROJECTION);
 	jkaGLPushMatrix();
 	jkaGLLoadIdentity();
@@ -870,6 +1144,17 @@ extern "C" void JKBtm_DrawIntoFrame(void) {
 	s_lastTransferMs = now;
 	s_draws++;
 	s_transfers++;
+	if (s_state == JKBTM_INGAME) {	/* M5B61 BTMCOST: what the panel costs in play */
+		s_btmTicks += svcGetSystemTick() - jkBtmT0;
+		s_btmComposeTicks += jkBtmT1 - jkBtmT0;
+		s_btmStateTicks += jkBtmT2 - jkBtmT1; s_btmUpTicks += jkBtmT3 - jkBtmT2; s_btmQuadTicks += svcGetSystemTick() - jkBtmT3;
+		if (++s_btmRedraws % 20 == 0)
+		{
+			HLog("M5B61 BTMCOST %u in-game redraws, %.2f ms each (draw + upload; M5B66: drawing %.2f, state %.2f, texture %.2f, quad %.2f; tiles changed %.1f); icons loaded=%u missing=%u in %.0f ms",
+				 s_btmRedraws, (double)s_btmTicks / 268111.856 / s_btmRedraws, (double)s_btmComposeTicks / 268111.856 / s_btmRedraws,
+				 (double)s_btmStateTicks / 268111.856 / s_btmRedraws, (double)s_btmUpTicks / 268111.856 / s_btmRedraws, (double)s_btmQuadTicks / 268111.856 / s_btmRedraws, (double)jkaTexSubTilesDirty / s_btmRedraws,
+				 s_iconLoads, s_iconFails, (double)s_iconTicks / 268111.856); }
+	}
 }
 
 extern "C" void JKBtm_Stats(int *draws, int *transfers) {

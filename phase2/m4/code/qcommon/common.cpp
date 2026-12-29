@@ -31,6 +31,7 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 #include "game_version.h"
 #include "../shared/sys/sys_local.h"
 #include "../../platform3ds/error_bridge.h" /* M4 PATCH EB: renderer error bridge pads (night-shift-m4-errorbridge.md) */
+#include "../../source/harness_log.h" /* M5B61 HANGWATCH: JK_Stage */
 #include "jka_witness.h" /* M5B12: THE WITNESS engine stamps (wp 1-3) */
 /* M5B14 Lane G LOGICT (ingame-perf-plan §3.4): game-logic tick
  * accumulators, read+reset per FRAMET window by the client host
@@ -47,6 +48,16 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 extern "C" {
 volatile unsigned long long jkaLogicSvTicks = 0;
 volatile unsigned long long jkaLogicGameTicks = 0;
+/* JK M5B55 CLSPLIT: the client side of the frame, so FRAMET's resid can be
+ * split: whole CL_Frame, SCR_UpdateScreen inside it (cgame scene building +
+ * the renderer sections FRAMET already times), and S_Update (mixing and
+ * music decode). Printed on the LOGICT line (client_boot.cpp). */
+volatile unsigned long long jkaLogicClTicks = 0;
+volatile unsigned long long jkaFrameSleepTicks = 0, jkaFrameInputTicks = 0;	/* M5B60 SLOWFRAME: frame-rate cap sleep; input + events + commands */
+volatile unsigned long long jkaLogicScrTicks = 0;
+volatile unsigned long long jkaLogicSndTicks = 0;
+volatile unsigned long long jkaCgTicks[8] = { 0 }; /* M5B57 CGSPLIT: cg_view.cpp sections, [7] = whole cgame frame */
+unsigned long long JK_LogicTick( void ) { return svcGetSystemTick(); } /* M5B55 CLSPLIT: tick source for TUs without the 3DS headers */
 volatile unsigned int jkaLogicCollideEvents = 0;
 volatile unsigned long long jkaLogicCollideTicks = 0;
 }
@@ -174,6 +185,14 @@ void QDECL Com_Printf( const char *fmt, ... ) {
 		return;
 	}
 
+#ifdef __3DS__
+	/* JK M5B53 QUIETDIAG: the port's diagnostic lines (they all start
+	 * "M<digit>", e.g. "M5B14 SKINFRAME ...") go to the SD log only.
+	 * Through the console they also showed as notify text over the top
+	 * of the game screen (Nate's M5B52 videos). No game message starts
+	 * that way. */
+	if ( !( msg[0] == 'M' && msg[1] >= '0' && msg[1] <= '9' ) )
+#endif
 	CL_ConsolePrint( msg );
 
 	p = msg;
@@ -1478,6 +1497,9 @@ void Com_Frame( void ) {
 		// that framerate is stable at the requested value.
 		minMsec -= bias;
 
+#ifdef __3DS__
+		const u64 jkaSleepT0 = svcGetSystemTick();
+#endif
 		timeVal = Com_TimeVal(minMsec);
 		do {
 			// Busy sleep the last millisecond for better timeout precision
@@ -1486,6 +1508,11 @@ void Com_Frame( void ) {
 			else
 				Sys_Sleep(timeVal - 1);
 		} while( (timeVal = Com_TimeVal(minMsec)) != 0 );
+#ifdef __3DS__
+		const u64 jkaInT0 = svcGetSystemTick();
+		jkaFrameSleepTicks += jkaInT0 - jkaSleepT0;
+#endif
+		JK_Stage("frame input");
 		IN_Frame();
 
 		lastTime = com_frameTime;
@@ -1494,6 +1521,9 @@ void Com_Frame( void ) {
 		msec = com_frameTime - lastTime;
 
 		Cbuf_Execute ();
+#ifdef __3DS__
+		jkaFrameInputTicks += svcGetSystemTick() - jkaInT0;
+#endif
 
 		// mess with msec if needed
 		float fractionMsec=0.0f;
@@ -1509,9 +1539,11 @@ void Com_Frame( void ) {
 #ifdef __3DS__
 		const u64 jkaLogicT0 = svcGetSystemTick();
 #endif
+		JK_Stage("frame server (game logic)");
 		SV_Frame (msec, fractionMsec);
 #ifdef __3DS__
 		jkaLogicSvTicks += svcGetSystemTick() - jkaLogicT0; /* M5B14 LOGICT */
+		JK_Stage("frame after server");
 #endif
 
 
@@ -1541,7 +1573,15 @@ void Com_Frame( void ) {
 			}
 
 			JKWitnessStamp(JK_WP_RENDER_START); /* M5B12 witness wp 2 */
+#ifdef __3DS__
+			{ const u64 jkaClT0 = svcGetSystemTick();
+			  JK_Stage("frame client");
+			  CL_Frame (msec, fractionMsec);
+			  JK_Stage("frame after client");
+			  jkaLogicClTicks += svcGetSystemTick() - jkaClT0; } /* M5B55 CLSPLIT */
+#else
 			CL_Frame (msec, fractionMsec);
+#endif
 			JKWitnessStamp(JK_WP_RENDER_END); /* M5B12 witness wp 3 */
 
 			if ( com_speeds->integer ) {

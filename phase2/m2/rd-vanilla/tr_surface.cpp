@@ -1275,7 +1275,205 @@ static void LerpMeshVertexes (md3Surface_t *surf, float backlerp)
 RB_SurfaceMesh
 =============
 */
+#ifdef __3DS__
+/* JK M5B63 WORLDCACHE
+ *
+ * World faces are static, yet every frame each visible one is copied
+ * into tess, given its colours and texture coordinates by the stage
+ * pass, and fetched by the GL layer into GPU vertices again (about
+ * 11-23 ms a frame for yavin1b's ~750 faces on the console).
+ *
+ * A face whose shader is one pass of generators that cannot change
+ * from frame to frame (tcGen texture/lightmap with no tcMod, rgbGen
+ * identity/identityLighting/vertex/exactVertex/const, alphaGen
+ * identity/skip/vertex/const, no deform, sprite, glow, styles or
+ * vertex lightmap), on the world entity, unfogged and with no dynamic
+ * light, is drawn alone the first time with a capture armed: the GL
+ * layer copies the GPU vertices it fetched for it into the cache block
+ * (exactly what would have been drawn). Later frames add only its
+ * indices, offset to its place in the block; the batch draws from the
+ * block with the normal shader state and no per-vertex work. A face
+ * that cannot be captured (block full, unusual fetch) keeps the normal
+ * path. The block's contents reset when a new world loads.
+ * r_jkWorldCache 0 = off. */
+extern "C" {
+	void *jkaGLWcArenaGet( int wantVerts, int *gotVerts );
+	void jkaGLWcCaptureArm( void *dst, int nverts );
+	int  jkaGLWcCaptureDone( void );
+}
+extern bool g_bRenderGlowingObjects;
+#define JK_WC_VERTS 65536	/* 2 MB of 32-byte vertices */
+static int jkWcCursor = 0;
+static cvar_t *r_jkWorldCache = NULL;
+unsigned jkWcFacesCached = 0, jkWcFacesNormal = 0, jkWcFacesFull = 0;
+
+static void JK_WcMeshClear( void );
+void JK_WcReset( void )
+{
+	jkWcCursor = 0;
+	JK_WcMeshClear();
+}
+
+static qboolean JK_WcShaderOK( shader_t *sh )
+{
+	if ( sh->jkWcState ) return (qboolean)( sh->jkWcState > 0 );
+	qboolean ok = qtrue;
+	if ( sh->numDeforms || sh->sky || sh->sort == SS_PORTAL || sh->hasGlow || !sh->stages || sh->numUnfoggedPasses != 1
+		|| sh->lightmapIndex[0] == LIGHTMAP_BY_VERTEX || sh->entityMergable )
+		ok = qfalse;
+	if ( ok ) {
+		const shaderStage_t *st = &sh->stages[0];
+		if ( !st->active || st->ss || st->glow || st->bundle[0].vertexLightmap || st->bundle[1].vertexLightmap )
+			ok = qfalse;
+		for ( int b = 0; ok && b < 2; b++ ) {
+			const textureBundle_t *tb = &st->bundle[b];
+			if ( b == 1 && !tb->image ) break;
+			if ( tb->numTexMods ) ok = qfalse;
+			else if ( tb->tcGen != TCGEN_TEXTURE && tb->tcGen != TCGEN_LIGHTMAP && tb->tcGen != TCGEN_LIGHTMAP1
+				&& tb->tcGen != TCGEN_LIGHTMAP2 && tb->tcGen != TCGEN_LIGHTMAP3 ) ok = qfalse;
+		}
+		if ( ok ) {
+			switch ( st->rgbGen ) {
+			case CGEN_IDENTITY: case CGEN_IDENTITY_LIGHTING: case CGEN_VERTEX: case CGEN_EXACT_VERTEX: case CGEN_CONST: break;
+			default: ok = qfalse;
+			}
+			switch ( st->alphaGen ) {
+			case AGEN_IDENTITY: case AGEN_SKIP: case AGEN_VERTEX: case AGEN_CONST: break;
+			default: ok = qfalse;
+			}
+		}
+	}
+	sh->jkWcState = ok ? 1 : -1;
+	return ok;
+}
+
+static void JK_WcFlush( void )
+{
+	shader_t *sh = tess.shader;
+	const int fog = tess.fogNum;
+	RB_EndSurface();
+	RB_BeginSurface( sh, fog );
+}
+
+
+/* JK M5B63 WORLDCACHE for STATICMERGE model surfaces (misc_model_static:
+ * yavin1b's trees and rocks, most of its world draws). Their world-space
+ * positions and lightingDiffuse colours are worked out every frame from a
+ * fixed origin, axis and light-grid light, so the result is captured the
+ * same way, keyed on the surface (its LOD and frame), the entity's origin,
+ * axis and light. A change in any of them (a dynamic light nearby, another
+ * LOD) misses the key and draws the normal way. */
+typedef struct {
+	const void *surf;
+	int frame, light;
+	float org[3], ax[3], ldir[3], dl[3];
+	int slot;	/* block vertex + 1; 0 = empty */
+} jkWcMeshKey_t;
+#define JK_WC_MESHKEYS 4096
+static jkWcMeshKey_t *jkWcMesh = NULL;	/* malloc'd on first use: the program's static memory has no room (startup heap carve) */
+unsigned jkWcMeshCached = 0, jkWcMeshFull = 0;
+
+static qboolean JK_WcMeshShaderOK( shader_t *sh )
+{
+	if ( sh->jkWcMeshState ) return (qboolean)( sh->jkWcMeshState > 0 );
+	qboolean ok = qtrue;
+	if ( sh->numDeforms || sh->sky || sh->hasGlow || !sh->stages || sh->numUnfoggedPasses != 1 || sh->entityMergable ) ok = qfalse;
+	if ( ok ) {
+		const shaderStage_t *st = &sh->stages[0];
+		if ( !st->active || st->ss || st->glow || st->bundle[1].image || st->bundle[0].numTexMods || st->bundle[0].tcGen != TCGEN_TEXTURE ) ok = qfalse;
+		if ( ok ) {
+			switch ( st->rgbGen ) {
+			case CGEN_IDENTITY: case CGEN_IDENTITY_LIGHTING: case CGEN_VERTEX: case CGEN_EXACT_VERTEX: case CGEN_CONST: case CGEN_LIGHTING_DIFFUSE: break;
+			default: ok = qfalse;
+			}
+			switch ( st->alphaGen ) {
+			case AGEN_IDENTITY: case AGEN_SKIP: case AGEN_VERTEX: case AGEN_CONST: break;
+			default: ok = qfalse;
+			}
+		}
+	}
+	sh->jkWcMeshState = ok ? 1 : -1;
+	return ok;
+}
+
+static jkWcMeshKey_t *JK_WcMeshFind( const md3Surface_t *surface, const trRefEntity_t *ent, qboolean *found )
+{
+	*found = qfalse;
+	if ( !jkWcMesh ) {
+		static qboolean tried = qfalse;
+		if ( tried ) return NULL;
+		tried = qtrue;
+		jkWcMesh = (jkWcMeshKey_t *)calloc( JK_WC_MESHKEYS, sizeof( jkWcMeshKey_t ) );
+		if ( !jkWcMesh ) return NULL;
+	}
+	unsigned h = (unsigned)(size_t)surface * 2654435761u;
+	const float *o = ent->e.origin;
+	h ^= (unsigned)( (int)( o[0] * 8.0f ) * 73856093 ) ^ (unsigned)( (int)( o[1] * 8.0f ) * 19349663 ) ^ (unsigned)( (int)( o[2] * 8.0f ) * 83492791 );
+	h ^= (unsigned)ent->e.frame * 40503u;
+	for ( int probe = 0; probe < 16; probe++ ) {
+		jkWcMeshKey_t *k = &jkWcMesh[( h + probe ) & ( JK_WC_MESHKEYS - 1 )];
+		if ( !k->slot ) { *found = qfalse; return k; }
+		if ( k->surf == surface && k->frame == ent->e.frame && k->light == ent->ambientLightInt
+			&& k->org[0] == o[0] && k->org[1] == o[1] && k->org[2] == o[2]
+			&& k->ax[0] == ent->e.axis[0][0] && k->ax[1] == ent->e.axis[0][1] && k->ax[2] == ent->e.axis[0][2]
+			&& k->ldir[0] == ent->lightDir[0] && k->ldir[1] == ent->lightDir[1] && k->ldir[2] == ent->lightDir[2]
+			&& k->dl[0] == ent->directedLight[0] && k->dl[1] == ent->directedLight[1] && k->dl[2] == ent->directedLight[2] ) {
+			*found = qtrue; return k;
+		}
+	}
+	*found = qfalse;
+	return NULL;	/* table crowded here: normal path */
+}
+
+static void JK_WcMeshClear( void ) { if ( jkWcMesh ) memset( jkWcMesh, 0, JK_WC_MESHKEYS * sizeof( jkWcMeshKey_t ) ); }
+static void RB_SurfaceMeshFill( md3Surface_t *surface );
+void RB_SurfaceMesh( md3Surface_t *surface ) {
+	if ( !r_jkWorldCache ) r_jkWorldCache = ri.Cvar_Get( "r_jkWorldCache", "1", 0 );
+	const trRefEntity_t *ent = backEnd.currentEntity;
+	if ( jkWorldStaticActive && r_jkWorldCache->integer && !tess.fogNum && !g_bRenderGlowingObjects
+		&& ent->e.oldframe == ent->e.frame && JK_WcMeshShaderOK( tess.shader ) )
+	{
+		qboolean found = qfalse;
+		jkWcMeshKey_t *k = JK_WcMeshFind( surface, ent, &found );
+		const int *tri = (const int *) ( (const byte *)surface + surface->ofsTriangles );
+		const int nIdx = surface->numTriangles * 3;
+		if ( k && found ) {
+			const int base = k->slot - 1;
+			if ( tess.numIndexes && !tess.jkWcMode ) JK_WcFlush();
+			if ( tess.numIndexes + nIdx >= SHADER_MAX_INDEXES - 1 ) JK_WcFlush();
+			tess.jkWcMode = qtrue;
+			glIndex_t *ti = tess.indexes + tess.numIndexes;
+			for ( int i = 0; i < nIdx; i++ ) ti[i] = tri[i] + base;
+			tess.numIndexes += nIdx;
+			jkWcMeshCached++;
+			return;
+		}
+		int got = 0;
+		char *arena = (char *)jkaGLWcArenaGet( JK_WC_VERTS, &got );
+		if ( k && arena && jkWcCursor + surface->numVerts <= got ) {
+			if ( tess.numIndexes ) JK_WcFlush();
+			RB_SurfaceMeshFill( surface );
+			jkaGLWcCaptureArm( arena + (size_t)jkWcCursor * 32, surface->numVerts );
+			JK_WcFlush();
+			if ( jkaGLWcCaptureDone() ) {
+				k->surf = surface; k->frame = ent->e.frame; k->light = ent->ambientLightInt;
+				VectorCopy( ent->e.origin, k->org ); VectorCopy( ent->e.axis[0], k->ax );
+				VectorCopy( ent->lightDir, k->ldir ); VectorCopy( ent->directedLight, k->dl );
+				k->slot = jkWcCursor + 1;
+				jkWcCursor += surface->numVerts;
+			}
+			return;
+		}
+		if ( k ) jkWcMeshFull++;
+	}
+	if ( tess.jkWcMode ) JK_WcFlush();
+	RB_SurfaceMeshFill( surface );
+}
+
+static void RB_SurfaceMeshFill( md3Surface_t *surface ) {
+#else
 void RB_SurfaceMesh(md3Surface_t *surface) {
+#endif
 	int				j;
 	float			backlerp;
 	int				*triangles;
@@ -1293,6 +1491,56 @@ void RB_SurfaceMesh(md3Surface_t *surface) {
 	RB_CHECKOVERFLOW( surface->numVerts, surface->numTriangles*3 );
 
 	LerpMeshVertexes (surface, backlerp);
+#ifdef __3DS__
+	if ( jkWorldStaticActive ) {
+		/* JK M5B55 STATICMERGE (see tr_backend.cpp): this entity's
+		 * vertices go into the batch in world space. Its lightingDiffuse
+		 * colours are worked out first, on the model-space normals with the
+		 * entity's own model-space light direction: line for line the sums
+		 * RB_CalcDiffuseColor would do for this entity alone. Then the
+		 * position and normal are moved by the entity's axis (already
+		 * scaled by ScaleModelAxis) and origin, as the entity matrix did. */
+		extern int jkStaticSurfs;
+		const trRefEntity_t *ent = backEnd.currentEntity;
+		/* JK M5B56 STATICLEAN: only a lightingDiffuse stage reads these
+		 * colours, and nothing reads the normals after this (the merge
+		 * admits no environment maps, specular alpha, deforms or dynamic
+		 * light passes, and the diffuse colours are worked out here), so
+		 * the colours are made only when a stage uses them and the
+		 * normals stay as they are instead of being turned and
+		 * renormalised every vertex every frame. */
+		qboolean needLit = qfalse;
+		for ( int st = 0; st < tess.shader->numUnfoggedPasses; st++ ) {
+			if ( !tess.shader->stages[st].active ) break;
+			if ( tess.shader->stages[st].rgbGen == CGEN_LIGHTING_DIFFUSE ) { needLit = qtrue; break; }
+		}
+		const int ambientLightInt = ent->ambientLightInt;
+		const float *ax0 = ent->e.axis[0], *ax1 = ent->e.axis[1], *ax2 = ent->e.axis[2], *org = ent->e.origin;
+		const int first = tess.numVertexes, n = surface->numVerts;
+		for ( int v = first; v < first + n; v++ ) {
+			float *p = tess.xyz[v], *nm = tess.normal[v];
+			unsigned char *c = tess.vertexColors[v];
+			const float incoming = needLit ? DotProduct( nm, ent->lightDir ) : 0.0f;
+			if ( !needLit ) {
+				/* colours unused by this shader */
+			} else if ( incoming <= 0 ) {
+				*(int *)c = ambientLightInt;
+			} else {
+				int k;
+				k = Q_ftol( ent->ambientLight[0] + incoming * ent->directedLight[0] ); if ( k > 255 ) k = 255; c[0] = k;
+				k = Q_ftol( ent->ambientLight[1] + incoming * ent->directedLight[1] ); if ( k > 255 ) k = 255; c[1] = k;
+				k = Q_ftol( ent->ambientLight[2] + incoming * ent->directedLight[2] ); if ( k > 255 ) k = 255; c[2] = k;
+				c[3] = 255;
+			}
+			const float x = p[0], y = p[1], z = p[2];
+			p[0] = org[0] + x * ax0[0] + y * ax1[0] + z * ax2[0];
+			p[1] = org[1] + x * ax0[1] + y * ax1[1] + z * ax2[1];
+			p[2] = org[2] + x * ax0[2] + y * ax1[2] + z * ax2[2];
+		}
+		if ( needLit ) tess.jkStaticLit = qtrue;
+		jkStaticSurfs++;
+	}
+#endif
 
 	triangles = (int *) ((byte *)surface + surface->ofsTriangles);
 	indexes = surface->numTriangles * 3;
@@ -1321,7 +1569,55 @@ void RB_SurfaceMesh(md3Surface_t *surface) {
 RB_SurfaceFace
 ==============
 */
+#ifdef __3DS__
+static void RB_SurfaceFaceFill( srfSurfaceFace_t *surf );
+
 void RB_SurfaceFace( srfSurfaceFace_t *surf ) {
+	if ( !r_jkWorldCache ) r_jkWorldCache = ri.Cvar_Get( "r_jkWorldCache", "1", 0 );
+	if ( r_jkWorldCache->integer && surf->jkWcSlot >= 0 && !backEnd.projection2D && tess.shader
+		&& backEnd.currentEntity == &tr.worldEntity && !jkWorldStaticActive && !tess.fogNum && !surf->dlightBits
+		&& !g_bRenderGlowingObjects && JK_WcShaderOK( tess.shader ) )
+	{
+		if ( surf->jkWcSlot > 0 ) {
+			const int base = surf->jkWcSlot - 1;
+			const unsigned int *indices = ( const unsigned int * ) ( ( ( const char * ) surf ) + surf->ofsIndices );
+			if ( tess.numIndexes && !tess.jkWcMode ) JK_WcFlush();
+			if ( tess.numIndexes + surf->numIndices >= SHADER_MAX_INDEXES - 1 ) JK_WcFlush();
+			tess.jkWcMode = qtrue;
+			glIndex_t *ti = tess.indexes + tess.numIndexes;
+			for ( int i = 0; i < surf->numIndices; i++ ) ti[i] = indices[i] + base;
+			tess.numIndexes += surf->numIndices;
+			jkWcFacesCached++;
+			return;
+		}
+		int got = 0;
+		char *arena = (char *)jkaGLWcArenaGet( JK_WC_VERTS, &got );
+		if ( arena && jkWcCursor + surf->numPoints <= got ) {
+			/* first sight: draw it alone with the capture armed */
+			if ( tess.numIndexes ) JK_WcFlush();
+			RB_SurfaceFaceFill( surf );
+			jkaGLWcCaptureArm( arena + (size_t)jkWcCursor * 32, surf->numPoints );
+			JK_WcFlush();
+			if ( jkaGLWcCaptureDone() ) {
+				surf->jkWcSlot = jkWcCursor + 1;
+				jkWcCursor += surf->numPoints;
+			} else {
+				surf->jkWcSlot = -1;
+			}
+			jkWcFacesNormal++;
+			return;
+		}
+		jkWcFacesFull++;
+	}
+	if ( tess.jkWcMode ) JK_WcFlush();
+	RB_SurfaceFaceFill( surf );
+	jkWcFacesNormal++;
+}
+
+static void RB_SurfaceFaceFill( srfSurfaceFace_t *surf ) {
+#else
+void RB_SurfaceFace( srfSurfaceFace_t *surf ) {
+#endif
 	int			i, j, k;
 	unsigned int *indices;
 	glIndex_t	*tessIndexes;

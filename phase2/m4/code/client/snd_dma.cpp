@@ -28,6 +28,7 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
  *
  *
  *****************************************************************************/
+#include "../../source/harness_log.h" /* M5B61 HANGWATCH */
 #include "../server/exe_headers.h"
 
 #include "sdl/sdl_sound.h"
@@ -41,6 +42,39 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 #endif
 #ifdef __3DS__
 #include "../../source/jk_loadprof.h" /* M5B37 LOADPROF */
+/* JK M5B60 MUSICAHEAD + SNDSPLIT (cl_mp3.cpp holds the lock and worker) */
+extern "C" {
+void JK_Mp3Lock( void );
+int  JK_Mp3TryLock( void );
+void JK_Mp3Unlock( void );
+void JK_MusAheadKick( int enable );
+void JK_MusAheadShutdown( void );
+int  JK_MusAheadUp( void );
+unsigned long long JK_LogicTick( void );
+extern volatile unsigned long long jkMp3SfxTicks, jkMp3MusicMainTicks, jkMp3LockWaitTicks, jkMusWorkerTicks;
+extern volatile unsigned int jkMp3MusicMainFrames, jkMp3LockWaits, jkMusWorkerFrames, jkMusWorkerBusy;
+}
+int MP3Stream_JkDecodeAheadOne( channel_t *ch, int keepFromByte );
+extern "C" int JKA_SkinPending( void );	/* tr_ghoul2.cpp */
+static volatile unsigned int jkMusSkinOverlap = 0;
+static void S_JkMusAheadInvalidateAll( void );
+/* every public way into the music code: hold the decoder lock and forget
+ * which tracks the worker may decode ahead (the next S_UpdateBackgroundTrack
+ * marks them again), so the worker never sees a track mid-change. */
+struct JkMusGuard
+{
+	JkMusGuard()  { JK_Mp3Lock(); S_JkMusAheadInvalidateAll(); }
+	~JkMusGuard() { JK_Mp3Unlock(); }
+};
+#define JK_MUS_GUARD JkMusGuard jkMusGuardScope
+static cvar_t *s_jkMusicAhead = NULL;
+/* number of the latest music update; tracks stamped with it may be decoded
+ * ahead by the worker until the next music call. */
+static volatile int jkMusSeqCur = 1;
+static unsigned int jkMusFnv = 2166136261u, jkMusFnvBytes = 0;
+static int jkMusUpdateDepth = 0, jkMusStarts = 0;	/* >0 inside S_UpdateBackgroundTrack: its own restarts and loops keep the hash going */
+#else
+#define JK_MUS_GUARD
 #endif
 
 static void S_Play_f(void);
@@ -109,15 +143,25 @@ typedef struct
 	fileHandle_t s_backgroundFile;	// valid handle, else -1 if an MP3 (so that NZ compares still work)
 	wavinfo_t	s_backgroundInfo;
 	int			s_backgroundSamples;
+	//
+	// JK M5B60 MUSICAHEAD: set by the main core after each request, under the
+	// decoder lock; the worker decodes ahead only while iJkAheadSeq is the
+	// latest music update's number. iJkAheadKeep = byte offset of the next
+	// request in chMP3_Bgrnd's window.
+	//
+	int			iJkAheadSeq;
+	int			iJkAheadKeep;
 
 	void Rewind()
 	{
+		iJkAheadSeq = 0;
 		MP3Stream_Rewind( &chMP3_Bgrnd );
 		s_backgroundSamples = sfxMP3_Bgrnd.iSoundLengthInSamples;
 	}
 
 	void SeekTo(float fTime)
 	{
+		iJkAheadSeq = 0;
 		chMP3_Bgrnd.iMP3SlidingDecodeWindowPos = 0;
 		chMP3_Bgrnd.iMP3SlidingDecodeWritePos = 0;
 		MP3Stream_SeekTo( &chMP3_Bgrnd, fTime );
@@ -462,6 +506,14 @@ void S_Init( void ) {
 	s_allowDynamicMusic = Cvar_Get( "s_allowDynamicMusic", "1",       CVAR_ARCHIVE_ND );
 #endif
 	s_debugdynamic      = Cvar_Get( "s_debugdynamic",      "0",       0 );
+#ifdef __3DS__
+	/* M5B60 MUSICAHEAD: 0 = decode music on the main core. M5B61: off by
+	 * default. Its first decode on a console (M5B60, Nate's Dec 26 run)
+	 * came seconds before that run stopped, with the early GPU start
+	 * also running in a level for the first time; neither could be
+	 * ruled out, so both wait until a console run proves them. */
+	s_jkMusicAhead      = Cvar_Get( "s_jkMusicAhead",      "0",       0 );
+#endif
 	s_initsound         = Cvar_Get( "s_initsound",         "1",       CVAR_ARCHIVE | CVAR_LATCH );
 	s_khz               = Cvar_Get( "s_khz",               "44",      CVAR_ARCHIVE | CVAR_LATCH );
 	s_language          = Cvar_Get( "s_language",          "english", CVAR_ARCHIVE | CVAR_NORESTART );
@@ -680,6 +732,9 @@ void S_ReloadAllUsedSounds(void)
 
 void S_Shutdown( void )
 {
+#ifdef __3DS__
+	JK_MusAheadShutdown();	/* M5B60: the worker stops before any sound memory goes */
+#endif
 	if ( !s_soundStarted ) {
 		return;
 	}
@@ -1072,6 +1127,12 @@ void S_memoryLoad(sfx_t	*sfx)
 	unsigned long long jkT0 = jkProfNow(); /* M5B37 LOADPROF */
 	qboolean jkLoaded = S_LoadSound( sfx );
 	jkProfTicks[JKP_SNDREG] += jkProfNow() - jkT0;
+	{	/* M5B60 SNDSLOW: a sound that took long to load while playing */
+		const double jkMs = (jkProfNow() - jkT0) / 268111.856;
+		static int jkSlowLines = 0;
+		if (jkMs > 40.0 && cls.state == CA_ACTIVE && jkSlowLines++ < 64)
+			Com_Printf("M5B60 SNDSLOW %s %.0f ms (%d bytes)\n", sfx->sSoundName, jkMs, sfx->iSoundLengthInSamples * 2);
+	}
 	jkProfCount[JKP_SNDREG]++;
 	if ( !jkLoaded )
 #else
@@ -2018,6 +2079,14 @@ void S_AddLoopSounds (void)
 		if (left_total == 0 && right_total == 0)
 			continue;		// not audible
 
+#ifdef __3DS__
+		/* JK M5B49 SNDCAP: with a capped pool, a loop queued earlier this
+		 * frame could have been dropped by a later load; never hand the
+		 * mixer a sound with no data. */
+		if (!loop->sfx->bInMemory || !loop->sfx->pSoundData)
+			continue;
+#endif
+
 		// allocate a channel
 		ch = S_PickChannel(0, 0);
 		if (!ch)
@@ -2712,6 +2781,46 @@ S_Update
 Called once each time through the main loop
 ============
 */
+#ifdef __3DS__
+/* JK M5B60 SNDSPLIT: where the sound frame goes, every 600 frames:
+ * [0] music (S_UpdateBackgroundTrack: disk reads, decode, raw copy),
+ * [1] channel scan + begin painting, [2] mixing (incl. MP3-kept voices
+ * decoded as they play), [3] submit to the DSP, [4] lip sync. */
+static unsigned long long jkSndSplit[5] = { 0 };
+unsigned jkSndRingSilenced = 0;	/* M5B66 SNDRING */
+static int jkSndSplitFrames = 0;
+
+static void S_JkSndSplitFrame( void )
+{
+	if (++jkSndSplitFrames < 600)
+	{
+		return;
+	}
+	const double tpm = 268111.856;	/* SYSCLOCK_ARM11 ticks per ms */
+	const double f = (double)jkSndSplitFrames;
+	Com_Printf("M5B60 SNDSPLIT 600f music=%.2f (main decode %.2f, %u frames) scan=%.2f mix=%.2f (mp3 voices %.2f) submit=%.2f lips=%.2f ahead=%.2f (%u frames, busy %u, skinoverlap %u, on=%d up=%d) lockwait=%.3f (%u) ms/frame\n",
+			   jkSndSplit[0] / tpm / f, jkMp3MusicMainTicks / tpm / f, jkMp3MusicMainFrames,
+			   jkSndSplit[1] / tpm / f, jkSndSplit[2] / tpm / f, jkMp3SfxTicks / tpm / f,
+			   jkSndSplit[3] / tpm / f, jkSndSplit[4] / tpm / f,
+			   jkMusWorkerTicks / tpm / f, jkMusWorkerFrames, jkMusWorkerBusy, jkMusSkinOverlap,
+			   s_jkMusicAhead ? s_jkMusicAhead->integer : -1, JK_MusAheadUp(),
+			   jkMp3LockWaitTicks / tpm / f, jkMp3LockWaits);
+	{	/* M5B66 SNDROOM / SNDRING */
+		extern unsigned jkSndRoomKept;
+		Com_Printf("M5B66 SNDROOM sound data %.1f MB, loads past the cap that kept every older sound: %u; SNDRING silence filled ahead after long frames: %u\n",
+				   (Z_MemSize(TAG_SND_RAWDATA) + Z_MemSize(TAG_SND_MP3STREAMHDR)) / 1048576.0, jkSndRoomKept, jkSndRingSilenced);
+		jkSndRoomKept = 0; jkSndRingSilenced = 0;
+	}
+	for (int i = 0; i < 5; i++) jkSndSplit[i] = 0;
+	jkSndSplitFrames = 0;
+	JK_Mp3Lock();	/* the worker adds to its counters under the lock */
+	jkMp3MusicMainTicks = 0; jkMp3MusicMainFrames = 0; jkMp3SfxTicks = 0;
+	jkMusWorkerTicks = 0; jkMusWorkerFrames = 0; jkMusWorkerBusy = 0; jkMusSkinOverlap = 0;
+	JK_Mp3Unlock();
+	jkMp3LockWaitTicks = 0; jkMp3LockWaits = 0;
+}
+#endif
+
 void S_Update( void ) {
 	int			i;
 	channel_t	*ch;
@@ -2743,6 +2852,9 @@ void S_Update( void ) {
 		//	Com_Printf ("----(%i)---- painted: %i, SND %.2fMB\n", total, s_paintedtime, totalMeg/1024.0f/1024.0f);
 	}
 
+#ifdef __3DS__
+	const unsigned long long jkSndT0 = JK_LogicTick();	/* M5B60 SNDSPLIT */
+#endif
 	// The Open AL code, handles background music in the S_UpdateRawSamples function
 #ifdef USE_OPENAL
 	if (!s_UseOpenAL)
@@ -2751,9 +2863,18 @@ void S_Update( void ) {
 		// add raw data from streamed samples
 		S_UpdateBackgroundTrack();
 	}
+#ifdef __3DS__
+	jkSndSplit[0] += JK_LogicTick() - jkSndT0;
+#endif
 
 	// mix some sound
 	S_Update_();
+#ifdef __3DS__
+	/* M5B60 MUSICAHEAD: wake the worker now, while the main core goes on to
+	 * the game and the renderer and stays out of the decoder */
+	JK_MusAheadKick( s_jkMusicAhead ? s_jkMusicAhead->integer : 0 );
+	S_JkSndSplitFrame();
+#endif
 }
 
 void S_GetSoundtime(void)
@@ -3066,9 +3187,15 @@ void S_Update_(void) {
 
 		const int s_oldpaintedtime = s_paintedtime;
 
+#ifdef __3DS__
+		unsigned long long jkT = JK_LogicTick();	/* M5B60 SNDSPLIT */
+#endif
 		// clear any sound effects that end before the current time,
 		// and start any new sounds
 		S_ScanChannelStarts();
+#ifdef __3DS__
+		{ unsigned long long n = JK_LogicTick(); jkSndSplit[1] += n - jkT; jkT = n; }
+#endif
 
 		// mix ahead of current position
 		endtime = (int)(s_soundtime + s_mixahead->value * dma.speed);
@@ -3085,11 +3212,44 @@ void S_Update_(void) {
 
 		SNDDMA_BeginPainting ();
 
+#ifdef __3DS__
+		{ unsigned long long n = JK_LogicTick(); jkSndSplit[1] += n - jkT; jkT = n; }
+#endif
 		S_PaintChannels (endtime);
+#ifdef __3DS__
+		{	/* M5B66 SNDRING: silence the rest of the ring past what was just
+			 * painted, so a frame longer than the mix-ahead plays silence, not
+			 * sound painted a whole ring ago; count the times the play position
+			 * had passed the last painted sample (a gap was heard). */
+			static unsigned jkLastEnd = 0;
+			if (jkLastEnd && (unsigned)s_soundtime > jkLastEnd && (unsigned)s_soundtime - jkLastEnd < 0x40000000u) jkSndRingSilenced++;
+			jkLastEnd = endtime;
+			const int full = dma.samples / dma.channels;
+			const int from = (int)endtime, to = s_soundtime + full - 64;
+			if (to > from && dma.buffer && dma.samplebits == 16)
+			{
+				short *buf = (short *)dma.buffer;
+				int a = from % full, n = to - from;
+				while (n > 0)
+				{
+					const int run = (full - a < n) ? full - a : n;
+					memset(buf + a * dma.channels, 0, (size_t)run * dma.channels * sizeof(short));
+					n -= run; a = 0;
+				}
+			}
+		}
+		{ unsigned long long n = JK_LogicTick(); jkSndSplit[2] += n - jkT; jkT = n; }
+#endif
 
 		SNDDMA_Submit ();
+#ifdef __3DS__
+		{ unsigned long long n = JK_LogicTick(); jkSndSplit[3] += n - jkT; jkT = n; }
+#endif
 
 		S_DoLipSynchs( s_oldpaintedtime );
+#ifdef __3DS__
+		jkSndSplit[4] += JK_LogicTick() - jkT;
+#endif
 #ifdef USE_OPENAL
 	}
 #endif
@@ -3743,6 +3903,7 @@ static void S_StopMusic_f( void ) {
 //
 static void S_SetDynamicMusic_f(void)
 {
+	JK_MUS_GUARD;	/* M5B60 MUSICAHEAD */
 	int c = Cmd_Argc();
 
 	if ( c == 2 )
@@ -4008,6 +4169,13 @@ int S_FindWavChunk( fileHandle_t f, const char *chunk ) {
 //
 qboolean S_FileExists( const char *psFilename )
 {
+#ifdef __3DS__
+	/* JK M5B60: found the way FS_FOpenFileRead finds it, without opening it
+	 * (an open of a pk3 file "unique" reopened the pk3: ~130 ms in the
+	 * emulator at every music loop). */
+	extern qboolean JK_FS_FileExistsQuick( const char *filename );
+	return JK_FS_FileExistsQuick( psFilename );
+#endif
 	fileHandle_t fhTemp;
 
 	FS_FOpenFileRead (psFilename, &fhTemp, qtrue);	// qtrue so I can fclose the handle without closing a PAK
@@ -4093,12 +4261,19 @@ static void FreeMusic( MusicInfo_t *pMusicInfo )
 //
 void S_UnCacheDynamicMusic( void )
 {
+	JK_MUS_GUARD;	/* M5B60 MUSICAHEAD */
 	for (int i = eBGRNDTRACK_DATABEGIN; i != eBGRNDTRACK_DATAEND; i++)
 	{
 		FreeMusic( &tMusic_Info[i]);
 	}
 }
 
+#ifdef __3DS__
+static unsigned long long jkMusLoopT[5];	/* M5B60 MUSICLOOP test timers: open read valid init stop */
+#define JKML(i, x) do { const unsigned long long jkMl0 = JK_LogicTick(); x; jkMusLoopT[i] = JK_LogicTick() - jkMl0; } while (0)
+#else
+#define JKML(i, x) x
+#endif
 static qboolean S_StartBackgroundTrack_Actual( MusicInfo_t *pMusicInfo, qboolean qbDynamic, const char *intro, const char *loop )
 {
 	int		len;
@@ -4113,9 +4288,22 @@ static qboolean S_StartBackgroundTrack_Actual( MusicInfo_t *pMusicInfo, qboolean
 													//	if COM_DefaultExtension didn't have room to add it on.
 	COM_DefaultExtension( name, sizeof( name ), ".mp3" );
 
+#ifdef __3DS__
+	/* JK M5B60 MUSICREWIND: a streamed track looping onto itself keeps its
+	 * open file and goes back to its start, instead of closing the file and
+	 * opening it again (15-20 ms each in the emulator, more on the SD card).
+	 * Everything after the open (first read, header check, decoder init)
+	 * runs as before. */
+	const qboolean jkRewind = (qboolean)( !qbDynamic && !pMusicInfo->pLoadedData && pMusicInfo->bIsMP3 &&
+		pMusicInfo->s_backgroundFile > 0 && pMusicInfo->iLoadedDataLen > 0 &&
+		!Q_stricmp( name, pMusicInfo->sfxMP3_Bgrnd.sSoundName ) && !Q_stricmpn( name + strlen( name ) - 4, ".mp3", 4 ) &&
+		FS_Seek( pMusicInfo->s_backgroundFile, 0, FS_SEEK_SET ) == 0 );
+	jkMusLoopT[0] = jkMusLoopT[4] = 0;
+	if (!jkRewind)
+#endif
 	// close the background track, but DON'T reset s_rawend (or remaining music bits that haven't been output yet will be cut off)
 	//
-	S_StopBackgroundTrack_Actual( pMusicInfo );
+	JKML(4, S_StopBackgroundTrack_Actual( pMusicInfo ));
 
 	pMusicInfo->bIsMP3 = qfalse;
 
@@ -4136,9 +4324,22 @@ static qboolean S_StartBackgroundTrack_Actual( MusicInfo_t *pMusicInfo, qboolean
 		{
 			pMusicInfo->s_backgroundFile = -1;
 		}
+#ifdef __3DS__
+		else if (jkRewind)
+		{
+			/* M5B60 MUSICREWIND: same file, already at its start */
+		}
+#endif
 		else
 		{
-			pMusicInfo->iLoadedDataLen = FS_FOpenFileRead( name, &pMusicInfo->s_backgroundFile, qtrue );
+			JKML(0, pMusicInfo->iLoadedDataLen = FS_FOpenFileRead( name, &pMusicInfo->s_backgroundFile, qtrue ));
+#ifdef __3DS__
+			if (!qbDynamic && pMusicInfo->s_backgroundFile > 0)
+			{	/* M5B66 ZIPREWIND: the loop's rewind then reads nothing from the card */
+				extern void FS_JkZipKeepStart( fileHandle_t f );
+				FS_JkZipKeepStart( pMusicInfo->s_backgroundFile );
+			}
+#endif
 		}
 
 		if (!pMusicInfo->s_backgroundFile)
@@ -4188,19 +4389,22 @@ static qboolean S_StartBackgroundTrack_Actual( MusicInfo_t *pMusicInfo, qboolean
 		}
 		else
 		{
-			pbMP3DataSegment = MP3MusicStream_ReadFromDisk(pMusicInfo, 0, iInitialMP3ReadSize);
+			JKML(1, pbMP3DataSegment = MP3MusicStream_ReadFromDisk(pMusicInfo, 0, iInitialMP3ReadSize));
 		}
 
-		if (MP3_IsValid(name, pbMP3DataSegment, iInitialMP3ReadSize, qtrue /*bStereoDesired*/))
+		qboolean jkValid;
+		JKML(2, jkValid = MP3_IsValid(name, pbMP3DataSegment, iInitialMP3ReadSize, qtrue /*bStereoDesired*/));
+		if (jkValid)
 		{
 			// init stream struct...
 			//
 			memset(&pMusicInfo->streamMP3_Bgrnd,0,sizeof(pMusicInfo->streamMP3_Bgrnd));
-			char *psError = C_MP3Stream_DecodeInit( &pMusicInfo->streamMP3_Bgrnd, pbMP3DataSegment, pMusicInfo->iLoadedDataLen,
+			char *psError;
+			JKML(3, psError = C_MP3Stream_DecodeInit( &pMusicInfo->streamMP3_Bgrnd, pbMP3DataSegment, pMusicInfo->iLoadedDataLen,
 													dma.speed,
 													16,		// sfx->width * 8,
 													qtrue	// bStereoDesired
-													);
+													));
 
 
 			if (psError == NULL)
@@ -4554,6 +4758,15 @@ void S_RestartMusic( void )
 //
 void S_StartBackgroundTrack( const char *intro, const char *loop, qboolean bCalledByCGameStart )
 {
+	JK_MUS_GUARD;	/* M5B60 MUSICAHEAD */
+#ifdef __3DS__
+	if (jkMusUpdateDepth == 0)	/* M5B60 MUSICFNV: a start from outside the music code begins a new hash */
+	{
+		jkMusFnv = 2166136261u;
+		jkMusFnvBytes = 0;
+		jkMusStarts++;
+	}
+#endif
 	bMusic_IsDynamic = qfalse;
 
 	if (!s_soundStarted)
@@ -4701,6 +4914,7 @@ void S_StartBackgroundTrack( const char *intro, const char *loop, qboolean bCall
 
 void S_StopBackgroundTrack( void )
 {
+	JK_MUS_GUARD;	/* M5B60 MUSICAHEAD */
 	for (int i=0; i<eBGRNDTRACK_NUMBEROF; i++)
 	{
 		S_StopBackgroundTrack_Actual( &tMusic_Info[i] );
@@ -4806,6 +5020,10 @@ static qboolean S_UpdateBackgroundTrack_Actual( MusicInfo_t *pMusicInfo, qboolea
 				// in-mem...
 				//
 				qbForceFinish = (MP3Stream_GetSamples( &pMusicInfo->chMP3_Bgrnd, iStartingSampleNum, fileBytes/2, (short*) raw, qtrue ))?qfalse:qtrue;
+#ifdef __3DS__
+				pMusicInfo->iJkAheadKeep = (iStartingSampleNum + fileSamples) * 4;	/* M5B60: next request's byte in the window */
+				pMusicInfo->iJkAheadSeq  = qbForceFinish ? 0 : jkMusSeqCur;
+#endif
 
 				//Com_Printf(S_COLOR_YELLOW "Music time remaining: %f seconds\n", MP3Stream_GetRemainingTimeInSeconds( &pMusicInfo->chMP3_Bgrnd.MP3StreamHeader ));
 			}
@@ -4819,6 +5037,10 @@ static qboolean S_UpdateBackgroundTrack_Actual( MusicInfo_t *pMusicInfo, qboolea
 				pMusicInfo->chMP3_Bgrnd.MP3StreamHeader.pbSourceData = pbScrolledStreamData - pMusicInfo->chMP3_Bgrnd.MP3StreamHeader.iSourceReadIndex;
 
 				qbForceFinish = (MP3Stream_GetSamples( &pMusicInfo->chMP3_Bgrnd, iStartingSampleNum, fileBytes/2, (short*) raw, qtrue ))?qfalse:qtrue;
+#ifdef __3DS__
+				pMusicInfo->iJkAheadKeep = (iStartingSampleNum + fileSamples) * 4;	/* M5B60: next request's byte in the window */
+				pMusicInfo->iJkAheadSeq  = qbForceFinish ? 0 : jkMusSeqCur;
+#endif
 			}
 		}
 		else
@@ -4837,6 +5059,22 @@ static qboolean S_UpdateBackgroundTrack_Actual( MusicInfo_t *pMusicInfo, qboolea
 			S_ByteSwapRawSamples( fileSamples, pMusicInfo->s_backgroundInfo.width, pMusicInfo->s_backgroundInfo.channels, raw );
 		}
 
+#ifdef __3DS__
+		/* M5B60 MUSICFNV: a hash of the first 1,000,000 music bytes handed to
+		 * the mixer (all tracks, in order), printed once: the same music must
+		 * give the same hash whoever decoded it (s_jkMusicAhead 1 or 0). */
+		if (pMusicInfo->bIsMP3 && jkMusFnvBytes < 1000000u)
+		{
+			const int n = (int)((1000000u - jkMusFnvBytes) < (unsigned)fileBytes ? (1000000u - jkMusFnvBytes) : (unsigned)fileBytes);
+			for (int k = 0; k < n; k++) { jkMusFnv = (jkMusFnv ^ raw[k]) * 16777619u; }
+			jkMusFnvBytes += n;
+			if (jkMusFnvBytes >= 1000000u)
+			{
+				Com_Printf("M5B60 MUSICFNV first=1000000 bytes since start %d fnv=%08x ahead=%d (%s)\n", jkMusStarts, jkMusFnv,
+						   s_jkMusicAhead ? s_jkMusicAhead->integer : -1, pMusicInfo->sfxMP3_Bgrnd.sSoundName);
+			}
+		}
+#endif
 		// add to raw buffer
 		S_RawSamples(	fileSamples, pMusicInfo->s_backgroundInfo.rate,
 						pMusicInfo->s_backgroundInfo.width, pMusicInfo->s_backgroundInfo.channels, raw, pMusicInfo->fSmoothedOutVolume,
@@ -4864,10 +5102,24 @@ static qboolean S_UpdateBackgroundTrack_Actual( MusicInfo_t *pMusicInfo, qboolea
 				Q_strncpyz( sTestName, sMusic_BackgroundLoop, sizeof(sTestName));
 				COM_DefaultExtension(sTestName, sizeof(sTestName), ".mp3");
 
+#ifdef __3DS__
+				const unsigned long long jkLp0 = JK_LogicTick();
+				const qboolean jkLoopExists = S_FileExists( sTestName );
+				const unsigned long long jkLp1 = JK_LogicTick();
+				if (jkLoopExists)
+				{
+					S_StartBackgroundTrack_Actual( pMusicInfo, qfalse, sMusic_BackgroundLoop, sMusic_BackgroundLoop );
+					const unsigned long long jkLp2 = JK_LogicTick();
+					Com_Printf("M5B60 MUSICLOOP %s exists=%.1f restart=%.1f ms (open=%.1f read=%.1f valid=%.1f init=%.1f stop=%.1f)\n", sTestName,
+							   (jkLp1 - jkLp0) / 268111.856, (jkLp2 - jkLp1) / 268111.856,
+							   jkMusLoopT[0] / 268111.856, jkMusLoopT[1] / 268111.856, jkMusLoopT[2] / 268111.856, jkMusLoopT[3] / 268111.856, jkMusLoopT[4] / 268111.856);
+				}
+#else
 				if (S_FileExists( sTestName ))
 				{
 					S_StartBackgroundTrack_Actual( pMusicInfo, qfalse, sMusic_BackgroundLoop, sMusic_BackgroundLoop );
 				}
+#endif
 				else
 				{
 					// proposed file doesn't exist, but this may be a dynamic track we're wanting to loop,
@@ -4970,7 +5222,97 @@ static void S_CheckDynamicMusicState(void)
 	S_HandleDynamicMusicStateChange();
 }
 
+#ifdef __3DS__
+static void S_JkMusAheadInvalidateAll( void )
+{
+	for (int i = 0; i < eBGRNDTRACK_NUMBEROF; i++)
+	{
+		tMusic_Info[i].iJkAheadSeq = 0;
+	}
+}
+
+/* M5B60: how many source bytes a streamed track must have loaded past its
+ * read point before the worker decodes a frame from it (the largest MP3
+ * frame is 1441 bytes); below that the main core reads the disk and
+ * decodes, exactly as before. MP3MusicStream_ReadFromDisk appends 10000
+ * bytes at (ReadPos - WindowPos) into a 20000-byte buffer and only scrolls
+ * once more than half is used, so while more than half is in use the
+ * worker also leaves the 4096 bytes the main core's next request asks for:
+ * then that request needs no disk read until the scroll has happened. */
+#define JK_MUSAHEAD_SRC_MARGIN		2048
+#define JK_MUSAHEAD_SRC_MARGIN_FULL	(4096 + 2048)
+
+static qboolean S_JkMusAheadDue( MusicInfo_t *m )
+{
+	if (m->iJkAheadSeq == 0 || m->iJkAheadSeq != jkMusSeqCur)	return qfalse;
+	if (!m->bIsMP3 || !m->chMP3_Bgrnd.thesfx)					return qfalse;
+	const MP3STREAM *st = &m->chMP3_Bgrnd.MP3StreamHeader;
+	if (m->s_backgroundFile == -1)
+	{
+		return (m->pLoadedData != NULL) ? qtrue : qfalse;	/* whole track in memory */
+	}
+	if (m->s_backgroundFile > 0)
+	{
+		/* streamed: only bytes already read into the disk window */
+		if (st->iSourceReadIndex < m->iMP3MusicStream_DiskWindowPos)	return qfalse;
+		const int margin = (m->iMP3MusicStream_DiskReadPos - m->iMP3MusicStream_DiskWindowPos > iMP3MusicStream_DiskBufferSize/2)
+							? JK_MUSAHEAD_SRC_MARGIN_FULL : JK_MUSAHEAD_SRC_MARGIN;
+		return (m->iMP3MusicStream_DiskReadPos - st->iSourceReadIndex >= margin) ? qtrue : qfalse;
+	}
+	return qfalse;
+}
+
+/* worker side (core 2): one decoded frame per due track, under the lock.
+ * -1 = the main core is in the sound code right now. */
+int S_JkMusicAheadPass( void )
+{
+	if (!JK_Mp3TryLock())
+	{
+		return -1;
+	}
+	unsigned long long t0 = JK_LogicTick();
+	int n = 0;
+	if (JKA_SkinPending())
+	{
+		jkMusSkinOverlap++;	/* skin jobs queued while this pass runs */
+	}
+	for (int i = 0; i < eBGRNDTRACK_NUMBEROF; i++)
+	{
+		MusicInfo_t *m = &tMusic_Info[i];
+		if (S_JkMusAheadDue(m))
+		{
+			n += MP3Stream_JkDecodeAheadOne(&m->chMP3_Bgrnd, m->iJkAheadKeep);
+		}
+	}
+	jkMusWorkerTicks += JK_LogicTick() - t0;
+	jkMusWorkerFrames += n;
+	JK_Mp3Unlock();
+	return n;
+}
+#endif
+
+static void S_UpdateBackgroundTrack_Body( void );
+
 static void S_UpdateBackgroundTrack( void )
+{
+#ifdef __3DS__
+	{
+		JK_MUS_GUARD;
+		jkMusSeqCur = (jkMusSeqCur >= 0x7FFFFFF0) ? 1 : (jkMusSeqCur + 1);
+		jkMusUpdateDepth++;
+		JK_Stage("music update (decode, disk read)");
+		S_UpdateBackgroundTrack_Body();
+		JK_Stage("music after update");
+		jkMusUpdateDepth--;
+	}
+	/* the worker is woken at the end of S_Update, after the mixing (which
+	 * decodes MP3-kept voices under the same lock), not here */
+#else
+	S_UpdateBackgroundTrack_Body();
+#endif
+}
+
+static void S_UpdateBackgroundTrack_Body( void )
 {
 	if (bMusic_IsDynamic)
 	{
@@ -5090,6 +5432,10 @@ static void S_UpdateBackgroundTrack( void )
 
 
 cvar_t *s_soundpoolmegs = NULL;
+#ifdef __3DS__
+#include <malloc.h>	/* M5B66 SNDROOM: mallinfo */
+unsigned jkSndRoomKept = 0;	/* M5B66 SNDROOM: loads past the cap that kept every older sound */
+#endif
 
 
 // currently passing in sfx as a param in case I want to do something with it later.
@@ -5102,8 +5448,26 @@ byte *SND_malloc(int iSize, sfx_t *sfx)
 	//
 	if (s_soundpoolmegs && s_soundpoolmegs->integer < 0)
 	{
+#ifdef __3DS__
+		/* JK M5B66 SNDROOM: in play, a sound past the 10 MB cap no longer
+		 * drops an older one while main memory still has more than 8 MB
+		 * free, up to 14 MB of sound in all: every drop is a reload from
+		 * the SD card the next time that sound plays (M5B65 console:
+		 * 9.8 MB free in yavin2 with the cap full). While loading, the cap
+		 * works as before (memory is tight then, ~1.2 MB free). */
+		const int jkSndCap = (-s_soundpoolmegs->integer) * 1024 * 1024;
+		extern int M4_CLSState(void);
+		const int jkInPlay = (M4_CLSState() == 7 /* CA_ACTIVE */);
+#endif
 		while ( (Z_MemSize(TAG_SND_RAWDATA) + Z_MemSize(TAG_SND_MP3STREAMHDR)) > ((-s_soundpoolmegs->integer) * 1024 * 1024))
 		{
+#ifdef __3DS__
+			if (jkInPlay && (Z_MemSize(TAG_SND_RAWDATA) + Z_MemSize(TAG_SND_MP3STREAMHDR)) <= jkSndCap + 4 * 1024 * 1024)
+			{
+				struct mallinfo jkMi = mallinfo();
+				if (jkMi.fordblks > 8 * 1024 * 1024) { jkSndRoomKept++; break; }
+			}
+#endif
 			int iBytesFreed = SND_FreeOldestSound(sfx);
 			if (iBytesFreed == 0)
 				break;	// sanity
@@ -5123,6 +5487,18 @@ void SND_setup()
 	{
 		Cvar_Set("s_soundpoolmegs", "0");
 	}
+#ifdef __3DS__
+	/* JK M5B49 SNDCAP: a negative pool size is the engine's own
+	 * running cap (SND_malloc drops the least recently played sound,
+	 * never one a channel is playing, whenever loaded sound data
+	 * passes it; a dropped sound reloads from the pk3 the next time
+	 * it plays). m5b48: yavin1b held 19 MB of sound in main memory
+	 * and the heap ran dry 12 s into play. 10 MB keeps the level's
+	 * working set and frees ~9 MB for everything else. Forced, so an
+	 * old archived value in openjk_sp.cfg cannot undo it. */
+	Cvar_Set("s_soundpoolmegs", "-10");
+	Com_Printf("M5B49 SNDCAP sound data capped at 10 MB (least recently played sounds reload on demand)\n");
+#endif
 
 //	Com_Printf("Sound memory manager started\n");
 }
@@ -5245,6 +5621,26 @@ void S_FreeAllSFXMem(void)
 //
 // new param is so we can be usre of not freeing ourselves (without having to rely on possible uninitialised timers etc)
 //
+#ifdef __3DS__
+/* JK M5B49 SNDCAP: true when a channel is mixing this sound, or a looping
+ * sound queued this frame will become a channel at S_Update. Such a sound
+ * must never be freed: the mixer would read freed memory. */
+static qboolean SND_SfxInUse(const sfx_t *sfx)
+{
+	for (int iChannel = 0; iChannel < MAX_CHANNELS; iChannel++)
+	{
+		if (s_channels[iChannel].thesfx == sfx)
+			return qtrue;
+	}
+	for (int iLoop = 0; iLoop < numLoopSounds; iLoop++)
+	{
+		if (loopSounds[iLoop].sfx == sfx)
+			return qtrue;
+	}
+	return qfalse;
+}
+#endif
+
 int SND_FreeOldestSound(sfx_t *pButNotThisOne /* = NULL */)
 {
 	int iBytesFreed = 0;
@@ -5273,6 +5669,10 @@ int SND_FreeOldestSound(sfx_t *pButNotThisOne /* = NULL */)
 					if (ch->thesfx == sfx)
 						break;	// damn, being used
 				}
+#ifdef __3DS__
+				if (iChannel == MAX_CHANNELS && SND_SfxInUse(sfx))
+					iChannel = 0;	// JK M5B49: a queued looping sound counts as in use
+#endif
 				if (iChannel == MAX_CHANNELS)
 				{
 					// this sfx_t struct wasn't used by any channels, so we can lose it...
@@ -5290,6 +5690,13 @@ int SND_FreeOldestSound(sfx_t *pButNotThisOne /* = NULL */)
 
 		Com_DPrintf("SND_FreeOldestSound: freeing sound %s\n", sfx->sSoundName);
 
+#ifdef __3DS__
+		{	/* M5B66 SNDKEEP: while loading, pack a not-yet-packed sound before the cap drops it */
+			extern int M4_CLSState(void);
+			extern void JK_SndPackEvict(sfx_t *sfx);
+			if (M4_CLSState() != 7 /* CA_ACTIVE */) JK_SndPackEvict(sfx);
+		}
+#endif
 		iBytesFreed = SND_FreeSFXMem(sfx);
 	}
 
@@ -5339,6 +5746,10 @@ qboolean SND_RegisterAudio_LevelLoadEnd(qboolean bDeleteEverythingNotUsedThisLev
 					bDeleteThis = (qboolean)(sfx->iLastLevelUsedOn < re.RegisterMedia_GetLevel());
 				}
 
+#ifdef __3DS__
+				if (bDeleteThis && SND_SfxInUse(sfx))
+					bDeleteThis = qfalse;	// JK M5B49: never free a sound that is playing
+#endif
 				if (bDeleteThis)
 				{
 					Com_DPrintf( "Dumping sfx_t \"%s\"\n",sfx->sSoundName);

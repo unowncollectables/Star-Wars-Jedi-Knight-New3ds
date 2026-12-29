@@ -2387,11 +2387,31 @@ bIsImageFile
 builds path and scans for valid image extentions
 =================
 */
+#ifdef __3DS__
+extern qboolean JK_FS_FileExistsQuick( const char *filename ); /* M5B58 QUICKEXISTS (files.cpp) */
+#endif
 static qboolean IsImageFile(const char* dirptr, const char* skinname, qboolean building)
 {
 	char fpath[MAX_QPATH];
 	int f;
 
+#ifdef __3DS__
+	/* JK M5B58 QUICKEXISTS: same answer (an icon in .jpg, .png or .tga),
+	 * found without opening the pk3 again for each icon. */
+	/* test only: set jk_iconcheckverify 1 to also run the old check and log any difference */
+	const int jkVerify = Cvar_VariableIntegerValue( "jk_iconcheckverify" );
+	qboolean jkQuick = qfalse;
+	if ( !building )
+	{
+		static const char *const exts[3] = { "jpg", "png", "tga" };
+		for ( int e = 0; e < 3 && !jkQuick; e++ )
+		{
+			Com_sprintf(fpath, MAX_QPATH, "models/players/%s/icon_%s.%s", dirptr, skinname, exts[e]);
+			if ( JK_FS_FileExistsQuick( fpath ) ) jkQuick = qtrue;
+		}
+		if ( !jkVerify ) return jkQuick;
+	}
+#endif
 
 	Com_sprintf(fpath, MAX_QPATH, "models/players/%s/icon_%s.jpg", dirptr, skinname);
 	ui.FS_FOpenFile(fpath, &f, FS_READ);
@@ -2405,6 +2425,17 @@ static qboolean IsImageFile(const char* dirptr, const char* skinname, qboolean b
 		Com_sprintf(fpath, MAX_QPATH, "models/players/%s/icon_%s.tga", dirptr, skinname);
 		ui.FS_FOpenFile(fpath, &f, FS_READ);
 	}
+#ifdef __3DS__
+	if ( !building )
+	{
+		if ( f ) ui.FS_FCloseFile(f);
+		static int jkChecks = 0, jkDiffs = 0;
+		jkChecks++;
+		if ( (f != 0) != (jkQuick != 0) ) { jkDiffs++; Com_Printf( "M5B58 ICONCHECK differs: %s/%s old=%d quick=%d\n", dirptr, skinname, f != 0, (int)jkQuick ); }
+		if ( ( jkChecks & 63 ) == 0 ) Com_Printf( "M5B58 ICONCHECK verify checks=%d differences=%d\n", jkChecks, jkDiffs );
+		return (qboolean)( f != 0 );
+	}
+#endif
 	if (f)
 	{
 		ui.FS_FCloseFile(f);
@@ -2484,7 +2515,13 @@ static void UI_BuildPlayerModel_List( qboolean inGameLoad )
 	uiInfo.playerSpecies = (playerSpeciesInfo_t *)malloc(uiInfo.playerSpeciesMax * sizeof(playerSpeciesInfo_t));
 
 	// iterate directory of all player models
+#ifdef __3DS__
+	unsigned long long jkPmT = jkProfNow(), jkPmList = 0, jkPmChoice = 0, jkPmSkinList = 0, jkPmIcon = 0; /* M5B58 PMSPLIT */
+#endif
 	numdirs = ui.FS_GetFileList("models/players", "/", dirlist, dirListSize );
+#ifdef __3DS__
+	jkPmList += jkProfNow() - jkPmT;
+#endif
 	dirptr  = dirlist;
 	for (i=0; i<numdirs; i++,dirptr+=dirlen+1)
 	{
@@ -2509,16 +2546,33 @@ static void UI_BuildPlayerModel_List( qboolean inGameLoad )
 			continue;
 
 		Com_sprintf(fpath, sizeof(fpath), "models/players/%s/PlayerChoice.txt", dirptr);
+#ifdef __3DS__
+		/* JK M5B58 QUICKEXISTS: read the file through the shared pk3
+		 * handle (FS_ReadFile) instead of reopening the pk3 for it. */
+		void *jkChoiceBuf = NULL;
+		jkPmT = jkProfNow();
+		filelen = JK_FS_FileExistsQuick( fpath ) ? ui.FS_ReadFile( fpath, &jkChoiceBuf ) : -1;
+		jkPmChoice += jkProfNow() - jkPmT;
+		const qboolean jkHaveChoice = (qboolean)( jkChoiceBuf != NULL && filelen >= 0 );
+		if ( !jkHaveChoice && jkChoiceBuf ) { ui.FS_FreeFile( jkChoiceBuf ); jkChoiceBuf = NULL; }
+		if (jkHaveChoice)
+#else
 		filelen = ui.FS_FOpenFile(fpath, &f, FS_READ);
 
 		if (f)
+#endif
 		{
 			char filelist[2048];
 			playerSpeciesInfo_t *species = NULL;
 
 			std::vector<char> buffer(filelen + 1);
+#ifdef __3DS__
+			memcpy(&buffer[0], jkChoiceBuf, filelen);
+			ui.FS_FreeFile(jkChoiceBuf);
+#else
 			ui.FS_Read(&buffer[0], filelen, f);
 			ui.FS_FCloseFile(f);
+#endif
 
 			buffer[filelen] = 0;
 
@@ -2550,7 +2604,13 @@ static void UI_BuildPlayerModel_List( qboolean inGameLoad )
 			int		numfiles;
 			int		iSkinParts=0;
 
+#ifdef __3DS__
+			jkPmT = jkProfNow();
+#endif
 			numfiles = ui.FS_GetFileList( va("models/players/%s",dirptr), ".skin", filelist, sizeof(filelist) );
+#ifdef __3DS__
+			jkPmSkinList += jkProfNow() - jkPmT;
+#endif
 			fileptr  = filelist;
 			for (j=0; j<numfiles; j++,fileptr+=filelen+1)
 			{
@@ -2567,7 +2627,14 @@ static void UI_BuildPlayerModel_List( qboolean inGameLoad )
 				filelen = strlen(fileptr);
 				COM_StripExtension(fileptr,skinname, sizeof(skinname));
 
+#ifdef __3DS__
+				jkPmT = jkProfNow();
+				const qboolean jkIsImg = IsImageFile(dirptr, skinname, (qboolean)(building != 0));
+				jkPmIcon += jkProfNow() - jkPmT;
+				if (jkIsImg)
+#else
 				if (IsImageFile(dirptr, skinname, (qboolean)(building != 0)))
+#endif
 				{ //if it exists
 					if (Q_stricmpn(skinname,"head_",5) == 0)
 					{
@@ -2621,6 +2688,10 @@ static void UI_BuildPlayerModel_List( qboolean inGameLoad )
 		}
 	}
 
+#ifdef __3DS__
+	Com_Printf( "M5B58 PMSPLIT list=%.0f choice=%.0f skinlist=%.0f icon=%.0f ms (precache=%d)\n",
+		jkPmList / 268123.480, jkPmChoice / 268123.480, jkPmSkinList / 268123.480, jkPmIcon / 268123.480, ui_PrecacheModels.integer );
+#endif
 	if ( dirlist != stackDirList )
 	{
 		free(dirlist);
@@ -2643,6 +2714,17 @@ void UI_Shutdown( void )
 UI_Init
 =================
 */
+#ifdef __3DS__
+/* M5B60 UIMENUSPLIT: timed stand-ins for the menu loader's registrations */
+static qhandle_t (*jkUiShaderFn)(const char *) = NULL;
+static sfxHandle_t (*jkUiSoundFn)(const char *, qboolean) = NULL;
+static qhandle_t (*jkUiModelFn)(const char *) = NULL;
+static unsigned long long jkUiRegTicks[3];
+static unsigned int jkUiRegCount[3];
+static qhandle_t JK_UiShaderTimed( const char *n ) { unsigned long long t = jkProfNow(); qhandle_t h = jkUiShaderFn(n); jkUiRegTicks[0] += jkProfNow() - t; jkUiRegCount[0]++; return h; }
+static sfxHandle_t JK_UiSoundTimed( const char *n, qboolean c ) { unsigned long long t = jkProfNow(); sfxHandle_t h = jkUiSoundFn(n, c); jkUiRegTicks[1] += jkProfNow() - t; jkUiRegCount[1]++; return h; }
+static qhandle_t JK_UiModelTimed( const char *n ) { unsigned long long t = jkProfNow(); qhandle_t h = jkUiModelFn(n); jkUiRegTicks[2] += jkProfNow() - t; jkUiRegCount[2]++; return h; }
+#endif
 void _UI_Init( qboolean inGameLoad )
 {
 	unsigned long long jkT0 = jkProfNow();
@@ -2741,6 +2823,26 @@ void _UI_Init( qboolean inGameLoad )
 	jkProfStep(JKP_UISTEP, jkT0, "UI_setup"); jkT0 = jkProfNow();
 	UI_BuildPlayerModel_List(inGameLoad);
 	jkProfStep(JKP_UISTEP, jkT0, "UI_playermodels"); jkT0 = jkProfNow();
+#ifdef __3DS__
+	if ( Cvar_VariableIntegerValue( "jk_iconcheckverify" ) )
+	{ /* test only: run both icon checks over every skin of a few character folders */
+		static const char *const jkDirs[] = { "stormtrooper", "reborn", "jedi_tf", "kyle", "alora2", "cultist", "jedi_hm", "jedi_rm", "jedi_zf" };
+		for ( size_t d = 0; d < sizeof( jkDirs ) / sizeof( jkDirs[0] ); d++ )
+		{
+			char jkList[4096], jkSkin[64];
+			const int n = ui.FS_GetFileList( va( "models/players/%s", jkDirs[d] ), ".skin", jkList, sizeof( jkList ) );
+			const char *p = jkList; int found = 0;
+			for ( int k = 0; k < n; k++, p += strlen( p ) + 1 )
+			{
+				COM_StripExtension( p, jkSkin, sizeof( jkSkin ) );
+				if ( IsImageFile( jkDirs[d], jkSkin, qfalse ) ) found++;
+			}
+			Com_Printf( "M5B58 ICONCHECK folder %s skins=%d withicon=%d\n", jkDirs[d], n, found );
+		}
+	}
+	{ int jkSkins = 0; for ( int k = 0; k < uiInfo.playerSpeciesCount; k++ ) jkSkins += uiInfo.playerSpecies[k].SkinHeadCount + uiInfo.playerSpecies[k].SkinTorsoCount + uiInfo.playerSpecies[k].SkinLegCount;
+	  Com_Printf( "M5B58 SPECIES count=%d skinparts=%d\n", uiInfo.playerSpeciesCount, jkSkins ); }
+#endif
 
 	String_Init();
 
@@ -2751,6 +2853,23 @@ void _UI_Init( qboolean inGameLoad )
 		menuSet = "ui/menus.txt";
 	}
 
+#ifdef __3DS__
+	/* JK M5B60 UIMENUSPLIT: where UI_menus goes (it was 11 s of the yavin1
+	 * load on hardware in M5B58): asset registration by kind, the image
+	 * work inside it, file reads, and the rest (menu text parsing). */
+	unsigned long long jkUiProf0[16];
+	for (int i = 0; i < 16; i++) jkUiProf0[i] = jkProfTicks[i];
+	qhandle_t (*jkUiShaderOrig)(const char *) = ui.R_RegisterShaderNoMip;
+	sfxHandle_t (*jkUiSoundOrig)(const char *, qboolean) = uiInfo.uiDC.registerSound;
+	qhandle_t (*jkUiModelOrig)(const char *) = uiInfo.uiDC.registerModel;
+	jkUiShaderFn = jkUiShaderOrig; jkUiSoundFn = jkUiSoundOrig; jkUiModelFn = jkUiModelOrig;
+	jkUiRegTicks[0] = jkUiRegTicks[1] = jkUiRegTicks[2] = 0;
+	jkUiRegCount[0] = jkUiRegCount[1] = jkUiRegCount[2] = 0;
+	ui.R_RegisterShaderNoMip = JK_UiShaderTimed;
+	uiInfo.uiDC.registerSound = JK_UiSoundTimed;
+	uiInfo.uiDC.registerModel = JK_UiModelTimed;
+	const unsigned long long jkUiM0 = jkProfNow();
+#endif
 #ifndef JK2_MODE
 	if (inGameLoad)
 	{
@@ -2761,6 +2880,28 @@ void _UI_Init( qboolean inGameLoad )
 	{
 		UI_LoadMenus(menuSet, qtrue);
 	}
+#ifdef __3DS__
+	{
+		ui.R_RegisterShaderNoMip = jkUiShaderOrig;
+		uiInfo.uiDC.registerSound = jkUiSoundOrig;
+		uiInfo.uiDC.registerModel = jkUiModelOrig;
+		const double tpm = 268111.856;
+		const double tot = (jkProfNow() - jkUiM0) / tpm;
+		const double reg = (jkUiRegTicks[0] + jkUiRegTicks[1] + jkUiRegTicks[2]) / tpm;
+		const double fsr = (jkProfTicks[JKP_FSREAD] - jkUiProf0[JKP_FSREAD]) / tpm;
+		Com_Printf("M5B60 UIMENUSPLIT %s total=%.0f ms: shaders=%.0f (%u) sounds=%.0f (%u) models=%.0f (%u) | inside: texpack=%.0f decode=%.0f upload=%.0f etc1=%.0f sndreg=%.0f | fsread=%.0f (all) | parse+rest=%.0f\n",
+				   inGameLoad ? "ingame" : "boot", tot,
+				   jkUiRegTicks[0] / tpm, jkUiRegCount[0], jkUiRegTicks[1] / tpm, jkUiRegCount[1], jkUiRegTicks[2] / tpm, jkUiRegCount[2],
+				   (jkProfTicks[JKP_PNGDECODE] - jkUiProf0[JKP_PNGDECODE]) / tpm,
+				   (jkProfTicks[JKP_IMGDECODE] - jkUiProf0[JKP_IMGDECODE]) / tpm,
+				   (jkProfTicks[JKP_IMGUPLOAD] - jkUiProf0[JKP_IMGUPLOAD]) / tpm,
+				   (jkProfTicks[JKP_ETC1] - jkUiProf0[JKP_ETC1]) / tpm,
+				   (jkProfTicks[JKP_SNDREG] - jkUiProf0[JKP_SNDREG]) / tpm,
+				   fsr, tot - reg);
+		extern void JK_UiTextReport( const char *why );	/* M5B65 UITEXT (files.cpp) */
+		JK_UiTextReport( inGameLoad ? "ingame" : "boot" );
+	}
+#endif
 
 	jkProfStep(JKP_UISTEP, jkT0, "UI_menus"); jkT0 = jkProfNow();
 	Menus_CloseAll();
@@ -3009,6 +3150,15 @@ void UI_LoadMenus(const char *menuFile, qboolean reset)
 	COM_EndParseSession();
 
 	Com_Printf("UI menu load time = %d milli seconds\n", Sys_Milliseconds() - start);
+#ifdef __3DS__
+	{ extern void JK_UiParseProfPrint(const char *); JK_UiParseProfPrint(menuFile); }	/* M5B60 UIPARSEPROF */
+#endif
+#ifdef __3DS__
+	{	/* JK M5B50: measure the UI pools (4 MB + 2 MB of static memory) before any trim */
+		static int jkPoolReports = 0;
+		if (jkPoolReports++ < 8) String_Report();
+	}
+#endif
 
 	ui.FS_FreeFile( buffer );	//let go of the buffer
 }

@@ -24,6 +24,7 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 
 // cl_main.c  -- client main loop
 
+#include "../../source/harness_log.h" /* M5B61 HANGWATCH */
 #include "../../source/jk_loadprof.h" /* M5B38 LOADSTEP */
 #include "../server/exe_headers.h"
 
@@ -146,6 +147,28 @@ void CL_FlushMemory( void ) {
 
 	// clear sounds (moved higher up within this func to avoid the odd sound stutter)
 	S_DisableSounds();
+#ifdef __3DS__
+	/* JK M5B47 SNDFLUSH: drop the previous level's sounds before
+	 * the next level loads, not after it. Stock JKA frees them only
+	 * once the new level has finished loading, so on 3DS both
+	 * levels' sounds share the 96 MB main heap through the load.
+	 * M5B45 entered yavin1b with 16.9 MB of yavin1 sounds in 421
+	 * pieces across the heap; the new map's 10.5 MB file found no
+	 * hole and the load died. Sounds the new level uses load again
+	 * as it registers them (on demand if played). The level number
+	 * has already moved on (RegisterMedia_LevelLoadBegin runs first
+	 * in SV_SpawnServer), so everything loaded so far counts as
+	 * old. */
+	{
+		extern void JK_SndPackSave(const char *why);	/* M5B59 SNDPACK: sounds first played in the last level, before they are dropped */
+		JK_SndPackSave("maploadstart");
+		extern qboolean SND_RegisterAudio_LevelLoadEnd(qboolean bDeleteEverythingNotUsedThisLevel);
+		const int iBefore = Z_MemSize(TAG_SND_RAWDATA) + Z_MemSize(TAG_SND_MP3STREAMHDR);
+		SND_RegisterAudio_LevelLoadEnd(qtrue);
+		const int iAfter = Z_MemSize(TAG_SND_RAWDATA) + Z_MemSize(TAG_SND_MP3STREAMHDR);
+		Com_Printf("M5B47 SNDFLUSH at map load: sound memory %d -> %d bytes\n", iBefore, iAfter);
+	}
+#endif
 
 	// unload the old VM
 	CL_ShutdownCGame();
@@ -185,6 +208,9 @@ void CL_MapLoading( void ) {
 	if ( !com_cl_running->integer ) {
 		return;
 	}
+#ifdef __3DS__
+	JK_SetInLoad( 1 );	/* M5B61 HANGWATCH: quiet through the load */
+#endif
 
 	/* M5B14 class-81: the synchronous world load's true
 	 * entry — SV_SpawnServer calls this as the load
@@ -777,6 +803,12 @@ CL_Frame
 extern cvar_t	*cl_newClock;
 static unsigned int frameCount;
 float avgFrametime=0.0;
+#ifdef __3DS__
+extern "C" { /* M5B55 CLSPLIT (common.cpp) */
+extern volatile unsigned long long jkaLogicScrTicks, jkaLogicSndTicks;
+unsigned long long JK_LogicTick( void );
+}
+#endif
 void CL_Frame ( int msec,float fractionMsec ) {
 
 	if ( !com_cl_running->integer ) {
@@ -883,14 +915,31 @@ void CL_Frame ( int msec,float fractionMsec ) {
 			S_StopSounds();		//kill em all but music
 			cl_skippingcin->modified=qfalse;
 			Com_Printf (S_COLOR_YELLOW "%s", SE_GetString("CON_TEXT_SKIPPING"));
+#ifdef __3DS__
+			Com_Printf ("M5B57 CINLOG in-engine cutscene skipped (skippingCinematic set)\n");
+#endif
 			SCR_UpdateScreen();
 		}
 	} else {
 		// update the screen
+#ifdef __3DS__
+		{ const unsigned long long jkaScrT0 = JK_LogicTick();
+		  JK_Stage("client screen (cgame + renderer)");
+		  SCR_UpdateScreen();
+		  jkaLogicScrTicks += JK_LogicTick() - jkaScrT0; } /* M5B55 CLSPLIT */
+#else
 		SCR_UpdateScreen();
+#endif
 	}
 	// update audio
+#ifdef __3DS__
+	{ const unsigned long long jkaSndT0 = JK_LogicTick();
+	  JK_Stage("client sound");
+	  S_Update();
+	  jkaLogicSndTicks += JK_LogicTick() - jkaSndT0; } /* M5B55 CLSPLIT */
+#else
 	S_Update();
+#endif
 
 	// advance local effects for next frame
 	SCR_RunCinematic();

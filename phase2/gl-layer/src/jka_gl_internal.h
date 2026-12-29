@@ -45,9 +45,9 @@
 typedef struct
 {
     float pos[3];
-    float col[4];
+    unsigned char col[4]; /* JK M5B57 BYTECOLOR: 0..255; the vertex shader scales by 1/255 */
     float tc[2][2];
-} JkaVertex; /* 44 bytes */
+} JkaVertex; /* 32 bytes (44 with float colours before M5B57) */
 
 /* Array pointer record (client arrays, §2.3). */
 typedef struct
@@ -124,6 +124,11 @@ GLenum jkaTexDebugBoundMinFilter(int unit);         /* M4-4 CENSUS2: bound textu
 extern volatile unsigned int jkaGlTexSubApplied;
 extern volatile unsigned int jkaGlTexSubDropped;
 void   jkaTexReassert(int unit);                    /* Build 15: rewrite the bound texture's C3D_Tex GPU-visible fields from layer records (bind-time, in emitState) */
+int    jkaTexVramDue(void);                         /* M5B62 VRAMTEX (gl_texture.c) */
+void   jkaTexVramPromote(void);                     /* M5B62 VRAMTEX */
+void   jkaTexMipStep(void);                         /* M5B63 MIPS (gl_texture.c) */
+int    jkaPtrInWcArena(const void *p);               /* M5B63 WORLDCACHE (gl_core.c) */
+JkaVertex *jkaGLWcArena(int wantVerts, int *gotVerts); /* M5B63 WORLDCACHE */
 void   jkaTexFrameTick(void);                       /* M4-5: advance the frame counter that ages the retired GPU-object/staging-buffer list (gl_texture.c); called from jkaBackend_BeginFrame */
 void   jkaTexFloorLog(int unit, const char *when);  /* Build 15 FLOORLOG/TEXLIVE readback for watched textures 2097/2098 */
 /* M4-7: jkaSentinelPresentHook deleted with the sentinel section. */
@@ -133,6 +138,10 @@ void   jkaTexFloorLog(int unit, const char *when);  /* Build 15 FLOORLOG/TEXLIVE
 int      jkaBackend_Init(void);
 void     jkaBackend_Shutdown(void);
 void     jkaBackend_BeginFrame(void);
+int      jkaBackend_TexMaybeInFlight(const void *c3dTex); /* M5B59 EARLYKICK: a queued draw may read this texture */
+void     jkaBackend_KickSync(void); /* M5B59 EARLYKICK: wait for the work already handed to the GPU this frame */
+void     jkaBackend_EnsureFrame(void); /* M5B54 LATEBEGIN: open a deferred frame now (texture changes, draws) */
+extern volatile unsigned jkaTexUploadGen; /* JK M5B55 TEXUNIT: bumped by every GPU texture write (gl_texture.c) */
 void     jkaBackend_Present(int eye);
 void     jkaBackend_Clear(GLbitfield mask);
 void     jkaBackend_Finish(void);

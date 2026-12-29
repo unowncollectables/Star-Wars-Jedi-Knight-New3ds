@@ -42,7 +42,13 @@
 #include <string.h>
 
 #define JKA_SND_RATE      22050
-#define JKA_SND_FRAMES    4096
+/* M5B66 SNDRING: 16384 frames (~743 ms, 64 KiB) instead of 4096 (~186 ms).
+ * The mixer paints up to 200 ms ahead (s_mixahead), which the 186 ms ring
+ * cut short, and any frame longer than the ring replayed old sound; the
+ * mixer now also silences everything past what it painted
+ * (snd_dma.cpp), so a frame longer than 200 ms gives a short gap of
+ * silence instead of a stretch of stale sound. */
+#define JKA_SND_FRAMES    16384
 #define JKA_SND_CHANNELS  2
 
 static bool        s_sndLive = false;

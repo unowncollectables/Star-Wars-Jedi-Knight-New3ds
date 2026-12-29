@@ -1,0 +1,20 @@
+M5B44 SDTEST start heap main=96 MiB linear=48 MiB linearfree=48718848 appused=151408640 appsize=186646528
+PASS 178 MB memory mode
+FAIL linear heap is 48 MiB
+PASS 90 MiB main-heap allocation
+PASS write into missing folder fails (game then makes folders)
+PASS write after making folders
+PASS 4096 bytes from linear heap: write=1 read=1 same=1 (write 33 ms, read 33 ms)
+PASS 32768 bytes from main heap: write=1 read=1 same=1 (write 32 ms, read 33 ms)
+PASS 131072 bytes from linear heap: write=1 read=1 same=1 (write 32 ms, read 66 ms)
+PASS 524288 bytes from main heap: write=1 read=1 same=1 (write 30 ms, read 133 ms)
+PASS 1048576 bytes from linear heap: write=1 read=1 same=1 (write 38 ms, read 233 ms)
+PASS unsealed (cut short) file is rejected
+PASS rejected file was deleted
+PASS rebuilt after rejection
+PASS old-version file is rejected
+PASS missing file is a plain miss
+PASS 3000 reads + 1500 misses, no handle leak
+PASS 400 files (67600 KB) written and read back in 48625 ms
+PASS stdio on the SD card still works alongside
+M5B44 SDTEST done passes=17 fails=1

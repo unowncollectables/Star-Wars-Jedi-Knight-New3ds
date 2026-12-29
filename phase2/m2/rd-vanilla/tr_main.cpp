@@ -1272,6 +1272,9 @@ void R_AddEntitySurfaces (void) {
 		ent = tr.currentEntity = &tr.refdef.entities[tr.currentEntityNum];
 
 		ent->needDlights = qfalse;
+#ifdef __3DS__
+		ent->jkStaticMerge = qfalse;	/* JK M5B55 STATICMERGE: decided below, per frame */
+#endif
 
 		// preshift the value we are going to OR into the drawsurf sort
 		tr.shiftedEntityNum = tr.currentEntityNum << QSORT_REFENTITYNUM_SHIFT;
@@ -1327,6 +1330,22 @@ void R_AddEntitySurfaces (void) {
 			} else {
 				switch ( tr.currentModel->type ) {
 				case MOD_MESH:
+#ifdef __3DS__
+					/* JK M5B55 STATICMERGE: a still, plain md3 (the
+					 * misc_model_static trees, rocks and grass cgame adds
+					 * each frame with only RF_LIGHTING_ORIGIN) can have its
+					 * surfaces added in world space, so copies sharing a
+					 * shader draw as one batch. The colours stay the
+					 * entity's own: worked out per vertex with exactly
+					 * RB_CalcDiffuseColor's sums. Anything animated,
+					 * tinted, skinned, view-attached or dlit stays on the
+					 * normal path. */
+					ent->jkStaticMerge = (qboolean)( r_jkStaticMerge && r_jkStaticMerge->integer
+						&& ( ent->e.renderfx & ~RF_LIGHTING_ORIGIN ) == 0
+						&& ent->e.frame == 0 && ent->e.oldframe == 0
+						&& ent->e.customShader == 0 && ent->e.customSkin == 0
+						&& ent->e.shaderTime == 0 && !ent->e.ghoul2 );
+#endif
 					R_AddMD3Surfaces( ent );
 					break;
 				case MOD_BRUSH:
@@ -1379,8 +1398,25 @@ Ghoul2 Insert End
 R_GenerateDrawSurfs
 ====================
 */
+#ifdef __3DS__
+/* JK M5B63 FRONTSPLIT: the renderer front end (what cgame's "draw" share
+ * mostly is: RE_RenderScene runs it) split into its parts, per view, in
+ * the log every 600 views. */
+#include <3ds.h>
+static unsigned long long jkFrontT[4];
+static unsigned jkFrontViews, jkFrontSurfs;
+extern unsigned jkWcFacesCached, jkWcFacesNormal, jkWcFacesFull, jkWcMeshCached, jkWcMeshFull;	/* M5B63 WORLDCACHE (tr_surface.cpp) */
+extern "C" void jkaGLWcStats( unsigned *draws, unsigned *idx, unsigned *caps, unsigned *miss );
+#define JKF_T() svcGetSystemTick()
+#endif
 void R_GenerateDrawSurfs( void ) {
+#ifdef __3DS__
+	const unsigned long long t0 = JKF_T();
+#endif
 	R_AddWorldSurfaces ();
+#ifdef __3DS__
+	const unsigned long long t1 = JKF_T();
+#endif
 
 	R_AddPolygonSurfaces();
 
@@ -1390,8 +1426,15 @@ void R_GenerateDrawSurfs( void ) {
 	// added, because they use the projection
 	// matrix for lod calculation
 	R_SetupProjection ();
+#ifdef __3DS__
+	const unsigned long long t2 = JKF_T();
+#endif
 
 	R_AddEntitySurfaces ();
+#ifdef __3DS__
+	const unsigned long long t3 = JKF_T();
+	jkFrontT[0] += t1 - t0; jkFrontT[1] += t2 - t1; jkFrontT[2] += t3 - t2;
+#endif
 }
 
 /*
@@ -1546,7 +1589,30 @@ void R_RenderView (viewParms_t *parms) {
 
 	R_GenerateDrawSurfs();
 
+#ifdef __3DS__
+	const unsigned long long jkSort0 = JKF_T();
+#endif
 	R_SortDrawSurfs( tr.refdef.drawSurfs + firstDrawSurf, tr.refdef.numDrawSurfs - firstDrawSurf );
+#ifdef __3DS__
+	jkFrontT[3] += JKF_T() - jkSort0;
+	jkFrontSurfs += (unsigned)( tr.refdef.numDrawSurfs - firstDrawSurf );
+	if ( ++jkFrontViews >= 600 )
+	{
+		const double k = 1.0 / 268111.856 / (double)jkFrontViews;
+		ri.Printf( PRINT_ALL, "M5B63 FRONTSPLIT %u views: world=%.2f polys=%.2f entities=%.2f sort=%.2f ms/view, %.0f surfaces/view\n",
+				   jkFrontViews, (double)jkFrontT[0] * k, (double)jkFrontT[1] * k, (double)jkFrontT[2] * k, (double)jkFrontT[3] * k,
+				   (double)jkFrontSurfs / (double)jkFrontViews );
+		{	/* JK M5B63 WORLDCACHE: faces drawn from the cache block vs the normal path */
+			unsigned d = 0, x = 0, c = 0, m = 0;
+			jkaGLWcStats( &d, &x, &c, &m );
+			ri.Printf( PRINT_ALL, "M5B63 WORLDCACHE %u views: faces cached=%u normal=%u (block full %u); static models cached=%u (block full %u); cached draws=%u; faces captured so far %u, not capturable %u\n",
+					   jkFrontViews, jkWcFacesCached, jkWcFacesNormal, jkWcFacesFull, jkWcMeshCached, jkWcMeshFull, d, c, m );
+			jkWcFacesCached = jkWcFacesNormal = jkWcFacesFull = jkWcMeshCached = jkWcMeshFull = 0;
+		}
+		jkFrontT[0] = jkFrontT[1] = jkFrontT[2] = jkFrontT[3] = 0;
+		jkFrontViews = jkFrontSurfs = 0;
+	}
+#endif
 
 	// draw main system development information (surface outlines, etc)
 	R_DebugGraphics();

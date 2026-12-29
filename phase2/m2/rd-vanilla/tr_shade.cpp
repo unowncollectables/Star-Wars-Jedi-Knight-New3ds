@@ -27,6 +27,76 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 #include "../server/exe_headers.h"
 
 #include "tr_local.h"
+
+#ifdef __3DS__
+/* JK M5B52 SCENECENSUS: what the 3D scene draws, per window of 200
+ * frames, so a run log can show which kind of layer a cutscene is
+ * missing (sky, sky portal, models, blended effects, missing shaders
+ * or textures) without a screenshot. Log-only. */
+static struct {
+	int lastFrame, frames;
+	unsigned batches, skyBatches, skyPortalSkipped, portalScenes, entBatches;
+	unsigned passes, multitex, blended, alphaTest, spriteSkipped, glowSkipped;
+	unsigned defaultShader, defaultImage, fogPasses, twoD;
+} jkScene = { -1 };
+/* JK M5B55 SHADERTOP: which shaders make up the 3D batches (and how many
+ * of those batches are entity batches), top 8 per census window. */
+#define JK_SHTOP_N 128
+static struct { const shader_t *sh; unsigned batches, ent, verts; } jkShTop[JK_SHTOP_N];
+static void JK_ShTopNote( const shader_t *sh, int isEnt, int verts )
+{
+	unsigned h = ( (unsigned)(size_t)sh >> 4 ) & ( JK_SHTOP_N - 1 );
+	for ( int k = 0; k < JK_SHTOP_N; k++, h = ( h + 1 ) & ( JK_SHTOP_N - 1 ) ) {
+		if ( jkShTop[h].sh == sh || !jkShTop[h].sh ) {
+			jkShTop[h].sh = sh; jkShTop[h].batches++; jkShTop[h].ent += isEnt ? 1 : 0; jkShTop[h].verts += verts;
+			return;
+		}
+	}
+}
+/* M5B58: the census keeps shader pointers between prints; shaders are
+ * rebuilt at every map change (R_InitShaders), so the table is emptied
+ * there and a print never reads a shader from the previous map. */
+void JK_ShTopReset( void ) { memset( jkShTop, 0, sizeof( jkShTop ) ); }
+static void JK_ShTopPrint( void )
+{
+	for ( int r = 0; r < 8; r++ ) {
+		int best = -1;
+		for ( int i = 0; i < JK_SHTOP_N; i++ )
+			if ( jkShTop[i].sh && jkShTop[i].batches && ( best < 0 || jkShTop[i].batches > jkShTop[best].batches ) ) best = i;
+		if ( best < 0 ) break;
+		ri.Printf( PRINT_ALL, "M5B55 SHADERTOP %d: %s batches=%u ent=%u verts=%u\n", r + 1,
+			jkShTop[best].sh->name, jkShTop[best].batches, jkShTop[best].ent, jkShTop[best].verts );
+		jkShTop[best].batches = 0;	/* taken */
+	}
+	memset( jkShTop, 0, sizeof( jkShTop ) );
+}
+static void JK_SceneCensusTick( void )
+{
+	if ( jkScene.lastFrame != tr.frameCount ) {
+		jkScene.lastFrame = tr.frameCount;
+		if ( ++jkScene.frames >= 200 ) {
+			if ( jkScene.batches ) /* 3D frames only: menus and loading stay quiet */
+			ri.Printf( PRINT_ALL, "M5B52 SCENECENSUS 200f: batches=%u sky=%u skyPortalSkipped=%u portalScene=%u ent=%u passes=%u multitex=%u blended=%u alphatest=%u spriteSkip=%u glowStages=%u defaultShader=%u defaultImage=%u fog=%u 2d=%u skyportal=%d\n",
+				jkScene.batches, jkScene.skyBatches, jkScene.skyPortalSkipped, jkScene.portalScenes, jkScene.entBatches,
+				jkScene.passes, jkScene.multitex, jkScene.blended, jkScene.alphaTest, jkScene.spriteSkipped, jkScene.glowSkipped,
+				jkScene.defaultShader, jkScene.defaultImage, jkScene.fogPasses, jkScene.twoD, skyboxportal );
+			{	/* JK M5B55 STATICMERGE: merged scenery batches and the model surfaces they carried */
+				extern void JK_StaticMergeCensus( int *batches, int *surfs );
+				int mb, ms;
+				JK_StaticMergeCensus( &mb, &ms );
+				extern int JK_SpriteMergeCensus( void );
+				const int sm = JK_SpriteMergeCensus();
+				if ( jkScene.batches )
+					ri.Printf( PRINT_ALL, "M5B55 STATICMERGE 200f: mergedBatches=%d modelSurfaces=%d spriteJoins=%d (on=%d)\n", mb, ms, sm, r_jkStaticMerge ? r_jkStaticMerge->integer : -1 );
+				if ( jkScene.batches ) JK_ShTopPrint(); else memset( jkShTop, 0, sizeof( jkShTop ) );
+			}
+			const int keep = jkScene.lastFrame;
+			memset( &jkScene, 0, sizeof(jkScene) );
+			jkScene.lastFrame = keep;
+		}
+	}
+}
+#endif
 #include "jka_framet.h" /* Build 14 FRAMET: shade-calc brackets (Lane B) */
 
 /*
@@ -171,6 +241,9 @@ instead of using the single glDrawElements call that may be inefficient
 without compiled vertex arrays.
 ==================
 */
+#ifdef __3DS__
+extern "C" void jkaGLWcDrawNext(void);
+#endif
 static void R_DrawElements( int numIndexes, const glIndex_t *indexes ) {
 	int		primitives;
 
@@ -187,6 +260,9 @@ static void R_DrawElements( int numIndexes, const glIndex_t *indexes ) {
 
 
 	if ( primitives == 2 ) {
+#ifdef __3DS__
+		if ( tess.jkWcMode ) jkaGLWcDrawNext();	/* JK M5B63 WORLDCACHE: this draw's indices point into the cache block */
+#endif
 		qglDrawElements( GL_TRIANGLES,
 						numIndexes,
 						GL_INDEX_TYPE,
@@ -441,6 +517,10 @@ void RB_BeginSurface( shader_t *shader, int fogNum ) {
 	tess.currentStageIteratorFunc = shader->sky ? RB_StageIteratorSky : RB_StageIteratorGeneric;
 
 	tess.fading = false;
+#ifdef __3DS__
+	tess.jkStaticLit = qfalse;	/* JK M5B55 STATICMERGE: set by RB_SurfaceMesh's world-space path */
+	tess.jkWcMode = qfalse;	/* JK M5B63 WORLDCACHE */
+#endif
 
 	tess.registration++;
 }
@@ -1437,6 +1517,12 @@ static void ComputeColors( shaderStage_t *pStage, alphaGen_t forceAlphaGen, colo
 			memset( tess.svars.colors, tr.identityLightByte, tess.numVertexes * 4 );
 			break;
 		case CGEN_LIGHTING_DIFFUSE:
+#ifdef __3DS__
+			if ( tess.jkStaticLit ) {	/* JK M5B55 STATICMERGE: each vertex already lit by its own entity */
+				memcpy( tess.svars.colors, tess.vertexColors, tess.numVertexes * 4 );
+				break;
+			}
+#endif
 			RB_CalcDiffuseColor( ( unsigned char * ) tess.svars.colors );
 			break;
 		case CGEN_LIGHTING_DIFFUSE_ENTITY:
@@ -1881,6 +1967,18 @@ static void RB_IterateStagesGeneric( shaderCommands_t *input )
 		}
 
 		int	stateBits = pStage->stateBits;
+#ifdef __3DS__
+		if ( !backEnd.projection2D ) {
+			if ( pStage->ss && pStage->ss->surfaceSpriteType ) jkScene.spriteSkipped++;
+			else {
+				jkScene.passes++;
+				if ( pStage->bundle[1].image != 0 ) jkScene.multitex++;
+				if ( stateBits & (GLS_SRCBLEND_BITS | GLS_DSTBLEND_BITS) ) jkScene.blended++;
+				if ( stateBits & GLS_ATEST_BITS ) jkScene.alphaTest++;
+				if ( pStage->glow ) jkScene.glowSkipped++; /* glow stages: drawn without the glow blur (no dynamic glow on this GL) */
+			}
+		}
+#endif
 		alphaGen_t	forceAlphaGen = (alphaGen_t)0;
 		colorGen_t	forceRGBGen = (colorGen_t)0;
 
@@ -2207,6 +2305,7 @@ void RB_StageIteratorGeneric( void )
 }
 
 
+
 /*
 ** RB_EndSurface
 */
@@ -2244,6 +2343,34 @@ void RB_EndSurface( void ) {
 		return;
 	}
 
+#ifdef __3DS__
+	JK_SceneCensusTick();
+	if ( backEnd.projection2D ) {
+		jkScene.twoD++;
+	} else {
+		jkScene.batches++;
+		if ( tess.currentStageIteratorFunc == RB_StageIteratorSky ) jkScene.skyBatches++;
+		if ( backEnd.refdef.rdflags & RDF_SKYBOXPORTAL ) jkScene.portalScenes++;
+		if ( backEnd.currentEntity && backEnd.currentEntity != &tr.worldEntity ) jkScene.entBatches++;
+		if ( tess.shader ) JK_ShTopNote( tess.shader, backEnd.currentEntity && backEnd.currentEntity != &tr.worldEntity, tess.numVertexes );
+		if ( tess.shader && tess.shader->defaultShader ) jkScene.defaultShader++;
+		if ( tess.shader && tess.shader->numUnfoggedPasses > 0 && tess.xstages[0].active &&
+			 tess.xstages[0].bundle[0].image == tr.defaultImage ) {
+			jkScene.defaultImage++;
+			/* JK M5B64 DEFIMG: name each shader that draws with the default
+			 * (missing) image, once, with the model it was drawn on */
+			static const shader_t *seenDef[64]; static int nDef = 0;
+			int k; for ( k = 0; k < nDef && seenDef[k] != tess.shader; k++ ) {}
+			if ( k == nDef && nDef < 64 ) {
+				seenDef[nDef++] = tess.shader;
+				const model_t *m = ( backEnd.currentEntity && backEnd.currentEntity != &tr.worldEntity ) ? R_GetModelByHandle( backEnd.currentEntity->e.hModel ) : NULL;
+				ri.Printf( PRINT_ALL, "M5B64 DEFIMG shader=%s stages=%d model=%s lightmap=%d\n", tess.shader->name, tess.shader->numUnfoggedPasses,
+						   m ? m->name : ( backEnd.currentEntity == &tr.worldEntity ? "(world)" : "?" ), tess.shader->lightmapIndex[0] );
+			}
+		}
+		if ( tess.fogNum && tess.shader && tess.shader->fogPass ) jkScene.fogPasses++;
+	}
+#endif
 	if ( skyboxportal )
 	{
 		// world
@@ -2251,6 +2378,9 @@ void RB_EndSurface( void ) {
 		{
 			if(tess.currentStageIteratorFunc == RB_StageIteratorSky)
 			{	// don't process these tris at all
+#ifdef __3DS__
+				jkScene.skyPortalSkipped++;
+#endif
 				return;
 			}
 		}

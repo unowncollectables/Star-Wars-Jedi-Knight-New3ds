@@ -3746,6 +3746,86 @@ qboolean ForcePower_Valid(int index)
 	return qfalse;
 }
 
+/* JK M5B61 BOTTOM: "jk_forcesel <slot>" picks a Force power the player
+ * has, by its place in showPowers[], as forcenext/forceprev do (same
+ * checks, same sound, the HUD shows the pick). */
+void CG_JkForceSel_f( void )
+{
+	if ( !cg.snap || in_camera )
+	{
+		return;
+	}
+	const int idx = atoi( CG_Argv( 1 ) );
+	if ( idx < 0 || idx >= MAX_SHOWPOWERS || !ForcePower_Valid( idx ) )
+	{
+		return;
+	}
+	SetForcePowerTime();
+	if ( cg.forcepowerSelect != idx )
+	{
+		cg.forcepowerSelect = idx;
+		cgi_S_StartSound( NULL, 0, CHAN_AUTO, cgs.media.selectSound2 );
+	}
+}
+
+/* JK M5B61 BOTTOM: the numbers and icons the bottom screen shows, from
+ * the latest snapshot (the same state the game's own HUD draws). */
+#include "../../platform3ds/jk_btminfo.h"
+extern "C" int JK_CgBtmInfo( JkBtmInfo *o )
+{
+	static const char *kForceIcon[NUM_FORCE_POWERS] =
+	{	/* the game's icon per forcePowers_t, as CG_RegisterGraphics has them */
+		"gfx/mp/f_icon_lt_heal", "gfx/mp/f_icon_levitation", "gfx/mp/f_icon_speed",
+		"gfx/mp/f_icon_push", "gfx/mp/f_icon_pull", "gfx/mp/f_icon_lt_telepathy",
+		"gfx/mp/f_icon_dk_grip", "gfx/mp/f_icon_dk_l1", "gfx/mp/f_icon_saber_throw",
+		"gfx/mp/f_icon_saber_defend", "gfx/mp/f_icon_saber_attack", "gfx/mp/f_icon_dk_rage",
+		"gfx/mp/f_icon_lt_protect", "gfx/mp/f_icon_lt_absorb", "gfx/mp/f_icon_dk_drain",
+		"gfx/mp/f_icon_sight",
+	};
+	memset( o, 0, sizeof( *o ) );
+	if ( !cg.snap || !g_entities[0].client )
+	{
+		return 0;
+	}
+	const playerState_t *ps = &cg.snap->ps;
+	o->health = ps->stats[STAT_HEALTH];
+	o->armor = ps->stats[STAT_ARMOR];
+	o->maxHealth = ps->stats[STAT_MAX_HEALTH] > 0 ? ps->stats[STAT_MAX_HEALTH] : 100;
+	/* Force from the player's own state, as the HUD draws it (the
+	 * snapshot copy does not carry it in single player) */
+	const playerState_t *gps = &g_entities[0].client->ps;
+	o->force = gps->forcePower;
+	o->forceMax = gps->forcePowerMax > 0 ? gps->forcePowerMax : 100;
+	o->inCamera = in_camera ? 1 : 0;
+	o->curWeapon = ps->weapon;
+	for ( int w = 0; w < WP_NUM_WEAPONS && w < JKBI_MAXWEAP; w++ )
+	{
+		o->ammo[w] = -1;
+		o->weaponIcon[w] = weaponData[w].weaponIcon;
+		if ( ps->stats[STAT_WEAPONS] & ( 1 << w ) )
+		{
+			o->weapons |= 1u << w;
+			const int ai = weaponData[w].ammoIndex;
+			if ( ai > AMMO_FORCE && ai < AMMO_MAX )
+			{
+				o->ammo[w] = ps->ammo[ai];
+			}
+		}
+	}
+	for ( int i = 0; i < MAX_SHOWPOWERS && i < JKBI_MAXFORCE; i++ )
+	{
+		o->forceFP[i] = showPowers[i];
+		o->forceIcon[i] = kForceIcon[showPowers[i]];
+		if ( ForcePower_Valid( i ) )
+		{
+			o->forceOwned |= 1u << i;
+		}
+	}
+	o->forceSel = cg.forcepowerSelect;
+	o->valid = 1;
+	return 1;
+}
+
 /*
 ===============
 CG_NextForcePower_f

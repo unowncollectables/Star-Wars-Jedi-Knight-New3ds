@@ -10,6 +10,10 @@
 ; Constants
 .constf jka_const(0.0, 1.0, 0.0, 0.0)
 .alias  ones_y jka_const.yyyy ; 1.0 in every component
+; JK M5B57 BYTECOLOR: colours arrive as bytes 0..255; 1/255 nudged up by
+; 1 part in 10^4 so 255 lands on (clamped) 1.0 and every byte b converts
+; back to b, whichever way the colour unit rounds.
+.constf jka_cscale(0.0039219608, 0.0039219608, 0.0039219608, 0.0039219608)
 
 ; Outputs
 .out outpos position
@@ -35,7 +39,7 @@
 	dp4 outpos.w, mvp[3], r0
 
 	; Passthrough attributes
-	mov outclr, incol
+	mul outclr, jka_cscale, incol
 	mov outtc0, intc0
 	mov outtc1, intc1
 

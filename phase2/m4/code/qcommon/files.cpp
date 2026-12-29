@@ -55,10 +55,78 @@ extern void JK_FS_ReadNameEnd( void );
 extern void JK_FS_StructuralBegin( void );
 extern void JK_FS_StructuralEnd( void );
 
+#ifdef __3DS__
+/* JK M5B55 FILESUSED: every file opened from a pk3 is listed once in
+ * sdmc:/jka/files-used.txt ("pk3<TAB>path" per line), so the exact set
+ * a level needs can be copied out of the player's own pk3s for the
+ * emulator gate. The list lives in memory and is written in one go
+ * (JK_SdWriteParts: one open, one write) when a map is entered, at exit,
+ * and when it has grown by 256 KB. Log only; nothing else reads it. */
+extern "C" int JK_SdWriteParts( const char *path, const void *const *parts, const unsigned *sizes,
+                                const unsigned *offsets, int count );
+static char     *jkUsedBuf = NULL;
+static unsigned  jkUsedLen = 0, jkUsedCap = 0, jkUsedSaved = 0, jkUsedCount = 0;
+static unsigned  jkUsedHash[16384];
+static unsigned  jkUsedOfs[16384];	/* where each listed path starts in jkUsedBuf, for an exact compare */
+extern "C" void JK_SaveUsedFiles( void )
+{
+	if ( !jkUsedBuf || jkUsedLen == jkUsedSaved ) return;
+	const void *parts[1] = { jkUsedBuf };
+	unsigned sizes[1] = { jkUsedLen }, offs[1] = { 0 };
+	if ( JK_SdWriteParts( "/jka/files-used.txt", parts, sizes, offs, 1 ) )
+		jkUsedSaved = jkUsedLen;
+}
+static int JK_UsedSamePath( unsigned ofs, const char *path )
+{	/* the stored path ends at its newline; compare without regard to case, as the pk3 lookup does */
+	const char *q = jkUsedBuf + ofs;
+	for ( ; *path; path++, q++ ) {
+		int a = (unsigned char)*path, b = (unsigned char)*q;
+		if ( a >= 'A' && a <= 'Z' ) a += 32;
+		if ( b >= 'A' && b <= 'Z' ) b += 32;
+		if ( a != b ) return 0;
+	}
+	return *q == '\n';
+}
+static void JK_NoteUsedFile( const char *path, const char *pakPath )
+{
+	unsigned h = 2166136261u, slot, k;
+	const char *p, *pakBase;
+	size_t need;
+	if ( jkUsedCount >= 12000 ) return; /* table ~3/4 full: stop listing */
+	for ( p = path; *p; p++ ) { h ^= (unsigned char)( *p >= 'A' && *p <= 'Z' ? *p + 32 : *p ); h *= 16777619u; }
+	if ( !h ) h = 1;
+	slot = h & 16383;
+	for ( k = 0; k < 16384; k++, slot = ( slot + 1 ) & 16383 ) {
+		if ( jkUsedHash[slot] == h && JK_UsedSamePath( jkUsedOfs[slot], path ) ) return; /* already listed */
+		if ( jkUsedHash[slot] == 0 ) break;
+	}
+	if ( k == 16384 ) return;
+	pakBase = strrchr( pakPath, '/' ); pakBase = pakBase ? pakBase + 1 : pakPath;
+	need = strlen( pakBase ) + strlen( path ) + 3;
+	if ( jkUsedLen + need > jkUsedCap ) {
+		unsigned ncap = jkUsedCap ? jkUsedCap * 2 : 65536;
+		while ( jkUsedLen + need > ncap ) ncap *= 2;
+		char *nb = (char *)realloc( jkUsedBuf, ncap );
+		if ( !nb ) return;
+		jkUsedBuf = nb; jkUsedCap = ncap;
+	}
+	jkUsedHash[slot] = h;
+	jkUsedOfs[slot] = jkUsedLen + (unsigned)strlen( pakBase ) + 1;
+	jkUsedCount++;
+	jkUsedLen += (unsigned)sprintf( jkUsedBuf + jkUsedLen, "%s\t%s\n", pakBase, path );
+	/* saved at map entry and exit (client_boot.cpp); here only every 256 KB,
+	 * so a level load does not keep rewriting a growing file to the SD card */
+	if ( jkUsedLen - jkUsedSaved >= 262144 ) JK_SaveUsedFiles();
+}
+#endif
+
 #ifndef FINAL_BUILD
 #include "../client/client.h"
 #endif
 #include <minizip/unzip.h>
+#include <zlib.h>	/* M5B65 UITEXT: crc32 */
+extern "C" int unzRewindCurrentFile( unzFile file );	/* JK M5B66 ZIPREWIND (minizip/unzip.c) */
+extern "C" int unzKeepStart( unzFile file );
 
 // for rmdir
 #if defined (_MSC_VER)
@@ -344,6 +412,12 @@ typedef struct fileHandleData_s {
 } fileHandleData_t;
 
 static fileHandleData_t	fsh[MAX_FILE_HANDLES];
+/* JK M5B66 ZIPREWIND: a file inside a pk3 that will be rewound (looping
+ * music) keeps a copy of its first read, so the rewind reads nothing */
+void FS_JkZipKeepStart( fileHandle_t f )
+{
+	if ( f > 0 && f < MAX_FILE_HANDLES && fsh[f].zipFile && fsh[f].handleFiles.file.z ) unzKeepStart( fsh[f].handleFiles.file.z );
+}
 
 // last valid game folder used
 char lastValidBase[MAX_OSPATH];
@@ -835,6 +909,9 @@ void FS_Rmdir( const char *osPath, qboolean recursive ) {
 	}
 
 	rmdir( osPath );
+#ifdef __3DS__
+	{ extern void Sys_MkdirForget( void ); Sys_MkdirForget(); }	/* M5B60 MKDIRCACHE */
+#endif
 }
 
 /*
@@ -935,6 +1012,14 @@ fileHandle_t FS_SV_FOpenFileWrite( const char *filename ) {
 
 	Com_DPrintf( "writing to: %s\n", ospath );
 	fsh[f].handleFiles.file.o = fopen( ospath, "wb" );
+#ifdef __3DS__
+	/* JK M5B59 WRITEBUF: a stdio FILE on the SD card gets a 1 KiB buffer
+	 * here (the device reports no block size), so a save game reached the
+	 * card 1 KiB at a time: the first yavin1b autosave held the game for
+	 * ~5 s in Nate's M5B58 log. 64 KB writes instead (stdio allocates the
+	 * buffer at the first write; if it cannot, the default stays). */
+	if ( fsh[f].handleFiles.file.o ) setvbuf( fsh[f].handleFiles.file.o, NULL, _IOFBF, 64 * 1024 );
+#endif
 
 	Q_strncpyz( fsh[f].name, filename, sizeof( fsh[f].name ) );
 
@@ -1169,6 +1254,14 @@ fileHandle_t FS_FOpenFileWrite( const char *filename, qboolean safe ) {
 	// when running with +set logfile 1 +set developer 1
 	//Com_DPrintf( "writing to: %s\n", ospath );
 	fsh[f].handleFiles.file.o = fopen( ospath, "wb" );
+#ifdef __3DS__
+	/* JK M5B59 WRITEBUF: a stdio FILE on the SD card gets a 1 KiB buffer
+	 * here (the device reports no block size), so a save game reached the
+	 * card 1 KiB at a time: the first yavin1b autosave held the game for
+	 * ~5 s in Nate's M5B58 log. 64 KB writes instead (stdio allocates the
+	 * buffer at the first write; if it cannot, the default stays). */
+	if ( fsh[f].handleFiles.file.o ) setvbuf( fsh[f].handleFiles.file.o, NULL, _IOFBF, 64 * 1024 );
+#endif
 
 	Q_strncpyz( fsh[f].name, filename, sizeof( fsh[f].name ) );
 
@@ -1215,6 +1308,14 @@ fileHandle_t FS_FOpenFileAppend( const char *filename ) {
 	}
 
 	fsh[f].handleFiles.file.o = fopen( ospath, "ab" );
+#ifdef __3DS__
+	/* JK M5B59 WRITEBUF: a stdio FILE on the SD card gets a 1 KiB buffer
+	 * here (the device reports no block size), so a save game reached the
+	 * card 1 KiB at a time: the first yavin1b autosave held the game for
+	 * ~5 s in Nate's M5B58 log. 64 KB writes instead (stdio allocates the
+	 * buffer at the first write; if it cannot, the default stays). */
+	if ( fsh[f].handleFiles.file.o ) setvbuf( fsh[f].handleFiles.file.o, NULL, _IOFBF, 64 * 1024 );
+#endif
 	fsh[f].handleSync = qfalse;
 	if (!fsh[f].handleFiles.file.o) {
 		f = 0;
@@ -1395,7 +1496,44 @@ separate file or a ZIP file.
 */
 extern qboolean		com_fullyInitialized;
 
+#ifdef __3DS__
+/* JK M5B58 QUICKEXISTS: whether a file is in the search path, found the
+ * same way FS_FOpenFileRead finds it (pk3 hash tables in search order,
+ * then loose folders that may hold it), without opening it. Opening a
+ * pk3 file "unique" (as the UI does) reopens the whole pk3 on the SD
+ * card; the character-creation scan checked hundreds of icons that way
+ * (UI_playermodels: 40.5 s in Nate's M5B52 console log). */
+extern "C" unzFile unzDupOpen( unzFile src, const char *path );	/* JK M5B60 UNZDUP (minizip/unzip.c) */
+qboolean JK_FS_FileExistsQuick( const char *filename )
+{
+	if ( !filename || !fs_searchpaths ) return qfalse;
+	if ( filename[0] == '/' || filename[0] == '\\' ) filename++;
+	if ( strstr( filename, ".." ) || strstr( filename, "::" ) ) return qfalse;
+	for ( searchpath_t *search = fs_searchpaths; search; search = search->next ) {
+		if ( search->pack ) {
+			const long hash = FS_HashFileName( filename, search->pack->hashSize );
+			for ( fileInPack_t *pakFile = search->pack->hashTable[hash]; pakFile; pakFile = pakFile->next )
+				if ( !FS_FilenameCompare( pakFile->name, filename ) ) return qtrue;
+		} else if ( search->dir ) {
+			directory_t *dir = search->dir;
+			if ( !JK_LooseMayExist( dir->path, dir->gamedir, filename ) ) continue;
+			FILE *fp = fopen( FS_BuildOSPath( dir->path, dir->gamedir, filename ), "rb" );
+			if ( fp ) { fclose( fp ); return qtrue; }
+		}
+	}
+	return qfalse;
+}
+#endif
+
+#ifdef __3DS__
+extern "C" void JK_SaveWriterWait( void );	/* M5B64 SAVEWRITE (ojk_saved_game.cpp) */
+/* M5B64 SAVEWRITE: the OS path of a game path under the writable dir */
+const char *JK_SaveOSPath( const char *qpath ) { return FS_BuildOSPath( fs_homepath->string, fs_gamedir, qpath ); }
+#endif
 long FS_FOpenFileRead( const char *filename, fileHandle_t *file, qboolean uniqueFILE ) {
+#ifdef __3DS__
+	if ( filename && !Q_stricmpn( filename, "saves/", 6 ) ) JK_SaveWriterWait();	/* never read a save still being written */
+#endif
 	searchpath_t	*search;
 	char			*netpath;
 	pack_t			*pak;
@@ -1480,6 +1618,11 @@ long FS_FOpenFileRead( const char *filename, fileHandle_t *file, qboolean unique
 
 						if ( uniqueFILE ) {
 							// open a new file on the pakfile
+#ifdef __3DS__
+							/* JK M5B60 UNZDUP: no second central-directory scan */
+							fsh[*file].handleFiles.file.z = pak->handle ? unzDupOpen( pak->handle, pak->pakFilename ) : NULL;
+							if (fsh[*file].handleFiles.file.z == NULL)
+#endif
 							fsh[*file].handleFiles.file.z = unzOpen (pak->pakFilename);
 							if (fsh[*file].handleFiles.file.z == NULL) {
 								Com_Error (ERR_FATAL, "Couldn't open %s", pak->pakFilename);
@@ -1533,6 +1676,9 @@ long FS_FOpenFileRead( const char *filename, fileHandle_t *file, qboolean unique
 						fsh[*file].zipFilePos = pakFile->pos;
 						fsh[*file].zipFileLen = pakFile->len;
 
+#ifdef __3DS__
+						JK_NoteUsedFile( filename, pak->pakFilename ); /* M5B55 FILESUSED */
+#endif
 						if ( fs_debug->integer ) {
 							Com_Printf( "FS_FOpenFileRead: %s (found in '%s')\n",
 								filename, pak->pakFilename );
@@ -1821,8 +1967,14 @@ int FS_Seek( fileHandle_t f, long offset, int origin ) {
 				if ( remainder == currentPosition ) {
 					return offset;
 				}
+#ifdef __3DS__
+				/* JK M5B66 ZIPREWIND: back to the start without reopening */
+				if ( unzRewindCurrentFile( fsh[f].handleFiles.file.z ) != UNZ_OK )
+#endif
+				{
 				unzSetOffset(fsh[f].handleFiles.file.z, fsh[f].zipFilePos);
 				unzOpenCurrentFile(fsh[f].handleFiles.file.z);
+				}
 				//fallthrough
 
 			case FS_SEEK_END:
@@ -1928,6 +2080,116 @@ a null buffer will just return the file length without loading
 ============
 */
 #ifdef __3DS__
+/* JK M5B65 UITEXT: the menu files (ui/*.menu, ui/*.txt) are read again from
+ * the pk3s each time the menus load: at startup and again at every level
+ * (the in-game menus, ~650 KB of text in ~25 files). On the console the
+ * file reads were 734-1032 ms of each in-game menu reload (M5B62 log).
+ * After a menu file is read from a pk3 once, its text is kept in
+ * sdmc:/jka/cache/ui.jtd; later reads take it from there when the name,
+ * the size and the zip's own CRC of the file all match, and the text read
+ * back must give that CRC again, or the file is read from the pk3 as
+ * before. fs_jkUiCache 0 turns it off; deleting sdmc:/jka/cache rebuilds it. */
+extern "C" {
+int  JK_SdOpenRead( const char *path, unsigned *handleOut );
+int  JK_SdRead( unsigned handle, unsigned offset, void *dst, unsigned size );
+void JK_SdClose( unsigned handle );
+int  JK_SdSize( const char *path, unsigned *sizeOut );
+void JK_SdMkdir( const char *path );
+}
+#define JK_UT_DATA		"/jka/cache/ui.jtd"
+#define JK_UT_MAGIC		0x5455494Au
+#define JK_UT_MAX		160
+typedef struct { unsigned magic, nameFnv, crc, len; char name[64]; } jkUtHdr_t;
+typedef struct { unsigned nameFnv, crc, len, offset; char name[64]; } jkUtEnt_t;
+static jkUtEnt_t	*jkUtEnt = NULL;
+static int			jkUtCount = 0, jkUtLoaded = 0, jkUtBroken = 0;
+static unsigned		jkUtEnd = 0;
+static unsigned		jkUtReadHandle = 0;
+static int			jkUtReadOpen = 0;
+static cvar_t		*fs_jkUiCache = NULL;
+static unsigned		jkUtHits = 0, jkUtHitBytes = 0, jkUtMisses = 0, jkUtSaved = 0, jkUtBad = 0;
+static unsigned long long jkUtHitTicks = 0, jkUtSaveTicks = 0;
+static unsigned JK_UtFnv( const char *n ) { unsigned h = 2166136261u; for ( ; *n; n++ ) { h ^= (unsigned char)tolower( *n ); h *= 16777619u; } return h; }
+static int JK_UtOn( void )
+{
+	if ( !fs_jkUiCache ) fs_jkUiCache = Cvar_Get( "fs_jkUiCache", "1", 0 );
+	if ( !fs_jkUiCache->integer || jkUtBroken ) return 0;
+	if ( !jkUtLoaded ) {
+		jkUtLoaded = 1;
+		jkUtEnt = (jkUtEnt_t *)malloc( JK_UT_MAX * sizeof(jkUtEnt_t) );
+		if ( !jkUtEnt ) { jkUtBroken = 1; return 0; }
+		unsigned size = 0, fh = 0;
+		if ( JK_SdSize( JK_UT_DATA, &size ) && JK_SdOpenRead( JK_UT_DATA, &fh ) ) {
+			unsigned ofs = 0;
+			jkUtHdr_t hd;
+			while ( jkUtCount < JK_UT_MAX && ofs + sizeof(hd) <= size && JK_SdRead( fh, ofs, &hd, sizeof(hd) ) ) {
+				if ( hd.magic != JK_UT_MAGIC || hd.len > 0x100000u || ofs + sizeof(hd) + hd.len > size || memchr( hd.name, 0, sizeof(hd.name) ) == NULL ) break;
+				jkUtEnt_t *e = &jkUtEnt[jkUtCount++];
+				e->nameFnv = hd.nameFnv; e->crc = hd.crc; e->len = hd.len; e->offset = ofs;
+				memcpy( e->name, hd.name, sizeof(e->name) );
+				ofs = ( ofs + (unsigned)sizeof(hd) + hd.len + 511u ) & ~511u;
+			}
+			JK_SdClose( fh );
+			jkUtEnd = ofs;
+		}
+	}
+	return 1;
+}
+/* 1 = buf holds the file's len bytes, checked against the zip's CRC */
+static int JK_UtGet( const char *qpath, unsigned crc, unsigned len, byte *buf )
+{
+	const unsigned long long t0 = jkProfNow();
+	const unsigned nf = JK_UtFnv( qpath );
+	for ( int i = 0; i < jkUtCount; i++ ) {
+		const jkUtEnt_t *e = &jkUtEnt[i];
+		if ( e->nameFnv != nf || e->crc != crc || e->len != len || Q_stricmp( e->name, qpath ) ) continue;
+		if ( !jkUtReadOpen ) {	/* kept open until the menus finish loading (JK_UiTextReport) */
+			if ( !JK_SdOpenRead( JK_UT_DATA, &jkUtReadHandle ) ) return 0;
+			jkUtReadOpen = 1;
+		}
+		const int ok = JK_SdRead( jkUtReadHandle, e->offset + (unsigned)sizeof(jkUtHdr_t), buf, len );
+		if ( !ok || (unsigned)crc32( 0L, buf, len ) != crc ) { jkUtBad++; return 0; }
+		jkUtHits++; jkUtHitBytes += len; jkUtHitTicks += jkProfNow() - t0;
+		return 1;
+	}
+	return 0;
+}
+static void JK_UtPut( const char *qpath, unsigned crc, const byte *buf, unsigned len )
+{
+	jkUtMisses++;
+	if ( strlen( qpath ) >= 64 || jkUtCount >= JK_UT_MAX || len > 0x100000u ) return;
+	if ( (unsigned)crc32( 0L, buf, len ) != crc ) return;	/* only text the zip vouches for */
+	const unsigned long long t0 = jkProfNow();
+	if ( jkUtReadOpen ) { JK_SdClose( jkUtReadHandle ); jkUtReadOpen = 0; }
+	jkUtHdr_t hd;
+	memset( &hd, 0, sizeof(hd) );
+	hd.magic = JK_UT_MAGIC; hd.nameFnv = JK_UtFnv( qpath ); hd.crc = crc; hd.len = len;
+	Q_strncpyz( hd.name, qpath, sizeof(hd.name) );
+	static const unsigned char kZero[512] = { 0 };
+	const unsigned end = jkUtEnd + (unsigned)sizeof(hd) + len;
+	const unsigned pad = ( 512u - ( end & 511u ) ) & 511u;
+	const void *parts[3] = { &hd, buf, kZero };
+	const unsigned sizes[3] = { (unsigned)sizeof(hd), len, pad };
+	const unsigned offs[3] = { jkUtEnd, jkUtEnd + (unsigned)sizeof(hd), end };
+	JK_SdMkdir( "/jka" );
+	JK_SdMkdir( "/jka/cache" );
+	if ( !JK_SdWriteParts( JK_UT_DATA, parts, sizes, offs, pad ? 3 : 2 ) ) { jkUtBroken = 1; return; }
+	jkUtEnt_t *e = &jkUtEnt[jkUtCount++];
+	e->nameFnv = hd.nameFnv; e->crc = crc; e->len = len; e->offset = jkUtEnd;
+	memcpy( e->name, hd.name, sizeof(e->name) );
+	jkUtEnd = end + pad;
+	jkUtSaved++;
+	jkUtSaveTicks += jkProfNow() - t0;
+}
+void JK_UiTextReport( const char *why )
+{
+	if ( jkUtReadOpen ) { JK_SdClose( jkUtReadHandle ); jkUtReadOpen = 0; }
+	Com_Printf( "M5B65 UITEXT %s: from the SD cache %u files (%u KB) in %u ms, from the pk3s %u (saved %u in %u ms), bad %u; cache %u files%s\n",
+				why, jkUtHits, jkUtHitBytes >> 10, (unsigned)( jkUtHitTicks / 268111u ), jkUtMisses, jkUtSaved,
+				(unsigned)( jkUtSaveTicks / 268111u ), jkUtBad, jkUtCount, jkUtBroken ? " (off: SD write failed)" : "" );
+	jkUtHits = jkUtHitBytes = jkUtMisses = jkUtSaved = jkUtBad = 0;
+	jkUtHitTicks = jkUtSaveTicks = 0;
+}
 /* JK M5B37 LOADPROF: FS_ReadFile is timed as a whole (open, read,
  * inflate) through this wrapper. */
 static long FS_ReadFile_Timed( const char *qpath, void **buffer );
@@ -1984,6 +2246,24 @@ long FS_ReadFile( const char *qpath, void **buffer ) {
 
 	Z_Label(buf, qpath);
 
+#ifdef __3DS__
+	/* JK M5B65 UITEXT */
+	int jkUtCan = 0;
+	unsigned jkUtCrc = 0;
+	if ( fsh[h].zipFile && len > 0 && !Q_stricmpn( qpath, "ui/", 3 ) && JK_UtOn() ) {
+		unz_file_info jkFi;
+		if ( unzGetCurrentFileInfo( fsh[h].handleFiles.file.z, &jkFi, NULL, 0, NULL, 0, NULL, 0 ) == UNZ_OK && (long)jkFi.uncompressed_size == len ) {
+			jkUtCan = 1;
+			jkUtCrc = (unsigned)jkFi.crc;
+			if ( JK_UtGet( qpath, jkUtCrc, (unsigned)len, buf ) ) {
+				buf[len] = 0;
+				FS_FCloseFile( h );
+				return len;
+			}
+		}
+	}
+#endif
+
 	// PRECACE CHECKER!
 #ifndef FINAL_BUILD
 	if (com_sv_running && com_sv_running->integer && cls.state >= CA_ACTIVE) {	//com_cl_running
@@ -2017,6 +2297,9 @@ long FS_ReadFile( const char *qpath, void **buffer ) {
 	// guarantee that it will have a trailing 0 for string operations
 	buf[len] = 0;
 	FS_FCloseFile( h );
+#ifdef __3DS__
+	if ( jkUtCan ) JK_UtPut( qpath, jkUtCrc, buf, (unsigned)len );	/* M5B65 UITEXT */
+#endif
 	return len;
 }
 
@@ -2413,6 +2696,9 @@ FS_GetFileList
 int	FS_GetFileList(  const char *path, const char *extension, char *listbuf, int bufsize ) {
 	int		nFiles, i, nTotal, nLen;
 	char **pFiles = NULL;
+#ifdef __3DS__
+	if ( path && !Q_stricmpn( path, "saves", 5 ) ) JK_SaveWriterWait();	/* M5B64 SAVEWRITE: the list shows a save in flight */
+#endif
 
 	*listbuf = 0;
 	nFiles = 0;

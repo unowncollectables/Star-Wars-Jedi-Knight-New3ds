@@ -69,4 +69,11 @@ int jkaEtc1EncodeLevelTiled(const unsigned char *abgr, int w, int h,
                             int withAlpha, unsigned char *out,
                             unsigned *sseOut);
 
+/* JK M5B63 MIPS: inverse of the tiled layout, and a quick encoder
+ * for distance copies (one flip, differential when it fits). */
+void jkaEtc1DecodeLevelTiled(const unsigned char *in, int w, int h, int withAlpha, unsigned char *abgr);
+int jkaEtc1EncodeLevelTiledFast(const unsigned char *abgr, int w, int h,
+                                int withAlpha, unsigned char *out,
+                                unsigned *sseOut);
+
 #endif /* JKA_ETC1_CODEC_H */

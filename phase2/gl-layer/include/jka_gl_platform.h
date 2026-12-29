@@ -199,6 +199,35 @@ void jkaGLDebugCopyStats(unsigned *released, size_t *bytes);
  * encoded. Read by the host at MAP REACHED, beside the COPY
  * RELEASE line (lane 4 R5: the encode share of the load was
  * unmeasured on hardware before this build). */
+/* JK M5B43 TEXCACHE: finished level-0 texture records (see gl_texture.c). */
+typedef struct
+{
+    unsigned gpuFmt;
+    int w, h, srcW, srcH, bpp;
+    int etc, etcAlpha, fmt565, fmtRgba4, fmt5551, packed16, mipmapped, ladderHalf;
+    unsigned bytes;
+} JkaTexCacheRec;
+void jkaGLTexCaptureArm(void);
+int  jkaGLTexCaptureTake(JkaTexCacheRec *rec, void **bytes);
+int  jkaGLTexImageCached(const JkaTexCacheRec *rec, const void *bytes);
+int  jkaGLTexCacheInfo(unsigned name, JkaTexCacheRec *rec, const void **data); /* M5B59 TEXPACK */
+void jkaGLVramArm(int enabled);
+void jkaGLTexDescribe(unsigned name, char *out, unsigned cap); /* M5B63 G2TEX */
+void jkaGLMipArm(int enabled);   /* M5B63 MIPS: after each level load */
+/* M5B63 WORLDCACHE (gl_core.c / gl_draw.c) */
+void *jkaGLWcArenaGet(int wantVerts, int *gotVerts);
+void jkaGLWcCaptureArm(void *dst, int nverts);
+int  jkaGLWcCaptureDone(void);
+void jkaGLWcDrawNext(void);
+void jkaGLWcStats(unsigned *draws, unsigned *idx, unsigned *caps, unsigned *miss);
+void jkaGLMipSample(int on);     /* M5B63 MIPS: A/B switch, takes effect at the next bind */
+void jkaGLMipStats(unsigned *built, unsigned *bytes, unsigned *ms, int *sampling); /* M5B62 VRAMTEX: start counting after a level load (enabled 0 = keep all linear) */
+int  jkaGLTexImageCachedRead(const JkaTexCacheRec *rec, int (*readFn)(void *dst, unsigned n, void *ctx), void *ctx, unsigned expectFnv); /* M5B59 */
+unsigned jkaGLTexHash(const void *p, unsigned n); /* M5B59 */
+void jkaGLTexReleaseCpuCopy(void);
+/* JK M5B51 ETCART: 1 around the upload of a never-updated texture loaded from a file. */
+void jkaGLSetStaticArtHint(int on);
+
 void jkaGLDebugEtcStats(unsigned *calls, unsigned *ms, unsigned *blocks);
 
 /* M5B5 PREVIEWDRAW: since-boot totals of submits that arrived
@@ -261,6 +290,7 @@ unsigned jkaGLDebugCinTexName(void);
  * panel through creation). 0 (never called) = no panel
  * cadence, the pre-M5B30 behaviour. */
 void jkaGLDebugSetPanelTex(unsigned name);
+void jkaGLTexSetLiveRect(unsigned name, int w, int h);	/* M5B66 SWIZFAST */
 void jkaGLDebugTexFrameStats(unsigned *uploads, unsigned *bytes,
                              unsigned long long *ticks);
 void jkaGLDebugResetTexFrameStats(void);

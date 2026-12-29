@@ -29,8 +29,17 @@ ARCH	:=	-march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
 # (build-m4-2.sh passes the same define to the gl-layer make, which
 # is where the macro is consumed). Harness builds never define it,
 # so the layer's default (0) keeps them bit-unaffected.
-M4DEFS	:=	-D__3DS__ -DFINAL_BUILD -DRENDERER -D_JK2EXE -DJKA_GL_FLIP_UPLOAD_ROWS=1 -include $(TOPDIR)/source/m4_prefix.h
-CFLAGS	:=	-g -Wall -O2 -mword-relocations -ffunction-sections -fno-short-enums $(ARCH) $(INCLUDE) $(M4DEFS)
+M4DEFS	:=	-D__3DS__ -DNDEBUG -DFINAL_BUILD -DRENDERER -D_JK2EXE -DJKA_GL_FLIP_UPLOAD_ROWS=1 -include $(TOPDIR)/source/m4_prefix.h
+# M5B49: -DNDEBUG. The engine's 724 assert() checks were live in every
+# build so far; a failed one calls abort(), which returns the console to
+# HOME with no crash screen and no log line (the m5b48 yavin1b shape).
+# Retail and OpenJK release builds compile them out; so does this one.
+# M5B45: -fsigned-char. OpenJK is written and tested on x86, where plain
+# char is signed; on ARM it is unsigned, so code like
+# "char mBoltNum = -1; ... if (mBoltNum == -1)" silently never matches.
+# M5B44 crashed (data abort) right after the yavin1 intro for exactly that
+# reason in CFxScheduler::AddScheduledEffects.
+CFLAGS	:=	-g -Wall -O2 -fno-math-errno -mword-relocations -ffunction-sections -fno-short-enums -fsigned-char $(ARCH) $(INCLUDE) $(M4DEFS)
 # Engine TUs build WITH exceptions (stock Com_Error throws int through
 # Com_Init/Com_Frame). Renderer TUs (rd-vanilla/rd-common) and the
 # error bridge's renderer side build -fno-exceptions -fno-rtti via
@@ -38,7 +47,7 @@ CFLAGS	:=	-g -Wall -O2 -mword-relocations -ffunction-sections -fno-short-enums $
 # flag boundary is exactly what the error bridge exists for (R1).
 CXXFLAGS	:= $(CFLAGS) -std=gnu++11 -fpermissive -Wno-write-strings -Wno-invalid-offsetof
 ASFLAGS	:=	-g $(ARCH)
-LDFLAGS	=	-specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
+LDFLAGS	=	-specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map) -Wl,--wrap=jpeg_get_small,--wrap=jpeg_free_small,--wrap=jpeg_get_large,--wrap=jpeg_free_large
 LIBS	:=	-ljkagl -lcitro3d -lctru -lpng -ljpeg -lz -lm
 LIBDIRS	:=	$(GLDIR) $(CTRULIB) $(PORTLIBS)
 
@@ -190,6 +199,8 @@ jk_btm.o: CXXFLAGS += $(JKBTMDEF)
 # _UI_KeyEvent). Empty for every other build, including
 # the ship build.
 ui_main.o: CXXFLAGS += $(JKUIDEF)
+# JK M5B63 OPTFLAGS: the renderer and Ghoul2 at -O3 (measured; see build script)
+tr_%.o G2_%.o: CXXFLAGS += -O3
 ioapi.o unzip.o: CFLAGS += -DUSE_FILE32API
 all: $(OUTPUT).3dsx
 $(OUTPUT).3dsx: $(OUTPUT).elf

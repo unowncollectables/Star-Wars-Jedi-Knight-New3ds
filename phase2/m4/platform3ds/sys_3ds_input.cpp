@@ -139,6 +139,7 @@
  * (A_CURSOR_UP, A_ENTER, ...), the same values sdl_input.cpp queues.
  * Events go through Sys_QueEvent so Com_EventLoop / cl_keys are
  * untouched. IN_Frame is called by Com_Frame every iteration. */
+#include <math.h>
 #include <3ds.h>
 #include <stdio.h> /* M5B15: clicktest marker fopen */
 #include <string.h>
@@ -212,6 +213,15 @@ static cvar_t *in_padMenuScale = NULL;
 static cvar_t *in_stickLookScale = NULL;
 static cvar_t *in_stickLookDz = NULL;
 static cvar_t *in_stickLookCurve = NULL;
+/* JK M5B60 STICKTURN: in game the C-stick turns at a set speed in degrees
+ * a second, so turning no longer slows down when the frame rate drops
+ * (M5B13-B59 added a fixed step per frame: about 67 deg/s at 17 fps).
+ * in_stickTurnRate is the full-push rate at the game's own Mouse
+ * Sensitivity of 5 (Options > Controls > Mouse/Joystick, cvar
+ * "sensitivity", 2-30); that slider scales it, since the stick's
+ * motion goes through the same mouse path as before. */
+static cvar_t *in_stickTurnRate = NULL;
+#define IN_CSTICK_FULL	136	/* C-stick reading taken as a full push (nub tops out ~146-156) */
 
 /* Bottom-UI state as reported by the bottom-UI lane through
  * IN_SetBottomState (design §5.1). Values mirror the bottom
@@ -263,6 +273,84 @@ static unsigned long	s_selDownMs = 0;
 
 /* WALK latch (design §4.2): GRID WALK toggles A_SHIFT. */
 static bool s_walkLatch = false;
+
+/* JK M5B61 LAYOUT: the buttons. menuKey 0 = the button does nothing in
+ * menus. D-pad, START, the sticks and touch are handled on their own. */
+struct InBtn { u32 hid; int gameKey; int menuKey; const char *name; const char *gameWhat; };
+static const InBtn s_btn[] = {
+	{ KEY_A,      A_SPACE,  A_ENTER,  "A",      "jump (+moveup)" },
+	{ KEY_B,      'l',      A_ESCAPE, "B",      "saber style (saberAttackCycle)" },
+	{ KEY_X,      A_ENTER,  A_SPACE,  "X",      "use (+use)" },
+	{ KEY_Y,      ']',      0,        "Y",      "next weapon (weapnext)" },
+	{ KEY_R,      A_MOUSE1, 0,        "R",      "attack (+attack)" },
+	{ KEY_L,      'c',      0,        "L",      "crouch (+movedown)" },
+	{ KEY_ZR,     'f',      A_MOUSE1, "ZR",     "Force power (+useforce)" },
+	{ KEY_ZL,     A_MOUSE2, A_MOUSE2, "ZL",     "second attack (+altattack)" },
+	{ KEY_SELECT, A_TAB,    0,        "SELECT", "datapad" },
+};
+#define IN_BTN_COUNT ((int)(sizeof(s_btn) / sizeof(s_btn[0])))
+static int s_btnKey[IN_BTN_COUNT] = { 0 };	/* key each held button sent at its press */
+
+/* JK M5B61 MOVE / AIM: what the sticks ask for, taken by cl_input.cpp
+ * when it builds the move command (IN_JkPadTake). */
+static float s_moveFwd = 0.0f, s_moveSide = 0.0f;	/* -1..1, circle pad */
+static float s_aimYaw = 0.0f, s_aimPitch = 0.0f;	/* degrees owed at sensitivity 5 */
+static float s_aimBoostMs = 0.0f;			/* time at a full sideways push */
+static cvar_t *in_aimRate = NULL, *in_aimDz = NULL, *in_aimCurve = NULL;
+static cvar_t *in_aimPitch = NULL, *in_aimBoost = NULL, *in_moveDz = NULL;
+#define IN_CSTICK_RIM	136.0f	/* C-stick reading taken as a full push */
+
+/* JK M5B61 AIM: the C-stick, in game. One round deadzone and one curve
+ * on how far the stick is pushed (M5B60 shaped each axis on its own,
+ * which bent diagonals and made a small push start slow), up/down a bit
+ * slower than left/right, and when the stick is held fully sideways the
+ * turn speeds up after a moment, so turning round is quick while aiming
+ * stays fine. Degrees a second at the game's Mouse Sensitivity 5; that
+ * slider (2-30) scales all of it and Invert Mouse flips up/down. */
+static void IN_AimFrame(int rawX, int rawY, unsigned long gapMs) {
+	const float gap = (float)(gapMs > 100 ? 100 : gapMs) * 0.001f;
+	const float fx = (float)rawX, fy = (float)rawY;
+	const float r = sqrtf(fx * fx + fy * fy);
+	const float dz = in_aimDz ? in_aimDz->value : 14.0f;
+	if (r <= dz || gap <= 0.0f) { s_aimBoostMs = 0.0f; return; }
+	float t = (r - dz) / (IN_CSTICK_RIM - dz);
+	if (t > 1.0f) t = 1.0f;
+	const float curve = in_aimCurve ? in_aimCurve->value : 1.6f;
+	const float resp = powf(t, curve < 1.0f ? 1.0f : curve);
+	const float ux = fx / r, uy = fy / r;
+	float rate = in_aimRate ? in_aimRate->value : 200.0f;
+	if (t >= 0.97f && (ux > 0.85f || ux < -0.85f)) {
+		s_aimBoostMs += gap * 1000.0f;
+		/* after 0.2 s at the rim, ramp up over 0.35 s */
+		float k = (s_aimBoostMs - 200.0f) / 350.0f;
+		if (k > 1.0f) k = 1.0f;
+		if (k > 0.0f) rate *= 1.0f + k * (in_aimBoost ? in_aimBoost->value : 0.75f);
+	} else {
+		s_aimBoostMs = 0.0f;
+	}
+	s_aimYaw += ux * resp * rate * gap;
+	s_aimPitch += uy * resp * rate * gap * (in_aimPitch ? in_aimPitch->value : 0.7f);
+}
+
+/* M5B61 test only: in_jkTestSticks "padX padY cX cY" stands in for the
+ * two sticks, so the emulator can check movement and aim without a
+ * person. Empty (the default) = the real sticks. */
+static cvar_t *in_jkTestSticks = NULL;
+static void IN_TestStick(circlePosition *p, int first) {
+	if (!in_jkTestSticks || !in_jkTestSticks->string[0]) return;
+	int v[4] = { 0, 0, 0, 0 };
+	if (sscanf(in_jkTestSticks->string, "%d %d %d %d", &v[0], &v[1], &v[2], &v[3]) == 4) {
+		p->dx = (s16)v[first]; p->dy = (s16)v[first + 1];
+	}
+}
+
+/* cl_input.cpp, once per move command: the circle pad's push and the
+ * aim owed since the last command (then cleared). */
+extern "C" void IN_JkPadTake(float *fwd, float *side, float *yawDeg, float *pitchDeg) {
+	*fwd = s_moveFwd; *side = s_moveSide;
+	*yawDeg = s_aimYaw; *pitchDeg = s_aimPitch;
+	s_aimYaw = s_aimPitch = 0.0f;
+}
 
 /* D-pad: menu cursor emission tracked per direction so a
  * context exit can release a cursor key held across it. */
@@ -397,6 +485,10 @@ static void IN_ClicktestService(void) {
  * the design §5.1 release-all pass, run on any context exit
  * and from IN_Shutdown / IN_Restart. */
 static void IN_ReleaseM5B14State(void) {
+	for (int i = 0; i < IN_BTN_COUNT; i++)
+		if (s_btnKey[i]) { Sys_QueEvent(0, SE_KEY, s_btnKey[i], qfalse, 0, NULL); s_btnKey[i] = 0; }
+	s_moveFwd = s_moveSide = 0.0f;
+	s_aimYaw = s_aimPitch = 0.0f; s_aimBoostMs = 0.0f;
 	if (s_lHoldFired) Sys_QueEvent(0, SE_KEY, 'c', qfalse, 0, NULL);
 	s_lActive = false; s_lHoldFired = false;
 	s_selActive = false; s_selLongFired = false;
@@ -449,6 +541,7 @@ static void IN_ReleaseM5B14State(void) {
  * (jk_btm.cpp). The seam calls it on SELECT in non-game
  * states; the bottom module owns the state machine. */
 extern "C" void JKBtm_RequestKeysToggle(void);
+extern "C" void JKBtm_GameTouch(int px, int py, int touching);	/* M5B61 BOTTOM */
 
 void IN_SetBottomState(int state) {
 	if (state == s_bottomState) return;
@@ -569,6 +662,16 @@ void IN_Init(void *windowData) {
 	in_stickLookScale = Cvar_Get("in_stickLookScale", "0.125", CVAR_ARCHIVE);
 	in_stickLookDz = Cvar_Get("in_stickLookDz", "24", CVAR_ARCHIVE);
 	in_stickLookCurve = Cvar_Get("in_stickLookCurve", "1", CVAR_ARCHIVE);
+	in_stickTurnRate = Cvar_Get("in_stickTurnRate", "180", CVAR_ARCHIVE);
+	/* M5B61 AIM / MOVE (not archived, so a later build's tuning reaches
+	 * him; the game's own Mouse Sensitivity slider is his setting) */
+	in_aimRate = Cvar_Get("in_aimRate", "200", 0);
+	in_aimDz = Cvar_Get("in_aimDz", "14", 0);
+	in_aimCurve = Cvar_Get("in_aimCurve", "1.6", 0);
+	in_aimPitch = Cvar_Get("in_aimPitch", "0.7", 0);
+	in_aimBoost = Cvar_Get("in_aimBoost", "0.75", 0);
+	in_moveDz = Cvar_Get("in_moveDz", "20", 0);
+	in_jkTestSticks = Cvar_Get("in_jkTestSticks", "", 0);
 	HLog("M5B19 IN sensitivity: in_padMenuScale=%s in_stickLookScale=%s in_stickLookDz=%s in_stickLookCurve=%s (IN_TAP_MS=%d IN_LONG_MS=%d)",
 		in_padMenuScale->string, in_stickLookScale->string,
 		in_stickLookDz->string, in_stickLookCurve->string,
@@ -643,16 +746,25 @@ void IN_Frame(void) {
 	if (up & KEY_START) {
 		Sys_QueEvent(0, SE_KEY, A_ESCAPE, qfalse, 0, NULL);
 	}
-	for (size_t i = 0; i < sizeof(kMap) / sizeof(kMap[0]); i++) {
-		/* D-pad entries are handled by the context-split
-		 * block below (menu cursor vs in-game cross). */
-		if (kMap[i].hid & (KEY_DUP | KEY_DDOWN | KEY_DLEFT | KEY_DRIGHT)) continue;
-		if (down & kMap[i].hid) {
-			HLog("IN: %s down -> key %d", kMap[i].name, kMap[i].key);
-			Sys_QueEvent(0, SE_KEY, kMap[i].key, qtrue, 0, NULL);
+	/* JK M5B61 LAYOUT: one table, two meanings. In game each button sends
+	 * the key the game's own default binds give that action; in menus the
+	 * keys the menus understand (A accept, B back, ZR click). The key a
+	 * press started with is the one its release sends, so a menu opening
+	 * mid-press never leaves a key held. Change a button here and nowhere
+	 * else (the in-game key is the bind it uses: SPACE +moveup, ENTER
+	 * +use, ']' weapnext, 'l' saberAttackCycle, MOUSE1 +attack, 'c'
+	 * +movedown, 'f' +useforce, MOUSE2 +altattack, TAB datapad). */
+	for (int i = 0; i < IN_BTN_COUNT; i++) {
+		const InBtn &bt = s_btn[i];
+		if ((down & bt.hid) && (bInGame || bt.menuKey)) {
+			if (s_btnKey[i]) Sys_QueEvent(0, SE_KEY, s_btnKey[i], qfalse, 0, NULL);
+			s_btnKey[i] = bInGame ? bt.gameKey : bt.menuKey;
+			HLog("IN: %s down -> key %d (%s)", bt.name, s_btnKey[i], bInGame ? bt.gameWhat : "menu");
+			Sys_QueEvent(0, SE_KEY, s_btnKey[i], qtrue, 0, NULL);
 		}
-		if (up & kMap[i].hid) {
-			Sys_QueEvent(0, SE_KEY, kMap[i].key, qfalse, 0, NULL);
+		if ((up & bt.hid) && s_btnKey[i]) {
+			Sys_QueEvent(0, SE_KEY, s_btnKey[i], qfalse, 0, NULL);
+			s_btnKey[i] = 0;
 		}
 	}
 
@@ -683,57 +795,11 @@ void IN_Frame(void) {
 		}
 	}
 
-	/* R (design §3.1, G4): 'f' = +useforce, the bind's own
-	 * key; a '+' command so hold semantics come free. Plain
-	 * HID (not IRRST) — live even if G1/G2 are dark. */
-	if (down & KEY_R) {
-		char line[64];
-		snprintf(line, sizeof(line), "IN: R down -> key %d ('f' +useforce)", (int)'f');
-		IN_FirstFire(FF_R, line);
-		Sys_QueEvent(0, SE_KEY, 'f', qtrue, 0, NULL);
-	}
-	if (up & KEY_R) Sys_QueEvent(0, SE_KEY, 'f', qfalse, 0, NULL);
-
-	/* L (design §3.1/§5.2, G6/G7): tap = 'l'
-	 * saberAttackCycle impulse on release; hold >=
-	 * IN_TAP_MS = 'c' +movedown until release. */
-	if (down & KEY_L) { s_lActive = true; s_lHoldFired = false; s_lDownMs = nowMs; }
-	if (s_lActive && !s_lHoldFired && (nowMs - s_lDownMs) >= (unsigned long)IN_TAP_MS) {
-		s_lHoldFired = true;
-		IN_FirstFire(FF_L_HOLD, "IN: L hold -> key 'c' (+movedown)");
-		Sys_QueEvent(0, SE_KEY, 'c', qtrue, 0, NULL);
-	}
-	if ((up & KEY_L) && s_lActive) {
-		s_lActive = false;
-		if (s_lHoldFired) {
-			s_lHoldFired = false;
-			Sys_QueEvent(0, SE_KEY, 'c', qfalse, 0, NULL);
-		} else {
-			IN_FirstFire(FF_L_TAP, "IN: L tap -> key 'l' (saberAttackCycle)");
-			Sys_QueEvent(0, SE_KEY, 'l', qtrue, 0, NULL);
-			Sys_QueEvent(0, SE_KEY, 'l', qfalse, 0, NULL);
-		}
-	}
-
-	/* SELECT (design §3.3/§5.2, G8), in-game only: tap =
-	 * quicksave on release; long-press >= IN_LONG_MS fires
-	 * quickload once at the threshold. Commands, not
-	 * keynums — immune to a rebound F9/F12. */
+	/* M5B61 LAYOUT: R, L and SELECT are in the table above now (attack,
+	 * crouch at once, datapad); quicksave and quickload are on the bottom
+	 * screen. */
 	if (bInGame) {
-		if (down & KEY_SELECT) { s_selActive = true; s_selLongFired = false; s_selDownMs = nowMs; }
-		if (s_selActive && !s_selLongFired && (nowMs - s_selDownMs) >= (unsigned long)IN_LONG_MS) {
-			s_selLongFired = true;
-			IN_FirstFire(FF_SELECT_LONG, "IN: SELECT long -> cmd \"load quick\"");
-			IN_FireCommand("load quick", "SELECT long-press");
-		}
-		if ((up & KEY_SELECT) && s_selActive) {
-			s_selActive = false;
-			if (!s_selLongFired) {
-				IN_FirstFire(FF_SELECT_TAP, "IN: SELECT tap -> cmd \"save quick\"");
-				IN_FireCommand("save quick", "SELECT tap");
-			}
-			s_selLongFired = false;
-		}
+		s_selActive = false; s_selLongFired = false;
 	} else {
 		s_selActive = false; s_selLongFired = false;
 		/* JK M5B15 F3: in non-game states SELECT toggles the
@@ -756,6 +822,7 @@ void IN_Frame(void) {
 	if (s_irrstLive) {
 		circlePosition cs;
 		hidCstickRead(&cs);
+		IN_TestStick(&cs, 2);
 		/* G13: deadzone/scale/curve are the named cvars.
 		 * Curve 0 reproduces M5B13 exactly (v * scale,
 		 * scale default 0.125 == /8). Curve 1 (default,
@@ -767,11 +834,38 @@ void IN_Frame(void) {
 		const int curve = in_stickLookCurve ? in_stickLookCurve->integer : 1;
 		int cdx = 0, cdy = 0;
 		const int raw[2] = { cs.dx, cs.dy };
+		/* M5B60 STICKTURN (in game, curve 1): rate x time since the last
+		 * read, fractions carried to the next frame so slow aim is not
+		 * lost to rounding. The gap is capped at 100 ms so a long frame
+		 * cannot fling the view. */
+		static unsigned long s_stickLastMs = 0;
+		static float s_stickAcc[2] = { 0.0f, 0.0f };
+		const unsigned long stickGap = s_stickLastMs ? (nowMs - s_stickLastMs) : 0;
+		s_stickLastMs = nowMs;
+		const bool timeBased = false;	/* M5B61 AIM: in game the stick aims below, not here */
+		if (bInGame) {
+			IN_AimFrame(cs.dx, cs.dy, stickGap);
+		} else {
+			s_aimYaw = s_aimPitch = 0.0f; s_aimBoostMs = 0.0f;
+		}
 		int out[2] = { 0, 0 };
 		for (int a = 0; a < 2; a++) {
 			const int v = raw[a];
 			const int av = v < 0 ? -v : v;
-			if (av <= cdz) continue;
+			if (av <= cdz) { s_stickAcc[a] = 0.0f; continue; }
+			if (timeBased) {
+				float t = (float)(av - cdz) / (float)(IN_CSTICK_FULL - cdz);
+				if (t > 1.0f) t = 1.0f;
+				/* mouse units a second: deg/s / (m_yaw 0.022 x sensitivity 5) */
+				const float rate = (in_stickTurnRate ? in_stickTurnRate->value : 180.0f) / (0.022f * 5.0f);
+				const float gap = (float)(stickGap > 100 ? 100 : stickGap) * 0.001f;
+				float step = t * t * rate * (csc / 0.125f) * gap;
+				s_stickAcc[a] += (v < 0) ? -step : step;
+				const int whole = (int)s_stickAcc[a];
+				s_stickAcc[a] -= (float)whole;
+				out[a] = whole;
+				continue;
+			}
 			if (curve == 0) {
 				out[a] = (int)(v * csc);
 			} else {
@@ -782,7 +876,7 @@ void IN_Frame(void) {
 			}
 		}
 		cdx = out[0]; cdy = -out[1];
-		if (cdx || cdy) IN_MouseDelta(cdx, cdy, !bInGame);
+		if (!bInGame && (cdx || cdy)) IN_MouseDelta(cdx, cdy, true);
 	}
 
 	/* Circle pad: its job splits by context (M5B13 G3).
@@ -795,12 +889,28 @@ void IN_Frame(void) {
 	 * context releases any emulated key still held. */
 	circlePosition cp;
 	hidCircleRead(&cp);
+	IN_TestStick(&cp, 0);
 	if (bInGame) {
-		IN_SetPadKey(0, cp.dy > IN_PAD_MOVE_DZ);	/* +forward */
-		IN_SetPadKey(1, cp.dy < -IN_PAD_MOVE_DZ);	/* +back */
-		IN_SetPadKey(2, cp.dx < -IN_PAD_MOVE_DZ);	/* +moveleft (strafe) */
-		IN_SetPadKey(3, cp.dx > IN_PAD_MOVE_DZ);	/* +moveright (strafe) */
+		/* M5B61 MOVE: analog. The push goes straight into the move command
+		 * (cl_input.cpp takes it with IN_JkPadTake), so a light push walks
+		 * slowly in any direction and a full push runs. The game reads the
+		 * command's numbers, not the keys, for saber moves, rolls, wall
+		 * runs, ladders and vehicles, so those see the same signs as
+		 * before. Round deadzone; the pad's rim (~150) is a full push. */
+		IN_ReleasePadKeys();
+		float fx = (float)cp.dx, fy = (float)cp.dy;
+		const float r = sqrtf(fx * fx + fy * fy);
+		const float dz = in_moveDz ? in_moveDz->value : 20.0f;
+		const float full = 140.0f;
+		if (r <= dz) { s_moveFwd = s_moveSide = 0.0f; }
+		else {
+			float t = (r - dz) / (full - dz);
+			if (t > 1.0f) t = 1.0f;
+			s_moveFwd = fy / r * t;
+			s_moveSide = fx / r * t;
+		}
 	} else {
+		s_moveFwd = s_moveSide = 0.0f;
 		IN_ReleasePadKeys();
 		/* Circle pad -> relative mouse motion. G13: the
 		 * scale is in_padMenuScale (default 0.125 ==
@@ -837,7 +947,7 @@ void IN_Frame(void) {
 			s_touchActive = touching;
 		} else if (bInGame && s_bottomState != JKIN_BS_MENU &&
 				s_bottomState != JKIN_BS_CREATION && s_bottomState != JKIN_BS_PAUSED) {
-			if (touching && !s_touchActive) IN_GridTap(tp.px, tp.py);
+			JKBtm_GameTouch(tp.px, tp.py, touching ? 1 : 0);	/* M5B61 BOTTOM: the panel hit-tests its own cells */
 			s_touchActive = touching;
 		} else {
 			/* JK M5B15 F3/F4: the menu pointer owns EVERY tap

@@ -1921,8 +1921,14 @@ void G2_TransformBone (int child,CBoneCache &BC)
 #define		GHOUL2_RAG_STARTED						0x0010
 
 // start the recursive hirearchial bone transform and lerp process for this model
+/* JK M5B60 NPCSPLIT: time spent evaluating skeletons, read by NPC.cpp to
+ * show how much of an NPC's frame is bone work. */
+extern "C" { volatile unsigned long long jkG2BoneTicks = 0; volatile unsigned int jkG2BoneCalls = 0;
+             volatile unsigned long long jkG2BoltTicks = 0; volatile unsigned int jkG2BoltCalls = 0; }
+struct JkG2BoneTimer { unsigned long long t; JkG2BoneTimer() : t(svcGetSystemTick()) {} ~JkG2BoneTimer() { jkG2BoneTicks += svcGetSystemTick() - t; jkG2BoneCalls++; } };
 void G2_TransformGhoulBones(boneInfo_v &rootBoneList,mdxaBone_t &rootMatrix, CGhoul2Info &ghoul2, int time,bool smooth=true)
 {
+	JkG2BoneTimer jkBoneTimer;
 #ifdef G2_PERFORMANCE_ANALYSIS
 	G2PerformanceCounter_G2_TransformGhoulBones++;
 #endif
@@ -2325,6 +2331,37 @@ void G2API_SetSurfaceOnOffFromSkin (CGhoul2Info *ghlInfo, qhandle_t renderSkin)
 }
 
 // set up each surface ready for rendering in the back end
+#ifdef __3DS__
+/* JK M5B63 G2TEX: enemies drew without their skin textures on the console
+ * (Dec 27 report) but draw textured in the emulator. The first time each
+ * character shader is drawn, one log line gives the model, the surface,
+ * the shader, and for each stage the image and how the GPU holds it, so
+ * one console run shows where the texture goes missing. */
+extern "C" void jkaGLTexDescribe(unsigned name, char *out, unsigned cap);
+static void JK_G2TexLog( const model_t *mod, const char *surfName, const shader_t *sh )
+{
+	static const shader_t *seen[256];
+	static int nSeen = 0;
+	if ( !sh || nSeen >= 256 ) return;
+	for ( int i = 0; i < nSeen; i++ ) if ( seen[i] == sh ) return;
+	seen[nSeen++] = sh;
+	char line[900];
+	int n = Com_sprintf( line, sizeof( line ), "M5B63 G2TEX model=%s surf=%s shader=%s%s stages=%d",
+						 mod ? mod->name : "?", surfName ? surfName : "?", sh->name,
+						 sh == tr.defaultShader ? " (DEFAULT)" : "", sh->numUnfoggedPasses );
+	for ( int s = 0; s < sh->numUnfoggedPasses && s < 3 && n < (int)sizeof( line ) - 240; s++ )
+	{
+		const shaderStage_t *st = &sh->stages[s];
+		const image_t *img = st->bundle[0].image;
+		char desc[220] = "";
+		if ( img ) jkaGLTexDescribe( img->texnum, desc, sizeof( desc ) );
+		n += Com_sprintf( line + n, sizeof( line ) - n, " | s%d %s rgbGen=%d blend=%08x %s", s,
+						  img ? img->imgName : "(no image)", (int)st->rgbGen, (unsigned)st->stateBits & 0xff, desc );
+	}
+	ri.Printf( PRINT_ALL, "%s\n", line );
+}
+#endif
+
 void RenderSurfaces(CRenderSurface &RS)
 {
 	int			i;
@@ -2425,6 +2462,9 @@ void RenderSurfaces(CRenderSurface &RS)
 			CRenderableSurface *newSurf = AllocRS();
 			newSurf->surfaceData = surface;
 			newSurf->boneCache = RS.boneCache;
+#ifdef __3DS__
+			JK_G2TexLog( RS.currentModel, surfInfo->name, shader );	/* M5B63 G2TEX: once per character shader */
+#endif
 			R_AddDrawSurf( (surfaceType_t *)newSurf, shader, RS.fogNum, qfalse );
 
 #ifdef _G2_GORE
@@ -3237,14 +3277,25 @@ static void JKA_SkinPumpRecords(void)
 	}
 }
 
+/* M5B60 MUSICAHEAD: the music worker (core 2, one step above this one)
+ * counts the passes it made while skin jobs were queued, so a log shows
+ * whether the two ever share core 2. */
+extern "C" int JKA_SkinPending(void)
+{
+	return jkaSkinTail != jkaSkinHead;
+}
+
+extern "C" void JK_Stage(const char *what);	/* M5B61 HANGWATCH (harness_log.cpp) */
 extern "C" void JKA_SkinDrain(void)
 {
 	if (jkaSkinWorkerState == 1)
 	{
+		JK_Stage("ghoul2 skin wait (core 2)");
 		while (jkaSkinDone < jkaSkinEnqueued)
 		{
 			svcSleepThread(1000ULL);
 		}
+		JK_Stage("ghoul2 after skin wait");
 		__sync_synchronize();
 	}
 	JKA_SkinPumpRecords();

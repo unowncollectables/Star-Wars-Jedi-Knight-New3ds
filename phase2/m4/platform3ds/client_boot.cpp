@@ -54,6 +54,13 @@
  * minutes). The witness now fires from inside the load, at
  * CM's disk-image claim on the BSP slot — the first
  * allocation a starting load provably makes. */
+/* JK M5B45: the in-game A/B windows (async FrameBegin and r_lodbias /
+ * r_lodscale cycled every 10 s) are off in normal builds. Changing the
+ * archived r_lodbias every window made the engine rewrite openjk_sp.cfg
+ * to the SD card every 10 s during play (M5B44 log). */
+#ifndef JK_INGAME_AB
+#define JK_INGAME_AB 0
+#endif
 #include "../source/jk_loadprof.h" /* M5B37 LOADPROF */
 #include <3ds.h>
 #include <stdio.h>
@@ -66,9 +73,12 @@
 
 #include "../source/harness_log.h"
 #include "m4_platform.h"
+extern "C" void JK_LastWords_Census(const char *when); /* M5B49 (jk_lastwords.cpp) */
 #include "jka_gl.h"          /* M4-4: jkaGLClear* for the menu-entry clean frame */
 #include "jka_gl_platform.h" /* JkaGlSubmitStats draw-activity probe + M4-4 arms */
 #include "jka_witness.h"     /* M5B12: THE WITNESS init/shutdown (Item 2) */
+#include "client/keycodes.h" /* M5B53 BINDS log */
+extern "C" void JK_SaveUsedFiles(void); /* M5B55 FILESUSED (files.cpp) */
 #include "jk_btm.h"          /* M5B14: bottom-screen spec UI state landmarks */
 int M5B14_ZoneLiveBytes(void); /* M5B14: zone live figure (z_memman_pc.cpp) */
 #include "jka_framet.h"      /* M5B14 Lane G: FRAMET accumulators + G2COST timers + SKINCHK re-arm (ingame-perf-plan §3) */
@@ -80,6 +90,9 @@ extern volatile unsigned long long jkaLogicSvTicks;
 extern volatile unsigned long long jkaLogicGameTicks;
 extern volatile unsigned int jkaLogicCollideEvents;
 extern volatile unsigned long long jkaLogicCollideTicks;
+extern volatile unsigned long long jkaLogicClTicks, jkaLogicScrTicks, jkaLogicSndTicks; /* M5B55 CLSPLIT */
+extern volatile unsigned long long jkaCgTicks[8]; /* M5B57 CGSPLIT */
+extern volatile unsigned long long jkaGlBeginWaitTicks; /* M5B57 BEGINWAIT (gl_core.c) */
 }
 
 /* M5B14 Lane G in-game instrument bundle state (ingame-perf-plan
@@ -89,15 +102,46 @@ extern volatile unsigned long long jkaLogicCollideTicks;
 static unsigned long long s_ftSnap[JKA_FT_N];
 static unsigned int s_ftSurfSnap[JKA_FT_N];
 static unsigned long long s_logicSvSnap = 0, s_logicGameSnap = 0;
+static unsigned long long s_logicClSnap = 0, s_logicScrSnap = 0, s_logicSndSnap = 0; /* M5B55 CLSPLIT */
+static unsigned long long s_cgSnap[8]; /* M5B57 CGSPLIT */
+static unsigned long long s_beginWaitSnap = 0; /* M5B57 BEGINWAIT */
+static unsigned s_collideEvSnap = 0; static unsigned long long s_collideTkSnap = 0; /* M5B61 LOGICT per window */
 static unsigned int s_frameHist[4] = { 0, 0, 0, 0 }; /* <=16.7 / <=33.3 / <=50 / >50 ms */
+/* JK M5B60 SLOWFRAME: one line for each long single frame in play, with
+ * where its time went, so a hitch's cause can be read off the console
+ * log (the 10 s windows only give averages). */
+extern u64 g_jkLogSyncTicks;	/* harness_log.cpp: card writes a logging thread waited on */
+extern volatile unsigned long long jkSaveWriteTicks;	/* sv_savegame.cpp */
+extern volatile unsigned int jkSaveWrites;
+extern "C" volatile unsigned long long jkaFrameSleepTicks, jkaFrameInputTicks;	/* common.cpp */
+struct JkSlowSnap {
+	unsigned long long sv, game, cl, scr, snd, bw, logsync, save, sleep, input;
+	unsigned long long prof[16];
+	unsigned int profN[16];
+	unsigned long long ft[JKA_FT_N];
+	unsigned int saves;
+};
+static void JK_SlowSnap(JkSlowSnap &z)
+{
+	z.sv = jkaLogicSvTicks; z.game = jkaLogicGameTicks; z.cl = jkaLogicClTicks; z.scr = jkaLogicScrTicks;
+	z.snd = jkaLogicSndTicks; z.bw = jkaGlBeginWaitTicks; z.logsync = g_jkLogSyncTicks;
+	z.save = jkSaveWriteTicks; z.saves = jkSaveWrites; z.sleep = jkaFrameSleepTicks; z.input = jkaFrameInputTicks;
+	for (int i = 0; i < 16; i++) { z.prof[i] = jkProfTicks[i]; z.profN[i] = jkProfCount[i]; }
+	for (int i = 0; i < JKA_FT_N; i++) z.ft[i] = jkaFtTicks[i];
+}
+static double s_slowAvgMs = 0.0;	/* running average frame time in play */
+static unsigned s_slowLogged = 0, s_slowSkipped = 0, s_slowLastFrame = 0;
 static double s_frameWorstMs = 0.0;
 static unsigned s_bundleWin = 0;
 static unsigned s_lastBundleFrame = 0;
+static unsigned s_mipWin = 0;	/* M5B63 MIPAB: frame windows since this level loaded */
 static int s_asyncCur = 0; /* optimisation #1(a): async state during the window being printed */
 static void BundleSnapReset(void)
 {
 	for (int i = 0; i < JKA_FT_N; i++) { s_ftSnap[i] = jkaFtTicks[i]; s_ftSurfSnap[i] = jkaFtSurfs[i]; }
 	s_logicSvSnap = jkaLogicSvTicks; s_logicGameSnap = jkaLogicGameTicks;
+	s_logicClSnap = jkaLogicClTicks; s_logicScrSnap = jkaLogicScrTicks; s_logicSndSnap = jkaLogicSndTicks; /* M5B55 CLSPLIT */
+	for (int i = 0; i < 8; i++) s_cgSnap[i] = jkaCgTicks[i]; /* M5B57 CGSPLIT */
 	jkaG2TimReset();
 	jkaGLDebugResetTexFrameStats();
 	s_frameHist[0] = s_frameHist[1] = s_frameHist[2] = s_frameHist[3] = 0;
@@ -119,8 +163,23 @@ static void BundleSnapReset(void)
  * allocator census, not a ship-gate bypass — the ship binary's
  * load leg stays hardware-first on its test card, and no census
  * number is ever read as a load verdict. */
+/* JK M5B52 LOWSPEC (Nate, Dec 21: an old PC game need not run at the
+ * PC's top settings): PC-era extras that cost GPU passes, triangles or
+ * memory on the New 3DS are lowered at every boot (command line, so an
+ * old archived openjk_sp.cfg value can't bring them back).
+ *   r_subdivisions 12  curved surfaces (arches, pipes) built from ~1/9
+ *                      the triangles of the default 4 (latched, map load)
+ *   r_detailtextures 0 no detail-texture stage: one fewer pass and one
+ *                      fewer texture on surfaces that have one
+ *   r_dynamiclight 0   no extra lighting pass from sabers, shots, explosions
+ *   r_surfaceSprites 0 no grass/foliage sprites (hundreds of small draws)
+ *   r_flares 0         no light flares (each one is a depth read-back)
+ *   cg_marks 0         no scorch/blood decals
+ * Music, textures' picmip 1 and model detail are unchanged. */
 #define M4_CMDLINE_BASE "+set fs_basepath sdmc:/jka +set fs_homepath sdmc:/jka " \
-				   "+set com_bootlogo 0 +set s_initsound 1 +set r_picmip 1"
+				   "+set com_bootlogo 0 +set s_initsound 1 +set r_picmip 1 " \
+				   "+set r_subdivisions 12 +set r_detailtextures 0 +set r_dynamiclight 0 " \
+				   "+set r_surfaceSprites 0 +set r_flares 0 +set cg_marks 0"
 #ifdef JK_GATE_CENSUS
 #define M4_CMDLINE M4_CMDLINE_BASE " +set jk_skin_verify 1 +map yavin1"
 #elif defined(JK_GATE_SPLIT_OFF)
@@ -301,6 +360,44 @@ void M4_RunClient(void) {
 
 	StackMark("before Com_Init");
 	Com_Init(cmdline);
+	Cvar_Get("r_jkVramTex", "1", 0);	/* M5B62 VRAMTEX: not archived, so the default reaches every run */
+	Cvar_Get("r_jkMips", "1", 0);	/* M5B63 MIPS: distance copies after each load; 0 = off (not archived) */
+	Cvar_Get("r_jkMipAB", "1", 0);	/* M5B63 MIPAB: switch them off and on in the first minute to measure */
+	/* M5B61 HANGWATCH test only: "jk_teststall" keeps the game thread busy
+	 * for 9 s without passing a stage mark, so the watchdog can be checked.
+	 * Nothing in the game calls it. */
+	Cmd_AddCommand("jk_teststall", [](void) {
+		HLog("M5B61 HANGWATCH test: game thread busy for 9 s");
+		const u64 end = svcGetSystemTick() + 9ULL * 268111856ULL;
+		volatile unsigned spin = 0;
+		while (svcGetSystemTick() < end) spin++;
+	});
+	/* JK M5B52 LOWSPEC: confirm the lowered settings took (an archived
+	 * config or a latch could otherwise leave the PC defaults). */
+	HLog("M5B52 LOWSPEC r_subdivisions=%d r_detailtextures=%d r_dynamiclight=%d r_surfaceSprites=%d r_flares=%d cg_marks=%d r_picmip=%d",
+	     Cvar_VariableIntegerValue("r_subdivisions"), Cvar_VariableIntegerValue("r_detailtextures"),
+	     Cvar_VariableIntegerValue("r_dynamiclight"), Cvar_VariableIntegerValue("r_surfaceSprites"),
+	     Cvar_VariableIntegerValue("r_flares"), Cvar_VariableIntegerValue("cg_marks"),
+	     Cvar_VariableIntegerValue("r_picmip"));
+	/* JK M5B53 BINDS: what the 3DS buttons' keys do with this player's
+	 * own config (button -> key per sys_3ds_input.cpp). */
+	{
+		extern const char *Key_GetBinding( int keynum );
+		static const struct { int key; const char *btn; } kb[] = {
+			{ A_ENTER, "A" }, { A_SPACE, "X" }, { A_TAB, "Y" }, { 'c', "B(game)/L-hold" },
+			{ A_MOUSE1, "ZR" }, { A_MOUSE2, "ZL" }, { 'f', "R" }, { 'l', "L-tap" },
+			{ ']', "DPAD-UP" }, { '[', "DPAD-DOWN" }, { 'q', "DPAD-LEFT" }, { 'e', "DPAD-RIGHT" },
+			{ A_CURSOR_UP, "PAD-UP" }, { A_CURSOR_DOWN, "PAD-DOWN" }, { 'a', "PAD-LEFT" }, { 'd', "PAD-RIGHT" },
+			{ A_SHIFT, "WALK" },
+		};
+		char line[768]; size_t n = 0;
+		n += snprintf(line + n, sizeof(line) - n, "M5B53 BINDS");
+		for (size_t i = 0; i < sizeof(kb) / sizeof(kb[0]) && n < sizeof(line) - 48; i++) {
+			const char *b = Key_GetBinding(kb[i].key);
+			n += snprintf(line + n, sizeof(line) - n, " %s=%s", kb[i].btn, (b && *b) ? b : "(none)");
+		}
+		HLog("%s", line);
+	}
 	StackMark("after Com_Init");
 
 #ifdef M5_CMPROBE
@@ -326,10 +423,66 @@ void M4_RunClient(void) {
 	u64 loopT0 = osGetTime();
 	u64 lastReport = loopT0;
 	while (!g_m4ExitRequested) {
-		const u64 jkaFrameT0 = osGetTime(); /* M5B14 FRAMEHIST */
+		const u64 jkaFrameT0 = svcGetSystemTick(); /* M5B14 FRAMEHIST */
+		JkSlowSnap jkSlow0 = {};
+		if (mapLogged) JK_SlowSnap(jkSlow0);
 		Com_Frame();
+		JK_FrameDone();	/* M5B61 HANGWATCH */
+		if (JK_InLoad() && M4_CLSState() == CA_ACTIVE) {
+			JK_SetInLoad(0);
+			/* M5B62 VRAMTEX: count which textures this level draws most,
+			 * then move them into VRAM (gl_texture.c); r_jkVramTex 0 = off */
+			jkaGLVramArm(Cvar_VariableIntegerValue("r_jkVramTex"));
+			/* M5B63 MIPS: then build distance copies of what it draws */
+			jkaGLMipArm(Cvar_VariableIntegerValue("r_jkMips"));
+			jkaGLMipSample(1);
+			s_mipWin = 0;
+		}
 		if (mapLogged) {
-			const double jkaFrameMs = (double)(osGetTime() - jkaFrameT0) / 1000.0;
+			/* M5B60: in ms. Up to M5B59 this divided osGetTime's milliseconds
+			 * by 1000, so every frame landed in the <=16.7 bucket and "worst"
+			 * was in seconds. */
+			const double jkaFrameMs = (double)(svcGetSystemTick() - jkaFrameT0) / 268111.856;
+			/* M5B60 SLOWFRAME: a frame at least 1.8x the running average and
+			 * over 70 ms; at most one line every 30 frames, and the line says
+			 * how many slow frames it left out since the last one. */
+			if (M4_CLSState() == CA_ACTIVE && s_slowAvgMs > 0.0 && jkaFrameMs > 70.0 &&
+				jkaFrameMs > s_slowAvgMs * 1.8) {
+				if (frames - s_slowLastFrame >= 30) {
+					JkSlowSnap z; JK_SlowSnap(z);
+					const double tpm = 268111.856;
+					#define JKD(f) ((double)(z.f - jkSlow0.f) / tpm)
+					#define JKP(i) ((double)(z.prof[i] - jkSlow0.prof[i]) / tpm)
+					#define JKF(i) ((double)(z.ft[i] - jkSlow0.ft[i]) / tpm)
+					HLog("M5B60 SLOWFRAME f=%u ms=%.0f avg=%.0f | game=%.1f server-rest=%.1f client=%.1f (scene=%.1f sound=%.1f) gpuwait=%.1f capsleep=%.1f input+cmds=%.1f untimed=%.1f | "
+						 "renderer front=%.1f world=%.1f ghoul2=%.1f other=%.1f present=%.1f | "
+						 "fileread=%.1f (%u) imgdecode=%.1f (%u) upload=%.1f etc1=%.1f texpack=%.1f shaderparse=%.1f (%u) sndreg=%.1f (%u) modelreg=%.1f (%u) | logwait=%.1f save=%.1f (%u) skipped=%u",
+						 frames, jkaFrameMs, s_slowAvgMs,
+						 JKD(game), JKD(sv) - JKD(game), JKD(cl), JKD(scr), JKD(snd), JKD(bw), JKD(sleep), JKD(input),
+						 jkaFrameMs - JKD(sv) - JKD(cl) - JKD(sleep) - JKD(input),
+						 JKF(JKA_FT_FRONT), JKF(JKA_FT_WORLD), JKF(JKA_FT_GHOUL2), JKF(JKA_FT_OTHER), JKF(JKA_FT_PRESENT),
+						 JKP(JKP_FSREAD), z.profN[JKP_FSREAD] - jkSlow0.profN[JKP_FSREAD],
+						 JKP(JKP_IMGDECODE), z.profN[JKP_IMGDECODE] - jkSlow0.profN[JKP_IMGDECODE],
+						 JKP(JKP_IMGUPLOAD), JKP(JKP_ETC1), JKP(JKP_PNGDECODE),
+						 JKP(JKP_SHADERPARSE), z.profN[JKP_SHADERPARSE] - jkSlow0.profN[JKP_SHADERPARSE],
+						 JKP(JKP_SNDREG), z.profN[JKP_SNDREG] - jkSlow0.profN[JKP_SNDREG],
+						 JKP(JKP_MODELREG), z.profN[JKP_MODELREG] - jkSlow0.profN[JKP_MODELREG],
+						 JKD(logsync), JKD(save), z.saves - jkSlow0.saves, s_slowSkipped);
+					#undef JKD
+					#undef JKP
+					#undef JKF
+					s_slowLastFrame = frames; s_slowLogged++; s_slowSkipped = 0;
+				} else {
+					s_slowSkipped++;
+				}
+			}
+			if (M4_CLSState() == CA_ACTIVE) {
+				/* average over ~30 frames; one hitch moves it only a little */
+				const double capped = jkaFrameMs > 250.0 ? 250.0 : jkaFrameMs;
+				s_slowAvgMs = (s_slowAvgMs == 0.0) ? capped : s_slowAvgMs + (capped - s_slowAvgMs) / 30.0;
+			} else {
+				s_slowAvgMs = 0.0;	/* loading or a cutscene: start afresh */
+			}
 			if (jkaFrameMs > s_frameWorstMs) s_frameWorstMs = jkaFrameMs;
 			s_frameHist[jkaFrameMs <= 16.7 ? 0 : jkaFrameMs <= 33.3 ? 1 : jkaFrameMs <= 50.0 ? 2 : 3]++;
 		}
@@ -491,6 +644,7 @@ void M4_RunClient(void) {
 				JKBtm_SetState(JKBTM_INGAME);
 				HLog("M5B30 JKBTM INGAME hook fired at map entry state=%d frames=%u (panel leaves LOADING; M5 MAP REACHED remains the CA_ACTIVE landmark)",
 					 st, frames);
+				JK_SaveUsedFiles(); /* M5B55 FILESUSED: the level's file list to SD */
 			}
 		}
 		if (!menuLogged && frames >= 300) {
@@ -633,6 +787,7 @@ void M4_RunClient(void) {
 				 jkaGLDebugTexSubApplied(), jkaGLDebugTexSubDropped(),
 				 jkaGLDebugTexSubFrozen(), rvh, rih, rfl, crel, (unsigned)cbytes,
 				 pvsub, pvverts, btmDraws, btmTransfers);
+			JK_LastWords_Census(mapLogged ? "in game" : "before the map"); /* M5B49 */
 			/* M5B14 Lane G: the eight-instrument bundle, in-game
 			 * only (ingame-perf-plan §3 gate: a MAP REACHED log
 			 * missing any of these is a failed gate). */
@@ -669,24 +824,59 @@ void M4_RunClient(void) {
 					HLog("M5B19 LOGICT sv=%.2f game=%.2f collide_events=%u collide_ms=%.2f",
 						 (double)(jkaLogicSvTicks - s_logicSvSnap) / 268123.480 / (double)wf,
 						 (double)(jkaLogicGameTicks - s_logicGameSnap) / 268123.480 / (double)wf,
-						 (unsigned)jkaLogicCollideEvents, (double)jkaLogicCollideTicks / 268123.480 / (double)wf);
+						 (unsigned)(jkaLogicCollideEvents - s_collideEvSnap), (double)(jkaLogicCollideTicks - s_collideTkSnap) / 268123.480 / (double)wf);
+					/* M5B61: per window now. Up to M5B60 collide_events and
+					 * collide_ms were counted from boot, so collide_ms was the
+					 * whole session's trace time over this window's frames. */
+					s_collideEvSnap = jkaLogicCollideEvents; s_collideTkSnap = jkaLogicCollideTicks;
+					{ extern void SV_TraceByReport(unsigned frames); SV_TraceByReport(wf); }	/* M5B61 TRACEBY */
+					/* M5B55 CLSPLIT: client side, ms per frame. cgame (scene
+					 * building, effects) is scr minus FRAMET's renderer sections. */
+					HLog("M5B55 CLSPLIT cl=%.2f scr=%.2f snd=%.2f (ms/frame; cgame+client draw = scr - front-world-ghoul2-other-present)",
+						 (double)(jkaLogicClTicks - s_logicClSnap) / 268123.480 / (double)wf,
+						 (double)(jkaLogicScrTicks - s_logicScrSnap) / 268123.480 / (double)wf,
+						 (double)(jkaLogicSndTicks - s_logicSndSnap) / 268123.480 / (double)wf);
+					/* M5B57 CGSPLIT: cgame's frame by part, ms per frame. portal and
+					 * draw include the renderer's scene setup they call. */
+					{ double c[8]; for (int i = 0; i < 8; i++) c[i] = (double)(jkaCgTicks[i] - s_cgSnap[i]) / 268123.480 / (double)wf;
+					  HLog("M5B57 CGSPLIT cg=%.2f snap+predict=%.2f portal=%.2f ents=%.2f marks+misc=%.2f fx=%.2f localents=%.2f draw=%.2f rest=%.2f",
+						   c[7], c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7] - (c[0]+c[1]+c[2]+c[3]+c[4]+c[5]+c[6])); }
 					{ unsigned tu = 0, tb = 0; unsigned long long tt = 0;
 					  jkaGLDebugTexFrameStats(&tu, &tb, &tt);
 					  HLog("M5B19 TEXFRAME uploads=%u bytes=%u ms=%.2f", tu, tb, (double)tt / 268123.480); }
-					HLog("M5B19 RE submits=%u verts=%u fetchVerts=%u fetchUnique=%u emits=%u",
+					HLog("M5B19 RE submits=%u verts=%u fetchVerts=%u fetchUnique=%u emits=%u fetchms=%.2f emitms=%.2f drawms=%.2f beginwaitms=%.2f (M5B57: GL layer ms per frame; fetch includes the begin wait)",
 						 ls.submits[0] + ls.submits[1], ls.verts[0] + ls.verts[1],
-						 ls.fetchVerts, ls.fetchUniqueVerts, ls.emits[0] + ls.emits[1]);
+						 ls.fetchVerts, ls.fetchUniqueVerts, ls.emits[0] + ls.emits[1],
+						 (double)ls.fetchTicks / 268123.480 / (double)wf, (double)ls.emitTicks / 268123.480 / (double)wf,
+						 (double)ls.drawTicks / 268123.480 / (double)wf,
+						 (double)(jkaGlBeginWaitTicks - s_beginWaitSnap) / 268123.480 / (double)wf);
+					s_beginWaitSnap = jkaGlBeginWaitTicks;
 					HLog("M5B19 FRAMEHIST le16=%u le33=%u le50=%u gt50=%u worst=%.2f",
 						 s_frameHist[0], s_frameHist[1], s_frameHist[2], s_frameHist[3], s_frameWorstMs);
 					BundleSnapReset();
 					s_lastBundleFrame = frames;
 					s_bundleWin++;
+					{	/* M5B63 MIPAB: the window that just ended ran with the
+						 * distance copies sampled or not; windows 3-8 of each
+						 * level alternate (off, on, off, on, off, on), the rest on,
+						 * so one console run measures what they save */
+						unsigned mb = 0, mk = 0, mms = 0; int ms = 1;
+						jkaGLMipStats(&mb, &mk, &mms, &ms);
+						HLog("M5B63 MIPAB window %u of this level: distance copies %s; built so far %u textures (+%u KB) in %u ms",
+							 s_mipWin, ms ? "ON" : "off", mb, mk >> 10, mms);
+						s_mipWin++;
+						const int ab = Cvar_VariableIntegerValue("r_jkMipAB");
+						jkaGLMipSample(!(ab && s_mipWin >= 3 && s_mipWin <= 8 && (s_mipWin & 1)));
+					}
+					/* M5B60 KICKAB removed in M5B61: the early GPU start is off by
+					 * default until a console run proves it (r_jkEarlyKick). */
 					/* Optimisation #1(a): alternate the async
 					 * FrameBegin A/B per window (window 0 = shipped
 					 * SYNCDRAW control). #2(a): cycle the four
 					 * ghoul2-crowd-research r_lodbias arms per
 					 * window via cvar preseed (defaults unchanged
 					 * outside the in-game A/B windows). */
+#if JK_INGAME_AB
 					s_asyncCur = (s_bundleWin % 2 == 1) ? 1 : 0;
 					jkaGLDebugSetFrameBeginAsync(s_asyncCur);
 					{ static const int armBias[4] = { 0, 1, 0, 1 };
@@ -696,6 +886,7 @@ void M4_RunClient(void) {
 					  snprintf(cmd, sizeof(cmd), "set r_lodbias %d\nset r_lodscale %d\n", armBias[arm], armScale[arm]);
 					  Cbuf_AddText(cmd); Cbuf_Execute();
 					  HLog("M5B19 PRESEED win=%u async=%d lodarm=%d (r_lodbias=%d r_lodscale=%d for the next window)", s_bundleWin, s_asyncCur, arm, armBias[arm], armScale[arm]); }
+#endif /* JK_INGAME_AB */
 				}
 			}
 		}
@@ -703,6 +894,7 @@ void M4_RunClient(void) {
 
 	g_m4RecoveryArmed = false;
 	u64 ms = osGetTime() - loopT0;
+	JK_SaveUsedFiles(); /* M5B55 FILESUSED */
 	HLog("M4 EXIT requested (START/HOME): frames=%u elapsed=%llu ms — leaving client loop cleanly",
 		 frames, (unsigned long long)ms);
 	M4_ClientExitReceipts(g_m4ExitParked ? "home_park" : "start_exit");	/* M5B14: W31END + SNDSHUTDOWN */
